@@ -24,7 +24,7 @@ namespace DetourNavigator
             {
                 assert(shape.GetSubShape(i).mShape
                     == std::addressof(*children[static_cast<std::size_t>(i)].getShape().GetPtr()));
-                auto shapeTransform = getSubShapeTransform(shape.GetSubShape(i));
+                auto shapeTransform = getSubShapeTransform(shape, shape.GetSubShape(i));
                 result = children[static_cast<std::size_t>(i)].update(shapeTransform, areaType) || result;
             }
             return result;
@@ -36,7 +36,7 @@ namespace DetourNavigator
             const JPH::uint num = shape.GetNumSubShapes();
             for (JPH::uint i = 0; i < num; ++i)
             {
-                auto shapeTransform = getSubShapeTransform(shape.GetSubShape(i));
+                auto shapeTransform = getSubShapeTransform(shape, shape.GetSubShape(i));
                 result.emplace_back(shape.GetSubShape(i), shapeTransform, areaType);
             }
             return result;

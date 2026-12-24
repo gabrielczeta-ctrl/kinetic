@@ -413,4 +413,55 @@ namespace
         steel.mWeight = 27.0f;
         EXPECT_FLOAT_EQ(attackPace(glass).mCut, attackPace(steel).mCut);
     }
+
+    TEST(CutWheelPaceTest, ClaymoreCadenceScalesRecoveryOnlyWithWeaponSkillAndFatigue)
+    {
+        PaceInput claymore;
+        claymore.mTwoHanded = true;
+        claymore.mWeight = 27.0f;
+        claymore.mPlayer = true;
+        claymore.mSkill = 100.0f;
+        claymore.mFatigue = 1.0f;
+        const Pace master = attackPace(claymore);
+
+        // Actual swing speed (mWind, mCut, mAttackSpeed) must stay full speed
+        // regardless of weapon skill or fatigue; ONLY recovery scales.
+        claymore.mSkill = 30.0f;
+        const Pace apprentice = attackPace(claymore);
+        EXPECT_FLOAT_EQ(apprentice.mWind, master.mWind);
+        EXPECT_FLOAT_EQ(apprentice.mCut, master.mCut);
+        EXPECT_FLOAT_EQ(apprentice.mAttackSpeed, master.mAttackSpeed);
+        EXPECT_GT(apprentice.mReturn, master.mReturn * 1.55f);
+        EXPECT_LT(apprentice.mReturn, master.mReturn * 1.85f);
+
+        claymore.mSkill = 15.0f;
+        const Pace novice = attackPace(claymore);
+        EXPECT_FLOAT_EQ(novice.mWind, master.mWind);
+        EXPECT_FLOAT_EQ(novice.mCut, master.mCut);
+        EXPECT_NEAR(novice.mReturn, master.mReturn * 2.1f, 1e-4f);
+
+        claymore.mSkill = 100.0f;
+        claymore.mFatigue = 0.0f;
+        const Pace exhausted = attackPace(claymore);
+        EXPECT_FLOAT_EQ(exhausted.mWind, master.mWind);
+        EXPECT_FLOAT_EQ(exhausted.mCut, master.mCut);
+        EXPECT_GT(exhausted.mReturn, master.mReturn * 1.70f);
+        EXPECT_GT(exhausted.mReleaseHold, master.mReleaseHold + 0.15f);
+    }
+
+    TEST(CutWheelTest, WindedNpcSwingsAreSlightlyMoreTelegraphedWithoutSlowingPlayer)
+    {
+        PaceInput npc;
+        npc.mWeight = 18.0f;
+        npc.mPlayer = false;
+        npc.mSkill = 60.0f;
+        npc.mFatigue = 1.0f;
+        const Pace freshNpc = attackPace(npc);
+
+        npc.mFatigue = 0.0f;
+        const Pace windedNpc = attackPace(npc);
+        EXPECT_GT(windedNpc.mWind, freshNpc.mWind * 1.14f);
+        EXPECT_LT(windedNpc.mWind, freshNpc.mWind * 1.24f);
+        EXPECT_FLOAT_EQ(windedNpc.mCut, freshNpc.mCut);
+    }
 }

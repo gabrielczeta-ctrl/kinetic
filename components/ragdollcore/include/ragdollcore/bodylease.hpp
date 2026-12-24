@@ -9,6 +9,13 @@
 // motors off. The table ages the leases (fade in, hold, fade out) and
 // resolves each channel once per step; the engine composes the motor
 // commands from the resolution instead of letting the last writer win.
+//
+// This is the body's one ownership vocabulary: BodyChannel says which part,
+// BodyOwner who, and PoseComposer (posecomposer.hpp) builds the drive pose
+// from the leases. The engine's finer arm states (which hand controller has
+// an arm) map onto BodyOwner in one place, PassiveRagdollEntry::leaseOwnerFor.
+// A second, unused design (pipeline.hpp: Channel, Area, StepComposer) was
+// removed so that there is only this one.
 // Pure: no Jolt, game or engine types.
 
 #include <ragdollcore/anatomy.hpp>

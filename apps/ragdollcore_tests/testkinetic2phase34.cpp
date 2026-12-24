@@ -382,6 +382,44 @@ namespace
         EXPECT_FLOAT_EQ(updateCalmHold(in, settings, other, sDt).mLevel, 0.0f);
     }
 
+    TEST(K2Calm, PlayerCalmWalkCapsDrawShareAndTransitionsSmoothly)
+    {
+        const CalmHoldSettings settings = playerWalkCalmHoldSettings();
+        EXPECT_GT(settings.mMaxDraw, 0.5f);
+        EXPECT_LT(settings.mMaxDraw, 1.0f);
+        CalmHoldInput in;
+        in.mAllowed = true;
+        in.mUpright = true;
+        in.mBothered = true; // e.g. running
+        CalmHoldState state;
+        CalmHold hold = updateCalmHold(in, settings, state, sDt);
+        EXPECT_FLOAT_EQ(hold.mLevel, 0.0f);
+        EXPECT_FLOAT_EQ(hold.mDraw, 0.0f);
+        // Transition from running to unbothered walking: settles briefly then
+        // smoothly ramps up to full calm hold with draw capped at mMaxDraw.
+        in.mBothered = false;
+        float prevDraw = 0.0f;
+        for (int i = 0; i < 60; ++i)
+        {
+            hold = updateCalmHold(in, settings, state, sDt);
+            EXPECT_GE(hold.mDraw, prevDraw - 1e-5f);
+            prevDraw = hold.mDraw;
+        }
+        EXPECT_FLOAT_EQ(hold.mLevel, 1.0f);
+        EXPECT_TRUE(hold.mLegsOnClip);
+        EXPECT_NEAR(hold.mDraw, settings.mMaxDraw, 1e-4f);
+        // Transition back to running: hands legs to Footfall immediately while
+        // easing mLevel and mDraw smoothly down to 0 over mEaseDown.
+        in.mBothered = true;
+        hold = updateCalmHold(in, settings, state, sDt);
+        EXPECT_FALSE(hold.mLegsOnClip);
+        EXPECT_GT(hold.mDraw, 0.5f * settings.mMaxDraw);
+        for (int i = 0; i < 25; ++i)
+            hold = updateCalmHold(in, settings, state, sDt);
+        EXPECT_FLOAT_EQ(hold.mLevel, 0.0f);
+        EXPECT_FLOAT_EQ(hold.mDraw, 0.0f);
+    }
+
     TEST(K2Calm, TheHeldRootKeepsItsStrengthSidewaysHoldAndLift)
     {
         RootStrengthSettings settings;
@@ -730,5 +768,41 @@ namespace
         const BuildFrames stride = buildFrames(running.mProfile, running.mProfile, running.mSkeleton, true);
         EXPECT_FALSE(stride.mStanding);
         EXPECT_EQ(stride.mKey.substr(0, stride.mKey.find(':')), frames.mKey.substr(0, frames.mKey.find(':')));
+    }
+
+    TEST(K2Lifecycle, BuildFramesIncludeBothArmsFromStandingPose)
+    {
+        Rig standing = rig(0.0f);
+        const auto addBody = [&](const std::string& name, const std::string& parent, JPH::Vec3 at) {
+            BodyProfile b;
+            b.mName = name;
+            b.mBone = "b_" + name;
+            b.mParentBody = parent;
+            standing.mProfile.mBodies.push_back(b);
+            standing.mSkeleton.mBones.push_back({ "b_" + name, 0, { at, JPH::Quat::sIdentity() } });
+        };
+        addBody("lclav", "chest", JPH::Vec3(-5, 0, 32));
+        addBody("luarm", "lclav", JPH::Vec3(-12, 0, 30));
+        addBody("lfore", "luarm", JPH::Vec3(-14, 0, 15));
+        addBody("lhand_body", "lfore", JPH::Vec3(-15, 0, 2));
+        addBody("rclav", "chest", JPH::Vec3(5, 0, 32));
+        addBody("ruarm", "rclav", JPH::Vec3(12, 0, 30));
+        addBody("rfore", "ruarm", JPH::Vec3(14, 0, 15));
+        addBody("rhand_body", "rfore", JPH::Vec3(15, 0, 2));
+        standing.mProfile.mLandmarks.mLeftHand = "lhand_body";
+        standing.mProfile.mLandmarks.mRightHand = "rhand_body";
+
+        const BuildFrames frames = buildFrames(standing.mProfile, standing.mProfile, standing.mSkeleton, true);
+        EXPECT_TRUE(frames.mStanding);
+        EXPECT_EQ(frames.mFrames.mBones.size(), 16u);
+        const auto hasBone = [&](std::string_view name) {
+            return std::any_of(frames.mFrames.mBones.begin(), frames.mFrames.mBones.end(),
+                [&](const SkeletonBone& b) { return b.mName == name; });
+        };
+        EXPECT_TRUE(hasBone("b_lclav"));
+        EXPECT_TRUE(hasBone("b_luarm"));
+        EXPECT_TRUE(hasBone("b_rclav"));
+        EXPECT_TRUE(hasBone("b_ruarm"));
+        EXPECT_TRUE(hasBone("b_rhand_body"));
     }
 }

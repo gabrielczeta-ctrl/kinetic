@@ -9,6 +9,8 @@
 
 #include "ragdollattackstate.hpp"
 
+#include <ragdollcore/jumpcharge.hpp>
+
 #include <components/esm3/loadweap.hpp>
 
 #include "../mwworld/ptr.hpp"
@@ -177,6 +179,7 @@ namespace MWMechanics
         JumpingState mJumpState{ JumpState_None };
         std::string mCurrentJump;
         bool mInJump{ false };
+        RagdollCore::JumpChargeController mJumpCharge;
 
         ESM::RefId mWeaponTypeId;
         std::string mCurrentWeapon;
@@ -209,8 +212,13 @@ namespace MWMechanics
         }; // how long to continue playing turning animation after actor stopped turning
 
         std::string mAttackType; // slash, chop or thrust
+        bool mH2hComboRight{ false }; // 1-2 boxing combo: false = left jab (slash), true = right cross (thrust)
+        float mH2hComboResetTimer{ 0.f };
 
         bool mCanCast{ false };
+        // SPELL_SPOIL: the body's cast-spoil count at the click (unset: no
+        // powered body); a different count at the release spoils the cast.
+        std::optional<std::uint32_t> mRagdollCastSpoils;
 
         bool mCastingScriptedSpell{ false };
 

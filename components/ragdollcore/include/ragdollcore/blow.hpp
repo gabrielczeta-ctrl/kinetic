@@ -30,6 +30,7 @@ namespace RagdollCore
         Point,
         Fist,
         Scripted, // a test or a script, no weapon
+        Magic, // a spell that landed (spellblow.hpp; MAGIC-DESIGN.md)
     };
 
     const char* blowKindName(BlowKind kind);
@@ -92,6 +93,11 @@ namespace RagdollCore
         // A wound receipt follows from the combat script (it adds the limb
         // damage and the local flinch when it arrives).
         bool mReceipted = false;
+
+        // The highest reaction tier this blow may cause (ReactionTier as an
+        // index), -1 = none. A spell's family sets it (spellblow.hpp: shock
+        // and harm at most a flinch, fire and frost a stagger).
+        std::int8_t mTierCap = -1;
 
         BlowVictimState mVictimState;
 

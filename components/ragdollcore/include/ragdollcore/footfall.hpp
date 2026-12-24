@@ -21,6 +21,14 @@
 
 namespace RagdollCore
 {
+    // u/s: where a run's swing starts to be aimed relative to the hips instead
+    // of at a spot on the ground. Whatever serves the grounded stride (the
+    // reference swing path, the planted-foot hold) must last until here: with
+    // the path ending at 460 and the hold at 480 while this stood at 700, the
+    // planted foot slid from Speed 130 on (2026-12-14).
+    // At 1100 the bounding run keeps full strides to ~1000 u/s (2026-12-15).
+    inline constexpr float sHipRelativeRunSpeed = 1100.0f;
+
     // Footfall as a library: procedural stepping for weighted legs on the
     // soft root, moved out of the engine adapter (applyFootfall in
     // apps/openmw/mwphysics/passiveragdollentry.inl, copied from
@@ -122,6 +130,41 @@ namespace RagdollCore
         bool mFollowPath = true;         // _PATH
         float mPathMatch = 12.0f;        // _PATH_MATCH
         float mRunPathMatch = 30.0f;     // _RUN_PATH_MATCH
+        // The share (0..1) of the 360 u/s reshaping that is applied: the cadence
+        // and stance share pulled to 0.24 s and 0.385, and the hip-relative
+        // swing target from 360 u/s. Off by default since 2026-12-13: with the
+        // forward run rows timed per speed (Kimodo, 3.6-6 m/s) the table's own
+        // cadence and falling stance share carry the run, and the reshaping
+        // dragged the swing foot (stride sim, 390-600 u/s: peak lift 4-12 u for
+        // 25, the hips at 0.91-0.94 of standing). The hip-relative target still
+        // comes in over sHipRelativeRunSpeed .. +130 u/s.
+        float mHighSpeedShaping = 0.0f; // _HIGH_SPEED
+        // OPENMW_RAGDOLL_K2_FAST_RUN = "from, full" u/s: fades the high-speed
+        // shaping (cadence, push-off duty and hip-relative swing) in across
+        // [from, full] so ~750-790 u/s runs keep planted feet and centred legs
+        // while 360-600 u/s runs keep the table's gait untouched. Struct default
+        // stays off for simulator/unit tests; fromEnvironment() reads the
+        // registered default ("620,760"; "0" = off).
+        std::array<float, 2> mFastRunShaping{ 0.0f, 0.0f };
+        // OPENMW_RAGDOLL_K2_FAST_SPRINT: 1 = grounded sprinter gait above
+        // mFastRunShaping (short non-sliding ground stance, 2.9-3.5 steps/leg/s
+        // cadence, 45-60% dual flight, heel-up / high-knee / paw-back swing,
+        // flight bounce and steady forward lean); 0 = legacy K2_FAST_RUN glide.
+        bool mFastRunSprint = false;
+        // _SPRINT_TOP: the fastest asked speed (u/s) the sprinter's gait takes.
+        float mFastRunSprintTop = 1010.0f;
+        // Past the fastest forward run row, the share (0..1) of the extra speed
+        // taken as longer flights instead of quicker steps: at 0 the cycle
+        // shortens in proportion to speed (the stance share stays the row's);
+        // at 1 the cycle stays the row's and the stance share falls in
+        // proportion, down to 0.12, so the body bounds. Either way the planted
+        // foot covers the fastest row's distance. Fades out off the forward
+        // direction (from 37 to 60 degrees): a sideways or backward run cannot
+        // bound. It opens over the third to the eighth step of a run. On since
+        // 2026-12-14 (stride sim on the game's root, 516-680 u/s: 4.2-4.4
+        // steps/s for 4.7-6.2, no falls). Past sHipRelativeRunSpeed the stride
+        // is short in either mode.
+        float mBound = 1.0f; // _BOUND
         float mOverrunRun = 2.0f;        // _OVERRUN_RUN
         // _DRAG_LIFT (MOVE-01 W4, the feet dragging behind): walking, a
         // planted foot whose contacts slip faster than `speed` u/s for
@@ -307,11 +350,21 @@ namespace RagdollCore
         // landing clears the floor instead of scuffing (NPC swings lifted at
         // most ~2 u). _LIFT_LEFT = "share, most" (share 0 = off).
         std::array<float, 2> mLiftLeft{ 0.0f, 12.0f };
-        // Item 15, the hip's range: a landing is kept within `degrees` of the
-        // hip's sideways (abduction) reach from the pelvis - a wide strafe
-        // step the hip cannot swing to is pulled in (the leg-length reach
-        // clamp alone let targets past it). _HIP_RANGE = degrees (0 = off).
+        // Cap lateral hip abduction in-game (~38 deg = 44 u from hip) so sharp
+        // running cuts never splay into 60-72 u splits; 0 = off.
         float mHipRange = 0.0f;
+        // Biomechanical sideways / strafe gait (OPENMW_RAGDOLL_FOOTFALL_SIDE_GAIT =
+        // 0..1): asymmetric lead-foot reach + trailing-foot gather, lead-foot-first
+        // initiation from rest, bladed stance depth retention, athletic knee
+        // flexion + knee/toe turn-out, and lateral spine poise; 0 = off for
+        // legacy simulator tests.
+        float mSideGait = 0.0f;
+        // Walking sideways and diagonally (OPENMW_RAGDOLL_FOOTFALL_SIDE_WALK = "from,over,travel"):
+        // below `from` u/s walking keeps crisp uncrossed step-and-gather / diagonal strides with
+        // compact cycle travel (`travel` u straight sideways, 20% more diagonally) so feet stay
+        // directly under upright hips; from `from` over `over` u/s running strafes smoothly blend
+        // into speed-scaled crossover strides. 0,0,0 = legacy crossover at 200..260 u/s.
+        std::array<float, 3> mSideWalk{ 200.0f, 60.0f, 76.0f };
         // Item 11, ported from the retired adapter (they never ran: the
         // library drove alone): the moving width blends in from 15 to 75 u/s
         // (user 10-30: "starting the run animation sometimes makes both feet
@@ -377,6 +430,12 @@ namespace RagdollCore
         // knee, so the body sinks on its legs (the root drop alone left the
         // standing chest where it was: the legs carry it under PGC).
         float mExtraKnee = 0.0f;
+        // Balance V3 stage 6 (a fighting NPC's bladed stance, root-causes part
+        // 2 section 6): standing (under 15 u/s), each foot's spot is this
+        // shape instead of the clip's: [0] half the width across the facing,
+        // [1] the left foot this far ahead along it (the right as far
+        // behind). Unset: the clip's feet, as before.
+        std::optional<std::array<float, 2>> mStanceShape;
         float mDt = 0.0f;
         // The adapter's gate: Footfall enabled, soft root on and holding the
         // root, standing or bracing, not in a jump window, on the ground, not
@@ -450,6 +509,31 @@ namespace RagdollCore
         // foot to (planted or swinging), and its velocity while swinging.
         std::array<std::optional<JPH::RVec3>, 2> mMotorFootGoal;
         std::array<JPH::Vec3, 2> mMotorFootVelocity{ JPH::Vec3::sZero(), JPH::Vec3::sZero() };
+        // High-speed hip-relative target blend (0 = world-space touchdown
+        // target, 1 = hip-relative high-speed target), plus the exact
+        // hip-relative swing goal (world) and hip-relative velocity for the
+        // PGC swing spring (callers add instantaneous pelvis velocity).
+        float mHighSpeedRelativeBlend = 0.0f;
+        // Grounded fast-sprint blend (0..1 across K2_FAST_RUN when K2_FAST_SPRINT=1)
+        // and whether stance stays grounded without pin glide (keeps stepHoldFoot
+        // and full pinned sole friction active).
+        float mFastSprintBlend = 0.0f;
+        bool mGroundedFastSprint = false;
+        // Exact joint-to-joint sagittal thigh angle ahead of vertical (rad, + forward)
+        // along travel direction for asymmetric sprint hip-cone opening.
+        std::array<float, 2> mThighForwardRad{ 0.0f, 0.0f };
+        // Per-leg hip/knee motor torque multiplier for grounded fast sprint (1.0 = authored).
+        std::array<float, 2> mFastSprintTorqueScale{ 1.0f, 1.0f };
+        std::array<std::optional<JPH::RVec3>, 2> mHighSpeedSwingGoal;
+        std::array<JPH::Vec3, 2> mHighSpeedSwingRelativeVelocity{ JPH::Vec3::sZero(), JPH::Vec3::sZero() };
+        // Curved/cutting high-speed turn blend (0 = straight chord, 1 = curved
+        // midline-cleared Footfall swing trajectory) for the PGC swing spring.
+        float mTurnSpringBlend = 0.0f;
+        std::array<std::optional<JPH::RVec3>, 2> mTurnSwingGoal;
+        std::array<JPH::Vec3, 2> mTurnSwingVelocity{ JPH::Vec3::sZero(), JPH::Vec3::sZero() };
+        // Early horizontal swing arrival phase (<= 1.0) so Footfall's leg IK and
+        // PGC's swing spring share one exact touchdown paw-back window.
+        std::array<float, 2> mSwingPawFinish{ 1.0f, 1.0f };
     };
 
     // The balance helper's hooks (design-pgc-balance-helper-2026-09-28.md):
@@ -487,6 +571,22 @@ namespace RagdollCore
         // in one step as before - the capped settle broke FIX-08 guided
         // warhammer strikes in game (0/3 vs 3/3, 10-01).
         bool mFullSettle = false;
+        // Balance V3 (BAL3_TUNE settle_alternate, 28 Nov): a standing settle step does not step
+        // the foot that settled under 0.8 s ago - the other foot goes if it is off its spot too,
+        // else the step waits (the capped settle step left the same foot farthest, and it
+        // re-stepped every 0.45 s: standing guards repeated a foot 21% of the time).
+        bool mSettleAlternate = false;
+        // Balance V3 (BAL3_TUNE gait_alternate, 28 Nov): walking, an overrun lift of the foot that landed
+        // under 0.5 s ago lifts the other foot instead when that one is down - the feet alternate and the
+        // overrun foot goes next (half a fighting guard's gait lifts were overruns, and the same foot
+        // stepped twice in a row 15% of the time; people fighting 9%).
+        bool mGaitAlternate = false;
+        // Balance V3 stage 3: this step's swings land on contact with these
+        // FootfallSettings::mContactLand values ("earliest, extra s, travel
+        // share") in place of the tuning's (off in play), so a short swing
+        // does not drop the foot beside the other one (1:19.7). Unset: the
+        // tuning's, as before.
+        std::optional<std::array<float, 3>> mContactLand;
     };
 
     class FootfallController
@@ -515,7 +615,7 @@ namespace RagdollCore
 
         bool drivesLeg(std::size_t side) const { return mPinned[side] || mSwinging[side]; }
         // Pelvis target offsets (units down) while walking or running.
-        float pelvisDrop() const { return mPelvisDrop; }
+        float pelvisDrop() const { return mPelvisDrop + mSprintFlightBob; }
         float cushionDrop() const { return mCushionDrop; }
         const FootfallSettings& settings() const { return mSettings; }
 
@@ -524,6 +624,8 @@ namespace RagdollCore
             bool mSwinging = false;
             JPH::RVec3 mPin = JPH::RVec3::sZero(); // planted: where; swinging: where it lifted
             JPH::RVec3 mTarget = JPH::RVec3::sZero();
+            // Pure world-space touchdown before hsRelBlend mixes toward highSpeedTouchWorld.
+            JPH::RVec3 mWorldTarget = JPH::RVec3::sZero();
             float mPhase = 0.0f;
             float mDuration = 0.3f;
             float mLift = 10.0f;
@@ -535,6 +637,12 @@ namespace RagdollCore
             std::optional<std::array<float, 21>> mProgressCurve;
             std::optional<std::array<std::array<float, 21>, 3>> mPathCurve;
             JPH::Vec3 mPathStart = JPH::Vec3::sZero();
+            // Hip-relative horizontal foot offset at swing lift-off for high-speed sprinting,
+            // stored in both world vector (legacy) and pelvis-local (along travel / across left)
+            // so turning mid-swing rotates the sweep cleanly with the hips.
+            JPH::Vec3 mLiftRel = JPH::Vec3::sZero();
+            float mLiftAlong = 0.0f;
+            float mLiftAcross = 0.0f;
             std::optional<std::array<float, 21>> mStanceKnee;
             float mStanceTime = 0.0f;
             float mStanceDuration = 0.5f;
@@ -569,6 +677,8 @@ namespace RagdollCore
         static constexpr float sUnitsPerMetre = 70.4f;
 
     private:
+        struct StepWork;
+
         FootfallSettings mSettings;
         FootfallCommand mCommand;
         // Where an anchor-settle step lands about, until it lands.
@@ -582,16 +692,22 @@ namespace RagdollCore
         float mSettleClock = 0.0f;
         float mStillTime = 0.0f; // seconds the pelvis has stayed under 10 u/s (standing)
         float mSettleHoldUntil = 0.0f;
+        std::array<float, 2> mLastSettleAt{ -100.0f, -100.0f }; // mSettleClock at each foot's last settle step
         std::array<std::pair<float, JPH::Vec3>, 2> mLastSettle{
             { { -100.0f, JPH::Vec3::sZero() }, { -100.0f, JPH::Vec3::sZero() } } };
         float mSinceLanding = 0.0f;
         float mLean = 0.0f;
+        float mSideLean = 0.0f;
+        float mSideTwist = 0.0f;
+        float mTurnBank = 0.0f;
         float mExtendIntegral = 0.0f;
         int mStepsSinceStart = 0;
         std::array<float, 3> mDebug{};
         std::array<float, 2> mLegDampingScale{ 1.0f, 1.0f };
         std::array<float, 2> mLegStiffnessScale{ 1.0f, 1.0f };
         std::array<float, 2> mFootPitch{ 0.0f, 0.0f };
+        std::array<float, 2> mFootSideYaw{ 0.0f, 0.0f };
+        std::array<float, 2> mFootSideRoll{ 0.0f, 0.0f };
         std::array<float, 2> mKneeGive{ 1.0f, 1.0f };
         std::array<bool, 2> mLiftDue{ false, false };
         std::array<float, 2> mGuardHeld{ 0.0f, 0.0f }; // how far the no-cross guard moved a landing
@@ -602,7 +718,16 @@ namespace RagdollCore
         float mClock = 0.0f;
         bool mWalking = false;
         float mPelvisDrop = 0.0f;
+        float mSprintFlightBob = 0.0f;
+        // K2_FAST_SPRINT: how far the sprinter's gait has taken over from the
+        // start's own gait, 0..1 (it needs a body already up to speed).
+        float mSprintReady = 0.0f;
+        float mSprintWait = 0.0f; // s at speed, waiting for the feet to be apart
+        std::optional<double> mSprintGroundZ; // the ground's height a step ago
+        float mSprintGroundRate = 0.0f; // u/s it rises under the body
+        float mSprintLevelTime = 1.0f; // s since it was last steep
         float mSneakCrouch = 0.0f;
+        float mUphillRun = 0.0f;
         float mCrouchLength = -1.0f; // mCrouchLegs: the planted legs' cap (model units; < 0 = none)
         float mCushionDrop = 0.0f;
         std::size_t mLastLanded = 1;
@@ -610,18 +735,27 @@ namespace RagdollCore
         // long the stairs are still held to be there.
         std::size_t mSideStairNext = 2;
         float mSideStairsHold = 0.0f;
+        float mSideWalkStairs = 0.0f; // s left of mSideWalk's stairs reading
         std::optional<JPH::RVec3> mPreviousPelvis;
         JPH::Vec3 mSurplus = JPH::Vec3::sZero(); // mCapture: pelvis velocity beyond the command, filtered
         unsigned mCaptureSteps = 0, mCaptureSwaps = 0;
         // _CONTACT_LAND: the swing foot's horizontal distance to its target last step.
         std::array<float, 2> mSwingGap{ -1.0f, -1.0f };
-        // _MOTOR_LEAD: the swing goals last step (world).
+        // _MOTOR_LEAD: the swing goals last step (world) and hip-relative (model).
         std::array<std::optional<JPH::RVec3>, 2> mPreviousGoal;
+        std::array<std::optional<JPH::Vec3>, 2> mPreviousRelGoal;
         std::optional<JPH::Vec3> mPreviousCommand;
         // mTurnStep: the command 0.1 s behind, and the seconds of the window left.
         std::optional<JPH::Vec3> mLaggedCommand;
+        // Filtered facing & travel unit directions (tau ~0.16 s) for sharp-cut
+        // detection without disturbing steady curves or intentional strafes.
+        std::optional<JPH::Vec3> mLaggedForward;
+        std::optional<JPH::Vec3> mLaggedTravel;
+        float mCutHold = 0.0f;
         float mTurnStepLeft = 0.0f;
+        float mYawRate = 0.0f; // filtered CCW heading turn rate (rad/s)
         JPH::Vec3 mTurnAcceleration = JPH::Vec3::sZero();
+        std::array<std::optional<JPH::RVec3>, 2> mPreviousTurnSwingGoal;
         std::array<bool, 2> mPinned{ false, false };
         std::array<bool, 2> mSwinging{ false, false };
         std::optional<float> mRestHeight;
@@ -638,6 +772,50 @@ namespace RagdollCore
     // The reference foot's pitch (degrees, + toes down) over the swing or
     // stance: clip 0 Mixamo walk, 1 run, 2 great sword walk.
     float footfallFootPitch(int clip, bool swinging, float phase);
+
+    // Pure high-speed grounded sprint decision (K2_FAST_SPRINT): computes
+    // cadence, ground-contact duty (<= 90/speed, 45-60% dual flight), reach,
+    // flight bounce amplitude, forward lean and grounded-stance flag across
+    // `band` (default 620..760 u/s) with zero effect at or below `band[0]`.
+    struct FastSprintGait
+    {
+        float mBlend = 0.0f;
+        float mPeriod = 0.0f;
+        float mDuty = 0.0f;
+        float mTouchAhead = 0.0f;
+        float mPawBack = 0.0f;
+        float mLeanDegrees = 0.0f;
+        float mFlightBob = 0.0f;
+        bool mGroundedStance = false;
+        float mGlideBlend = 0.0f;
+    };
+
+    FastSprintGait fastSprintGait(float speed, float basePeriod, float baseDuty, std::array<float, 2> band,
+        float sideShare, float legReach, float share = 1.0f);
+
+    // Pure sprinter swing trajectory in hip-relative coordinates: heel tuck up
+    // toward the seat, high front knee (thigh near level), then active backward
+    // paw-back under the body before touchdown.
+    struct FastSprintSwingSample
+    {
+        float mAlong = 0.0f;
+        float mAlongVelocity = 0.0f;
+        float mLift = 0.0f;
+    };
+
+    FastSprintSwingSample fastSprintSwing(float phase, float liftAlong, float touchAhead, float pawBack,
+        float legReach, float swingDuration);
+
+    // Asymmetric sagittal hip cone for grounded sprinting: holds the authored
+    // cone while the thigh is behind vertical (preventing rear hyperextension
+    // on lift-off) and opens forward flexion once the thigh swings forward so
+    // high-knee drive reaches near-level cleanly.
+    float fastSprintHipPlaneCone(float authoredPlaneCone, float thighForwardRad, float fastSprintBlend);
+
+    // Scales hip and knee motor torque limits during grounded fast sprint so
+    // native joint motors drive high-knee recovery and rapid stance sweep cleanly
+    // without external linear foot forces or stance pitch-over. Returns 1.0 when off.
+    float fastSprintMotorTorqueScale(float speed, bool swinging, float fastSprintBlend, float legReach = 59.5f);
 }
 
 #endif

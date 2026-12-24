@@ -19,9 +19,11 @@
 // Pure: no Jolt, game or engine types.
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -38,6 +40,21 @@ namespace RagdollCore
     {
         return tuningText(name.c_str());
     }
+
+    // Typed switch readers built on tuningText(). Each records `name` in any
+    // active DependencyScope so Tuned<T> objects re-evaluate on live overrides.
+    // Unset, empty, or unreadable values keep `defaultValue`.
+    bool tuningBool(const char* name, bool defaultValue);
+    int tuningInt(const char* name, int defaultValue,
+        int minValue = std::numeric_limits<int>::min(),
+        int maxValue = std::numeric_limits<int>::max());
+    float tuningFloat(const char* name, float defaultValue,
+        float minValue = -std::numeric_limits<float>::infinity(),
+        float maxValue = std::numeric_limits<float>::infinity());
+    // Finite values strictly > 0 (or >= 0); invalid or out-of-domain values
+    // keep `defaultValue` instead of clamping to the boundary.
+    float tuningPositiveFloat(const char* name, float defaultValue);
+    float tuningNonNegativeFloat(const char* name, float defaultValue);
 
     // A list switch ("a,b,c") into `values`: unset or empty leaves them
     // untouched; each field read replaces its default, an unreadable field
@@ -170,6 +187,47 @@ namespace RagdollCore
     Tuned<T> tuned(F&& evaluate)
     {
         return Tuned<T>(std::forward<F>(evaluate));
+    }
+
+    // Lock-free player roll camera POV state shared between physics (rollanddodge.inl)
+    // and rendering (mwrender/camera.cpp) without coupling mwrender to Jolt/worldimp.
+    struct RollCameraPov
+    {
+        float mPitch = 0.0f;
+        float mRoll = 0.0f;
+        bool mActive = false;
+    };
+
+    namespace RollCameraPovDetail
+    {
+        struct AtomicState
+        {
+            std::atomic<float> mPitch{ 0.0f };
+            std::atomic<float> mRoll{ 0.0f };
+            std::atomic<bool> mActive{ false };
+        };
+        inline AtomicState& state()
+        {
+            static AtomicState s;
+            return s;
+        }
+    }
+
+    inline void setRollCameraPov(float pitch, float roll, bool active)
+    {
+        auto& s = RollCameraPovDetail::state();
+        s.mPitch.store(pitch, std::memory_order_relaxed);
+        s.mRoll.store(roll, std::memory_order_relaxed);
+        s.mActive.store(active, std::memory_order_release);
+    }
+
+    inline RollCameraPov getRollCameraPov()
+    {
+        const auto& s = RollCameraPovDetail::state();
+        const bool active = s.mActive.load(std::memory_order_acquire);
+        if (!active)
+            return {};
+        return { s.mPitch.load(std::memory_order_relaxed), s.mRoll.load(std::memory_order_relaxed), true };
     }
 }
 

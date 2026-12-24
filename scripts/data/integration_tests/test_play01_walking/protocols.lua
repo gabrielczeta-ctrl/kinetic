@@ -575,6 +575,22 @@ do
         segment('idle', 1), run('run', 2, 1), drawing, run('run drawn', 2, 1), segment('stop', 3),
     } }
 end
+-- Running inside the body's first second (user 12-16: "if I start running after
+-- my ragdoll is built but before it is setup ... the character will stay stuck
+-- walking/running on its toes"): the weapon drawn and the run begun 0.4 s later,
+-- so the ready rebuild comes mid-run; and a body built and run at once.
+do
+    local draw = segment('draw', 0.4)
+    draw.stance = 'weapon'
+    protocols[#protocols + 1] = { name = 'early run draw', sprint = 70, segments = {
+        segment('idle', 1), draw, run('run', 5, 1), segment('walk', 2, 1), segment('stop', 3),
+    } }
+    local built = segment('built', 0.15)
+    built.repowerAt = 0.05
+    protocols[#protocols + 1] = { name = 'early run built', sprint = 70, segments = {
+        segment('idle', 1), built, run('run', 5, 1), segment('walk', 2, 1), segment('stop', 3),
+    } }
+end
 protocols[#protocols + 1] = { name = 'run strafe turning', segments = {
     segment('idle', 1), run('turn first', 0.8, 1, 0, 0.8), run('strafe right', 3, 0, 1),
     run('strafe right turning', 2.5, 0, 1, 0.6), segment('stop', 3),
@@ -752,6 +768,153 @@ do
             view = 'top' }),
     } }
 end
+-- SWING-01 (user 12-16: "charge like horizontally to the left and then swing to the right ...
+-- the sword will swing the wrong way"): the button held, the mouse left by `charge` counts,
+-- a short pause, back to the right at a person's pace. Front, side and the player's own view.
+do
+    local function swing(charge, camera)
+        return { segment = 'steady', duration = 1.9, movement = 0, sideMovement = 0, yawRate = 0, jump = false,
+            run = false, stance = 'weapon', sideCamera = camera, overlay = true,
+            mouse = { press = 0.2, release = 0.95,
+                strokes = { { 0.25, 0.40, -charge, 0 }, { 0.50, 0.85, 700, 0 } } } }
+    end
+    protocols[#protocols + 1] = { name = 'SWING-01 left to right', segments = {
+        { segment = 'idle', duration = 1.5, movement = 0, sideMovement = 0, yawRate = 0, jump = false, run = false,
+            stance = 'weapon', sideCamera = math.pi, overlay = true },
+        swing(120, math.pi), swing(260, math.pi), swing(260, math.pi / 2), swing(260, nil),
+    } }
+end
+-- MOVES-01 (12-13, the moves seen in game): the player's kick, shove and flying kick,
+-- at an opponent standing ahead and at the air, and a strike begun in a jump. Logged by
+-- the game: RAGDOLL_KICK / _HIT / _END (flying=1 in the air), RAGDOLL_SHOVE / _HIT,
+-- RAGDOLL_AERIAL_STRIKE; the diagnostics carry both bodies' modes.
+do
+    local function act(name, duration, what, at, movement, runs)
+        local value = segment(name, duration, movement or 0, 0)
+        value.run = runs or false
+        value.act, value.actAt = what, at
+        return value
+    end
+    local function leap(runs)
+        local value = segment('jump', 0.2, 1, 0, 0, true)
+        value.run = runs or false
+        return value
+    end
+    protocols[#protocols + 1] = { name = 'MOVES-01 kick opponent', opponentAhead = 62, expectKickHit = true, segments = {
+        segment('idle', 2), act('kick', 2.0, 'kick', 0.1), segment('stop', 1.5),
+    } }
+    -- 12-15 play: a kick pressed in mid-stride with the left leg never came out
+    -- (RAGDOLL_KICK_END reason=no_plant). Eight presses spread over the stride.
+    do
+        local segments = { segment('idle', 2) }
+        for press = 0, 7 do
+            segments[#segments + 1] = act('walk_kick_' .. press, 1.7, 'kick', 0.5 + 0.07 * press, press % 2 == 0 and 1 or -1)
+            segments[#segments + 1] = segment('rest', 0.6)
+        end
+        protocols[#protocols + 1] = { name = 'MOVES-01 walking kicks', segments = segments }
+    end
+    protocols[#protocols + 1] = { name = 'MOVES-01 shove opponent', opponentAhead = 52, segments = {
+        segment('idle', 2), act('shove', 2.0, 'shove', 0.1), segment('stop', 1.5),
+    } }
+    -- The user's own character shoves at full Strength (play logs: strength=1.4).
+    protocols[#protocols + 1] = { name = 'MOVES-01 strong shove opponent', opponentAhead = 52, strength = 80, segments = {
+        segment('idle', 2), act('shove', 2.0, 'shove', 0.1), segment('stop', 2.5),
+    } }
+    protocols[#protocols + 1] = { name = 'MOVES-01 strong kick opponent', opponentAhead = 62, strength = 80, expectKickHit = true, segments = {
+        segment('idle', 2), act('kick', 2.0, 'kick', 0.1), segment('stop', 2.5),
+    } }
+    protocols[#protocols + 1] = { name = 'MOVES-01 jump kick', segments = {
+        segment('idle', 2), segment('forward', 0.8, 1), leap(), act('land', 1.2, 'kick', 0.05, 1), segment('stop', 2),
+    } }
+    protocols[#protocols + 1] = { name = 'MOVES-01 run jump kick opponent', opponentAhead = 335, expectKickHit = true, segments = {
+        segment('idle', 2), run('run', 0.9, 1), leap(true), act('land', 1.0, 'kick', 0.05, 1, true), segment('stop', 2.5),
+    } }
+    local function armed(value, click)
+        value.stance = 'weapon'
+        value.click = click or nil
+        return value
+    end
+    -- 12-15 play: twice the player's hips sank to the floor on their own feet while walking in a
+    -- fight (RAGDOLL_FALL_DECIDED cause=seat_drop). Short steps every way at a walk, with cuts.
+    do
+        local segments = { armed(segment('idle', 2.5)) }
+        local ways = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 1, -1 }, { 0, -1 }, { 1, 0 }, { -1, 1 }, { 0, 0 }, { 1, 1 }, { -1, -1 }, { 0, 1 } }
+        local times = { 0.45, 0.8, 0.3, 0.6, 0.95, 0.35, 0.7 }
+        for i = 1, 110 do
+            local way = ways[(i * 7) % #ways + 1]
+            segments[#segments + 1] = armed(segment('duel ' .. i, times[i % #times + 1], way[1], way[2],
+                (i % 4 == 0) and 1.5 or (i % 4 == 2) and -1.5 or 0), i % 3 == 0)
+        end
+        segments[#segments + 1] = armed(segment('stop', 2))
+        protocols[#protocols + 1] = { name = 'MOVES-01 duel footwork', failOnFall = true, segments = segments }
+    end
+    -- ROLL-01: rolling as part of a fight. A double tap of the dodge each way, weapon drawn, with
+    -- room to come up in; then a click as the body rises (the counter window), and a click just
+    -- before the roll, which the roll has to cancel.
+    do
+        local function tap(name, duration, movement, side)
+            local value = armed(segment(name, duration, movement, side))
+            value.act, value.actAt = 'dodge', 0
+            return value
+        end
+        local function rolls(way, clickBefore, clickAfter)
+            local list = {}
+            if clickBefore then list[#list + 1] = armed(segment('cut before', 0.12, way[2], way[3]), true) end
+            list[#list + 1] = armed(segment('walk ' .. way[1], 0.5, way[2], way[3]))
+            list[#list + 1] = tap('tap ' .. way[1], 0.15, way[2], way[3])
+            list[#list + 1] = tap('roll ' .. way[1], 1.15, way[2], way[3])
+            list[#list + 1] = armed(segment('rise ' .. way[1], 0.15), clickAfter)
+            list[#list + 1] = armed(segment('settle ' .. way[1], 2.2))
+            return list
+        end
+        local ways = { { 'forward', 1, 0 }, { 'back', -1, 0 }, { 'left', 0, -1 }, { 'right', 0, 1 },
+            { 'forward left', 1, -1 }, { 'forward right', 1, 1 } }
+        local function case(name, some, clickBefore, clickAfter, more)
+            local segments = { armed(segment('idle', 2.5)) }
+            for _, way in ipairs(some) do
+                for _, value in ipairs(rolls(way, clickBefore, clickAfter)) do segments[#segments + 1] = value end
+            end
+            segments[#segments + 1] = armed(segment('stop', 1.5))
+            local value = { name = name, expectRolls = #some, segments = segments }
+            for key, item in pairs(more or {}) do value[key] = item end
+            protocols[#protocols + 1] = value
+        end
+        case('ROLL-01 every way', ways)
+        case('ROLL-01 counter', { ways[1], ways[3], ways[4] }, false, true)
+        case('ROLL-01 out of a swing', { ways[2], ways[3] }, true, false)
+        case('ROLL-01 counter opponent', { ways[3] }, false, true, { opponentAhead = 110 })
+        case('ROLL-01 acro 90 counter', { ways[1], ways[2] }, false, true, { acrobatics = 90 })
+        -- Run out (user 12-18: "returning from a roll makes us start from full stop"): running, a
+        -- roll, the forward key held throughout; the body should come up running, not stop first.
+        do
+            local function held(name, duration)
+                local value = armed(segment(name, duration, 1, 0))
+                value.run = true
+                return value
+            end
+            local segments = { armed(segment('idle', 2.5)) }
+            for i = 1, 3 do
+                segments[#segments + 1] = held('run ' .. i, 1.2)
+                local first, second = held('tap ' .. i, 0.15), held('roll ' .. i, 1.6)
+                first.act, first.actAt, second.act, second.actAt = 'dodge', 0, 'dodge', 0
+                segments[#segments + 1] = first
+                segments[#segments + 1] = second
+                segments[#segments + 1] = held('run out ' .. i, 1.2)
+                segments[#segments + 1] = armed(segment('stand ' .. i, 1.5))
+            end
+            protocols[#protocols + 1] = { name = 'ROLL-01 run out', expectRolls = 3, segments = segments }
+        end
+        -- Standing still, one tap: the duck (no roll), then a click out of it.
+        protocols[#protocols + 1] = { name = 'ROLL-01 duck and cut', failOnFall = true, segments = {
+            armed(segment('idle', 2.5)), tap('duck', 0.6), armed(segment('cut', 0.15), true), armed(segment('settle', 2)),
+            tap('duck again', 1.5), armed(segment('stop', 1.5)),
+        } }
+    end
+    protocols[#protocols + 1] = { name = 'MOVES-01 jump strike', segments = {
+        armed(segment('idle', 2.5)), armed(segment('forward', 0.8, 1)), armed(leap()),
+        armed(segment('air', 0.1, 1), true), armed(segment('land', 1.2, 1)), armed(segment('stop', 2)),
+    } }
+end
 -- The test course (2026-09-27): the same scripted inputs every run, scored
 -- against the animation by tools/body/course_report.py. Segment names start
 -- with "c " and say what the body should be doing.
@@ -802,6 +965,85 @@ do
         part('walk again', 2.0, 1, 0),
         part('stop', 2.0, 0, 0),
     } }
+    -- 12-13 (the run past 360 u/s: the gait table's Kimodo rows, the
+    -- high-speed shaping off): Speed and Athletics 60 and 80, between the
+    -- plain run and the sprint above.
+    for _, speed in ipairs({ 60, 80 }) do
+        protocols[#protocols + 1] = { name = 'course sprint ' .. speed, sprint = speed, segments = {
+            part('stand', 2.0, 0, 0),
+            part('walk', 1.0, 1, 0),
+            part('run', 3.0, 1, 0, true),
+            part('walk again', 2.0, 1, 0),
+            part('stop', 2.0, 0, 0),
+        } }
+    end
+    -- 12-15 (the bounding run past 600 u/s): ~640, 750, 860 and 980 u/s.
+    for _, speed in ipairs({ 120, 140, 160, 180 }) do
+        protocols[#protocols + 1] = { name = 'course sprint ' .. speed, sprint = speed, segments = {
+            part('stand', 2.0, 0, 0),
+            part('walk', 1.0, 1, 0),
+            part('run', speed <= 120 and 4.0 or speed <= 140 and 3.4 or speed <= 160 and 3.0 or 2.6, 1, 0, true),
+            part('stop', 2.0, 0, 0),
+        } }
+    end
+    -- Roll straight out of a fast sprint (~860 u/s): sprint must not close the hips while the roll tucks.
+    do
+        local tap = part('tap', 0.15, 1, 0, true)
+        tap.act, tap.actAt = 'dodge', 0
+        local roll = part('roll', 1.15, 1, 0, true)
+        roll.act, roll.actAt = 'dodge', 0
+        protocols[#protocols + 1] = { name = 'course sprint roll', sprint = 160, expectRolls = 1, segments = {
+            part('stand', 1.5, 0, 0),
+            part('walk', 0.8, 1, 0),
+            part('run', 1.8, 1, 0, true),
+            tap,
+            roll,
+            part('stop', 2.5, 0, 0),
+        } }
+    end
+    -- 12-15: the mouse flicked 90 degrees in 0.1 s in a run, left and right, and then round.
+    for _, speed in ipairs({ 70, 100 }) do
+        protocols[#protocols + 1] = { name = 'course cut ' .. speed, sprint = speed, segments = {
+            part('stand', 1.0, 0, 0),
+            part('run', 1.8, 1, 0, true),
+            part('flick', 0.1, 1, 0, true, 15.7), part('cut one', 1.4, 1, 0, true),
+            part('flick', 0.1, 1, 0, true, -15.7), part('cut two', 1.4, 1, 0, true),
+            part('flick', 0.2, 1, 0, true, 15.7), part('turn back', 1.6, 1, 0, true),
+            part('stop', 2.0, 0, 0),
+        } }
+    end
+    -- 12-17: very fast (~860 and ~1090 u/s) round bends, through a flick of the mouse, sideways and to
+    -- a stop, which the straight sprints above never ask for.
+    for _, speed in ipairs({ 160, 200 }) do
+        protocols[#protocols + 1] = { name = 'course fast turns ' .. speed, sprint = speed, segments = {
+            part('stand', 1.0, 0, 0),
+            part('run', 1.2, 1, 0, true),
+            part('bend left', 2.6, 1, 0, true, -1.6),
+            part('bend right', 2.6, 1, 0, true, 1.6),
+            part('flick', 0.1, 1, 0, true, 15.7), part('after flick', 1.2, 1, 0, true),
+            part('strafe', 1.0, 0, 1, true), part('strafe back', 1.0, 0, -1, true),
+            part('stop', 2.0, 0, 0),
+        } }
+    end
+    -- 12-15: sideways at a played character's speed. Every other strafe case runs the
+    -- slow test character (~170 u/s), so the limp at 320-450 u/s went unseen.
+    for _, speed in ipairs({ 70, 100 }) do
+        protocols[#protocols + 1] = { name = 'course strafe ' .. speed, sprint = speed, segments = {
+            part('stand', 1.0, 0, 0),
+            part('strafe right', 2.5, 0, 1, true),
+            part('strafe left', 2.5, 0, -1, true),
+            part('back', 2.0, -1, 0, true),
+            part('diagonal', 2.0, 1, 1, true),
+            part('stop', 2.0, 0, 0),
+        } }
+    end
+    -- Pure fast strafe (~900 u/s) to exercise sprintShare sideways fallback.
+    protocols[#protocols + 1] = { name = 'course strafe 900', sprint = 205, segments = {
+        part('stand', 1.0, 0, 0),
+        part('strafe right', 2.2, 0, 1, true),
+        part('strafe left', 2.2, 0, -1, true),
+        part('stop', 2.0, 0, 0),
+    } }
     -- User 11-09 ("left arm still stiff with weapon sheathed"): in play the
     -- rig is rebuilt from the ready stance once the weapon has been drawn
     -- (RAGDOLL_READY_REBUILD); 'course sprint' never draws it.
@@ -838,6 +1080,14 @@ do
             part('run', 4.0, 1, 0, true),
             part('walk again', 2.0, 1, 0),
             part('stop', 2.0, 0, 0),
+        } }
+    end
+    -- 12-17: the same hillside very fast (~860 u/s), up and down.
+    for direction, place in pairs({ up = { 1.026, util.vector3(-17258, -11291, 600) },
+        down = { 1.026 - math.pi, util.vector3(-15743, -10374, 1400) } }) do
+        protocols[#protocols + 1] = { name = 'course balmora fast ' .. direction, sprint = 160,
+            initialYaw = place[1], exterior = place[2], allowFall = true, segments = {
+            part('stand', 1.5, 0, 0), part('run', 3.0, 1, 0, true), part('stop', 2.0, 0, 0),
         } }
     end
     hill('up', 1.026, util.vector3(-17258, -11291, 600))
@@ -1030,8 +1280,18 @@ do
                 segments = { seg('idle', 1), seg('up', 4.5, 1), seg('stop', 2) } })
             add({ name = 'SLOPE-01 run up ' .. ramp[1], anchor = 'up', start = foot, initialYaw = math.pi / 2,
                 segments = { seg('idle', 1), seg('up', 2.5, 1, 0, true), seg('stop', 2) } })
+            -- 12-15: sideways and diagonally up it and back down, at a played character's speed.
+            add({ name = 'SLOPE-01 run strafe ' .. ramp[1], anchor = 'up', sprint = 70, start = foot, initialYaw = 0,
+                segments = { seg('idle', 1), seg('strafe up', 2, 0, 1, true), seg('strafe down', 2, 0, -1, true), seg('stop', 2) } })
+            add({ name = 'SLOPE-01 run diagonal ' .. ramp[1], anchor = 'up', sprint = 70, start = foot, initialYaw = math.pi / 4,
+                segments = { seg('idle', 1), seg('diagonal up', 2, 1, 1, true), seg('diagonal down', 2, -1, -1, true),
+                    seg('stop', 2) } })
         end
     end
+    -- 12-15: the tall stairs strafed down and up again at that speed.
+    add({ name = 'STAIRJUMP-01 run strafe', anchor = 'down', sprint = 70, start = util.vector3(-2950, -1800, 256),
+        initialYaw = 0, segments = { seg('idle', 1.5), seg('strafe down', 2, 0, -1, true), seg('strafe up', 2, 0, 1, true),
+            seg('stop', 3) } })
 end
 lookSequence('turn', false, { { 4.5, 1, 0, 1.2 } }, 2.5)
 lookSequence('run turn', true, { { 4.5, 1, 0, 1.5 } }, 2.5)

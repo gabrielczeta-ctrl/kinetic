@@ -1,6 +1,7 @@
 openmw_add_executable(ragdollcore-tests
     main.cpp
     testactivebody.cpp
+    testaithreat.cpp
     testfootfall.cpp
     testfootfallgait.cpp
     testanatomicalhinge.cpp
@@ -11,65 +12,83 @@ openmw_add_executable(ragdollcore-tests
     testbalancecontacts.cpp
     testbalanceepisodes.cpp
     testbehavior.cpp
+    testbladebind.cpp
+    testbodylifecycle.cpp
     testbodylease.cpp
     testposecomposer.cpp
     testsituation.cpp
     teststaggerplan.cpp
+    teststancefade.cpp
+    testbalancecontroller.cpp
+    testimpulsereaction.cpp
+    teststumblecatch.cpp
+    testspellblow.cpp
+    teststrayshot.cpp
     testnpcpopulation.cpp
-    testpathcount.cpp
-    testpipeline.cpp
     testkinetic2phase34.cpp
     testkinetic2phase34b.cpp
+    testmotiontrack.cpp
     testkinetic2stride.cpp
+    testkineticconfig.cpp
     testplaydefaults.cpp
     teststeparbiter.cpp
+    testarmarbiter.cpp
+    testcapsulefollow.cpp
     teststepplanner.cpp
     testswitchregistry.cpp
+    testtargetlock.cpp
     teststridesim.cpp
     testwheelaim.cpp
     testwheeloutput.cpp
     testwheelplanner.cpp
     testcontactoutcome.cpp
+    testjumpcharge.cpp
+    testkickpath.cpp
+    testfootwork.cpp
+    testshovepath.cpp
+    testaerialstrike.cpp
+    testcreaturecombat.cpp
     testlodge.cpp
     testcutwheel.cpp
     testhaftfit.cpp
     testfistcontrol.cpp
+    testfistplanner.cpp
     testfiststeer.cpp
     testpalmparry.cpp
     testnpcshove.cpp
+    testcrowdroom.cpp
     testhanddrive.cpp
     testreactioncontroller.cpp
     testbuilder.cpp
+    testcombatconfig.cpp
     testcombatstate.cpp
+    testcombatturn.cpp
     testcontactreduction.cpp
     testcontroller.cpp
     testduelscenario.cpp
-    testgaitcontroller.cpp
     testhitreaction.cpp
+    testlocomotionsteering.cpp
+    testtwoboneik.cpp
     testimpactdamage.cpp
+    testswingstats.cpp
+    testlegstep.cpp
+    testrootstep.cpp
     testlimbclearance.cpp
     testlocalizedinjury.cpp
     testpassiveragdoll.cpp
     testphysicaldefense.cpp
     testdueltactics.cpp
     testarmstrain.cpp
+    testreactionshape.cpp
     testduelread.cpp
+    testendgamedeath.cpp
     testrecoverycontrol.cpp
     teststrideswing.cpp
     testfallprotect.cpp
     testprofile.cpp
-    testreactionloop.cpp
     testreactionmechanics.cpp
     testreactionpipeline.cpp
-    testreactionviewer.cpp
-    testreferencegait.cpp
-    testreferencematrix.cpp
-    testbehavior.cpp
-    testreactionpipeline.cpp
-    testreactionmechanics.cpp
     testreplay.cpp
-    testscenario.cpp
-    testscenarioinput.cpp
     teststrikecooldown.cpp
     testswingtrajectory.cpp
     testsupportgrip.cpp
@@ -77,15 +96,15 @@ openmw_add_executable(ragdollcore-tests
     testtuning.cpp
     testweaponcontact.cpp
     testweaponalignment.cpp
+    testweaponstrings.cpp
     testwound.cpp
     testwoundheal.cpp
     testweaponswing.cpp
-    feedbackpilot.cpp
 )
 
 target_link_libraries(ragdollcore-tests
     GTest::GTest
-    ragdollcore
+    ragdollcore_sim
 )
 
 # The shipped ragdoll data (the gait table sanity test reads it).
@@ -112,4 +131,4 @@ endif()
 # the get-up trainer (trainer.cpp).
 openmw_add_executable(ragdollcore-trainer trainer.cpp)
 # The course loads the game's authored profile (components/ragdollprofile).
-target_link_libraries(ragdollcore-trainer ragdollcore components)
+target_link_libraries(ragdollcore-trainer ragdollcore_sim components)

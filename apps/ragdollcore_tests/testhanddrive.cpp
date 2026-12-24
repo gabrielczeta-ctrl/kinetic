@@ -196,4 +196,35 @@ namespace
         EXPECT_GT(std::abs((with.mTorque[0] - without.mTorque[0]).GetY()), 0.0f);
         EXPECT_TRUE(with.mTorque[1].IsClose(without.mTorque[1], 1e-4f));
     }
+
+    TEST(HandDriveTest, ReversalVelocitySpikeIsBoundedOnlyWhenOptedIn)
+    {
+        HandChain chain = straightArm();
+        chain.mBody[3].mCenterOfMass = chain.mJoint[2];
+        chain.mTurnInertia = 3500.0f;
+        chain.mHandAngularVelocity = JPH::Vec3(0.0f, 0.0f, -30.0f);
+        chain.mGripVelocity = JPH::Vec3(-500.0f, 0.0f, 0.0f);
+
+        HandDriveGoal goal = holdStill(chain);
+        goal.mGrip += JPH::RVec3(50.0f, 0.0f, 0.0f);
+        goal.mGripVelocity = JPH::Vec3(1500.0f, 0.0f, 0.0f);
+        goal.mRotation = JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), 1.5f);
+        goal.mAngularVelocity = JPH::Vec3(0.0f, 0.0f, 120.0f);
+
+        HandDriveGains gains = handDriveGains(10.0f, 1.0f, 1.32f);
+        gains.mComputeRotation = true;
+        gains.mRotationTorque = false;
+        gains.mGravity = false;
+        const HandDriveOutput unclamped = solveHandDrive(chain, goal, gains, sGravity);
+
+        gains.mClampTotalLinear = true;
+        gains.mClampTotalAngular = true;
+        const HandDriveOutput clamped = solveHandDrive(chain, goal, gains, sGravity);
+
+        const float inertia = 3500.0f + chain.mBody[2].mMass * 9.0f;
+        EXPECT_GT(unclamped.mRotationTorque.Length(), 2.0f * gains.mMaxAngularAcceleration * inertia);
+        EXPECT_GT(unclamped.mForce.Length(), 2.0f * gains.mMaxAcceleration * unclamped.mEffectiveMass);
+        EXPECT_LE(clamped.mRotationTorque.Length(), 2.0f * gains.mMaxAngularAcceleration * inertia * 1.001f);
+        EXPECT_LE(clamped.mForce.Length(), 2.0f * gains.mMaxAcceleration * clamped.mEffectiveMass * 1.001f);
+    }
 }

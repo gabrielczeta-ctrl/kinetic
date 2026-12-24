@@ -1,0 +1,5 @@
+player->sethealth 500
+placeatpc "imperial guard" 1 250 0
+placeatpc "hlaalu guard" 1 250 2
+"imperial guard"->startcombat "hlaalu guard"
+"hlaalu guard"->startcombat "imperial guard"

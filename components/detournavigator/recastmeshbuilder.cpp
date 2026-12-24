@@ -245,7 +245,7 @@ namespace DetourNavigator
         const JPH::uint num = shape.GetNumSubShapes();
         for (JPH::uint i = 0; i < num; ++i)
         {
-            auto childTransform = getSubShapeTransform(shape.GetSubShape(i));
+            auto childTransform = getSubShapeTransform(shape, shape.GetSubShape(i));
             addObject(*shape.GetSubShape(i).mShape.GetPtr(), childTransform * transform, areaType);
         }
     }
@@ -355,7 +355,7 @@ namespace DetourNavigator
                     processTriangle(transformed.data(), 0, triangleIndex);
             }
         };
-        walkShapeTriangles(shape, bounds, walkerFunc);
+        walkShapeTriangles(shape, bounds, walkerFunc, shape.GetCenterOfMass());
         // walkShapeTriangles(shape, bounds, walkerFunc, Misc::Convert::toJolt<JPH::Vec3>(transform.getTrans()),
         //   Misc::Convert::toJolt(transform.getRotate()), Misc::Convert::toJolt<JPH::Vec3>(transform.getScale()));
     }
@@ -398,6 +398,6 @@ namespace DetourNavigator
                 processTriangle(transformed.data(), partId, triangleIndex);
             }
         };
-        walkShapeTriangles(shape, bounds, walkerFunc);
+        walkShapeTriangles(shape, bounds, walkerFunc, shape.GetCenterOfMass());
     }
 }

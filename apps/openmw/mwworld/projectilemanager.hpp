@@ -56,6 +56,12 @@ namespace MWWorld
         void launchProjectile(const MWWorld::Ptr& actor, const MWWorld::ConstPtr& projectile, const osg::Vec3f& pos,
             const osg::Quat& orient, const MWWorld::Ptr& bow, float speed, float attackStrength, float attackWindUp);
 
+        // NET-02 duel: spawn a remote opponent's synced magic bolt or ranged projectile from the puppet.
+        void spawnNetMagicBolt(
+            const ESM::RefId& spellId, const MWWorld::Ptr& caster, const osg::Vec3f& pos, const osg::Quat& orient);
+        void spawnNetProjectile(const MWWorld::Ptr& actor, const ESM::RefId& ammoId, const ESM::RefId& bowId,
+            const osg::Vec3f& pos, const osg::Quat& orient, float speed, float attackStrength, float attackWindUp);
+
         void updateCasters();
 
         void update(float dt);

@@ -60,6 +60,9 @@ namespace RagdollCore
     // down-left, down, down-right.
     const WheelLines& weaponLines();
     const WheelLines& fistLines();
+    // Dedicated fast lead-jab line (zero backward telegraph pullback, tight shoulder pop)
+    // paired with the heavier rear cross in 1-2 boxing combos.
+    const AttackLine& fistJabLine();
     // K2_SPEAR_SWEEP: the sword lines with a long haft's own left-to-right sweep.
     const WheelLines& spearLines();
     // K2_HAFT_LINES: a long haft's own swings, authored by both hands (the
@@ -68,6 +71,15 @@ namespace RagdollCore
     // the dragged thrust side-on, the support hand beside its own hip.
     // K2_HAFT_GUARD's `ownGuard`: the guard with the butt beside the support hip.
     const WheelLines& haftLines(bool deepChop = false, bool ownThrust = false, bool ownGuard = false);
+    // Heavy two-handed battleaxes and warhammers (AxeTwoHand / BluntTwoClose):
+    // grounded forward guard, high committed overhead chops, wide shoulder-driven
+    // cleaves, and short two-handed haft-jabs instead of collar-level sword flicks.
+    const WheelLines& heavyAxeLines();
+    // Two-handed greatswords and claymores (LongBladeTwoHand): poised two-handed
+    // half-point guard in front of the ribs, responsive overhead Zornhau/Scheitelhau
+    // chops, and wide sweeps that finish poised in front of the hips instead of
+    // wrapping behind the back.
+    const WheelLines& greatswordLines();
 
     struct ChamberPose
     {
@@ -117,6 +129,8 @@ namespace RagdollCore
         bool mShort = false; // fists and daggers
         bool mPlayer = true;
         float mControl = 1.0f; // weapon control 0..1 (skill, Agility, Luck, fatigue)
+        float mSkill = 100.0f; // raw weapon skill (full speed at 100+, ~0.68x at 30, ~0.50x at <= 15)
+        float mFatigue = 1.0f; // current / base fatigue 0..1 (drags cadence below 45%)
         bool mPlayerRiposte = false; // the player's click within the riposte window
         bool mNpcRiposte = false; // an NPC's riposte (its parry won within the window)
         float mChainFlowGain = 0.0f; // 0..1, how well a chain flows (Meyer's square)
@@ -133,6 +147,11 @@ namespace RagdollCore
         // cut and return seconds (/ the response); a wind-up of 0 = the
         // weapon's weight pace.
         float mSpearThrustWind = 0.0f, mSpearThrustCut = 0.0f, mSpearThrustReturn = 0.0f;
+        // K2_THREAT: per-swing NPC pacing scales (1.0 = exact default).
+        float mNpcWindScale = 1.0f;
+        float mNpcChamberHoldScale = 1.0f;
+        float mNpcCutTimeScale = 1.0f;
+        float mNpcReleaseHoldScale = 1.0f;
     };
 
     struct Pace

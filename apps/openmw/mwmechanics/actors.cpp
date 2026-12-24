@@ -18,6 +18,8 @@
 #include <components/esm3/loadmgef.hpp>
 #include <components/esm3/loadstat.hpp>
 
+#include <ragdollcore/jumpcharge.hpp>
+
 #include "../mwworld/cellstore.hpp"
 #include "../mwworld/class.hpp"
 #include "../mwworld/datetimemanager.hpp"
@@ -29,6 +31,7 @@
 
 #include "../mwbase/dialoguemanager.hpp"
 #include "../mwbase/environment.hpp"
+#include "../mwbase/inputmanager.hpp"
 #include "../mwbase/luamanager.hpp"
 #include "../mwbase/mechanicsmanager.hpp"
 #include "../mwbase/soundmanager.hpp"
@@ -375,7 +378,34 @@ namespace MWMechanics
             {
                 mov.mPosition[0] = controls.mSideMovement;
                 mov.mPosition[1] = controls.mMovement;
-                if (controls.mJump)
+                bool suppressJumpForRoll = false;
+                if (isPlayer && controls.mJump)
+                {
+                    const bool crouching = controls.mSneak || stats.getStance(CreatureStats::Stance_Sneak);
+                    MWBase::World* world = MWBase::Environment::get().getWorld();
+                    // Ctrl + Jump is the small hop (CharacterController), although Left Ctrl is also the
+                    // default Sneak key: only a crouch held some other way rolls.
+                    const bool smallHop = RagdollCore::jumpChargeSettings().mEnabled
+                        && MWBase::Environment::get().getInputManager()->isCtrlHeld();
+                    if (crouching && !smallHop && world && world->isActorPoweredRagdoll(ptr) && world->isOnGround(ptr)
+                        && !world->isSwimming(ptr) && !world->isFlying(ptr) && !stats.getKnockedDown())
+                    {
+                        // Crouch held + E (Jump) pressed: perform a controlled ground combat roll
+                        // along WASD movement direction (or forward if standing still) instead of jumping!
+                        const float yaw = ptr.getRefData().getPosition().rot[2];
+                        const osg::Vec3f fwd(std::sin(yaw), std::cos(yaw), 0.f);
+                        const osg::Vec3f right(std::cos(yaw), -std::sin(yaw), 0.f);
+                        osg::Vec3f dir = right * controls.mSideMovement + fwd * controls.mMovement;
+                        if (dir.length2() > 1e-4f)
+                            dir.normalize();
+                        else
+                            dir = fwd;
+                        dir.z() = 1.f; // explicit crouch-roll trigger flag
+                        if (world->requestActorRagdollDodge(ptr, dir))
+                            suppressJumpForRoll = true;
+                    }
+                }
+                if (controls.mJump && !suppressJumpForRoll)
                     mov.mPosition[2] = 1;
                 mov.mRotation[0] = controls.mPitchChange;
                 mov.mRotation[1] = 0;
@@ -1820,6 +1850,22 @@ namespace MWMechanics
 
                 if (cls.isEssential(actor.getPtr()))
                     MWBase::Environment::get().getWindowManager()->messageBox("#{sKilledEssential}");
+
+                // Ensure non-melee deaths (falls, spells, poison, traps, drowning,
+                // creature strikes, console kills) immediately enter physical/passive
+                // ragdoll for the player (whose Result_DeathAnimJustFinished skips
+                // enableActorCollision) and for already-powered NPCs. Idempotent if
+                // recordActorKillingBlow already started the ragdoll death.
+                if (Settings::game().mEnablePassiveRagdolls)
+                {
+                    MWBase::World* world = MWBase::Environment::get().getWorld();
+                    if (actor.getPtr() == getPlayer() || world->isActorPoweredRagdoll(actor.getPtr()))
+                    {
+                        if (actor.getPtr() == getPlayer())
+                            world->useDeathCamera();
+                        world->enableActorCollision(actor.getPtr(), false);
+                    }
+                }
             }
             else if (killResult == CharacterController::Result_DeathAnimJustFinished)
             {
@@ -2420,7 +2466,14 @@ namespace MWMechanics
             if (ptr == getPlayer() || !isConscious(ptr) || ptr.getClass().getCreatureStats(ptr).isParalyzed())
                 continue;
             MWMechanics::AiSequence& seq = ptr.getClass().getCreatureStats(ptr).getAiSequence();
+            const osg::Vec3f before = ptr.getRefData().getPosition().asVec3();
             seq.fastForward(ptr);
+            // A package that put the actor somewhere else (AiWander on another
+            // pathgrid node, AiTravel at its destination) did not move its
+            // powered body: built again where the actor now stands.
+            const MWWorld::Ptr placed = actor.getPtr();
+            if (!placed.isEmpty() && (placed.getRefData().getPosition().asVec3() - before).length2() > 1.0f)
+                MWBase::Environment::get().getWorld()->rebuildActorPoweredRagdoll(placed);
         }
     }
 

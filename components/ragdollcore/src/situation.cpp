@@ -62,6 +62,19 @@ namespace RagdollCore
         }
     }
 
+    const char* slopeSourceName(SlopeSource source)
+    {
+        switch (source)
+        {
+            case SlopeSource::Foot:
+                return "foot";
+            case SlopeSource::Body:
+                return "body";
+            default:
+                return "none";
+        }
+    }
+
     float signedDistanceToPolygon(const std::vector<BalanceVec2>& polygon, const BalanceVec2& p)
     {
         if (polygon.empty())
@@ -166,9 +179,13 @@ namespace RagdollCore
             {
                 s.mSlopeDegrees = f.mSlopeDegrees;
                 s.mDownhill = f.mDownhill;
+                s.mSlopeSource = SlopeSource::Foot;
             }
         if (s.mSlopeDegrees <= 0.0f && underBody)
+        {
             slopeOf(*underBody, s.mSlopeDegrees, s.mDownhill);
+            s.mSlopeSource = SlopeSource::Body;
+        }
         {
             const float reference = s.mGroundUnderBody ? s.mGroundHeight
                 : static_cast<float>(std::min(in.mFeet[0].GetZ(), in.mFeet[1].GetZ()));
@@ -236,7 +253,8 @@ namespace RagdollCore
             if (mLastCapsule && mCapsuleTime > 0.0f)
             {
                 const JPH::Vec3 v = JPH::Vec3(in.mCapsule - *mLastCapsule) / mCapsuleTime;
-                if (horizontalLength(v) <= 2000.0f && std::abs(v.GetZ()) <= 2000.0f)
+                const float teleportSpeed = std::max(2000.0f, horizontalLength(in.mCommandVelocity) * 2.5f);
+                if (horizontalLength(v) <= teleportSpeed && std::abs(v.GetZ()) <= teleportSpeed)
                 {
                     const JPH::Vec3 slip(
                         v.GetX() - in.mCommandVelocity.GetX(), v.GetY() - in.mCommandVelocity.GetY(), 0.0f);

@@ -1,0 +1,35 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "reaction-gallery",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "http.server", "8771", "--bind", "127.0.0.1", "--directory", "build/overnight/round4/gallery"],
+      "port": 8771
+    },
+    {
+      "name": "systems-docs",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "http.server", "8772", "--bind", "127.0.0.1", "--directory", "docs/ragdoll"],
+      "port": 8772
+    },
+    {
+      "name": "kinetic-page",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "http.server", "8773", "--bind", "127.0.0.1", "--directory", "dist/showcase-release-0.3/page"],
+      "port": 8773
+    },
+    {
+      "name": "video-review",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["tools/video-review/server.py", "--port", "8765"],
+      "port": 8765
+    },
+    {
+      "name": "step-viewer",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["tools/video-review/steps_server.py", "--port", "8775"],
+      "port": 8775
+    }
+  ]
+}

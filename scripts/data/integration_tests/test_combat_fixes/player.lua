@@ -12,6 +12,7 @@ local cameraReady = false
 local handlers = {}
 local inspectCamera, savedCamera
 local aimPoint, aimFrames
+local ownLongBlade, ownSpear, ownBluntWeapon = nil, nil, nil
 local function updateContactAim()
     if not aimPoint then return end
     aimFrames = aimFrames + 1
@@ -21,17 +22,31 @@ local function updateContactAim()
     local pitch = math.atan2(-delta.z, math.sqrt(delta.x * delta.x + delta.y * delta.y))
     local yawError = (yaw - camera.getYaw() + math.pi) % (2 * math.pi) - math.pi
     local pitchError = pitch - camera.getPitch()
-    local function pixels(value) return math.floor(math.max(-64, math.min(64, value * 256)) + 0.5) end
+    local function pixels(value)
+        if math.abs(value) < 0.003 then return 0 end
+        local step = value * 80
+        if math.abs(step) < 1 then return value > 0 and 1 or -1 end
+        return math.floor(math.max(-24, math.min(24, step)) + 0.5)
+    end
     local x, y = pixels(yawError), pixels(pitchError)
     local viewport = camera.worldToViewportVector(aimPoint)
     local screen = require('openmw.ui').screenSize()
-    if math.abs(yawError) < 0.006 and math.abs(pitchError) < 0.006
-        and math.abs(viewport.x - screen.x / 2) < 4 and math.abs(viewport.y - screen.y / 2) < 4 then
+    local fpPitchClamped = camera.getMode() == camera.MODE.FirstPerson
+        and pitch > 1.132 and camera.getPitch() >= 1.130 and pitchError > 0
+    local yawOk = math.abs(yawError) < (fpPitchClamped and 0.008 or 0.006)
+        and math.abs(viewport.x - screen.x / 2) < (fpPitchClamped and 5 or 4)
+    local pitchOk = fpPitchClamped
+        or (math.abs(pitchError) < 0.006 and math.abs(viewport.y - screen.y / 2) < 4)
+    if yawOk and pitchOk then
         print('PLAY04_AIM_READY point=' .. tostring(aimPoint)
-            .. ' viewport=' .. tostring(viewport))
+            .. ' viewport=' .. tostring(viewport) .. (fpPitchClamped and ' clamped=1' or ''))
         core.sendGlobalEvent('fixAimReady', true)
         aimPoint = nil
     else
+        if aimFrames == 201 then
+            print(string.format('PLAY04_AIM_SLOW yawErr=%.4f pitchErr=%.4f wantPitch=%.3f camPitch=%.3f vp=%.1f,%.1f scr=%.0f,%.0f mode=%s',
+                yawError, pitchError, pitch, camera.getPitch(), viewport.x, viewport.y, screen.x, screen.y, tostring(camera.getMode())))
+        end
         core.sendGlobalEvent('fixAimMotion', { x = x, y = y })
     end
 end
@@ -149,6 +164,19 @@ handlers.fixSetFatigue = function(share)
     local fatigue = types.Actor.stats.dynamic.fatigue(self)
     fatigue.current = fatigue.base * share
 end
+-- RAM-01 / SHOVE-RUN-01: Speed and Athletics for the case (the run's speed
+-- goes by both); false restores the player's own.
+local ownSpeed, ownAthletics
+handlers.fixPlayerSprint = function(value)
+    local speed = types.Actor.stats.attributes.speed(self)
+    local athletics = types.NPC.stats.skills.athletics(self)
+    ownSpeed = ownSpeed or speed.base
+    ownAthletics = ownAthletics or athletics.base
+    speed.base = value or ownSpeed
+    athletics.base = value or ownAthletics
+    print(string.format('FIX_SPRINT speed=%d athletics=%d strength=%d', speed.base, athletics.base,
+        types.Actor.stats.attributes.strength(self).base))
+end
 -- SWIM-01: walk/swim forward (1) or stand (0).
 local moveForward = 0
 local lastSwimming = nil
@@ -165,12 +193,28 @@ handlers.fixPlayerConfigure = function(data)
     camera.setMode(data.firstPerson and camera.MODE.FirstPerson or camera.MODE.ThirdPerson)
     camera.setPreferredThirdPersonDistance(180)
     camera.setPitch(data.pitch or (data.firstPerson and 0 or 0.15))
-    camera.setYaw(0)
+    camera.setYaw(data.yaw or 0)
     cameraReady = true
     interfaces.Controls.overrideMovementControls(true)
     local equipment = {}
     if data.weapon then
         equipment[types.Actor.EQUIPMENT_SLOT.CarriedRight] = types.Actor.inventory(self):find(data.weapon)
+    end
+    -- AIM-06: Long Blade as asked (50 and up chains a click into the next attack), else the player's own.
+    do
+        local skill = types.NPC.stats.skills.longblade(self)
+        ownLongBlade = ownLongBlade or skill.base
+        skill.base = data.longBlade or ownLongBlade
+    end
+    do
+        local skill = types.NPC.stats.skills.spear(self)
+        ownSpear = ownSpear or skill.base
+        skill.base = data.spear or ownSpear
+    end
+    do
+        local skill = types.NPC.stats.skills.bluntweapon(self)
+        ownBluntWeapon = ownBluntWeapon or skill.base
+        skill.base = data.bluntWeapon or ownBluntWeapon
     end
     -- RANGED-01 / SPELL-01: skilled enough that vanilla's rolls land.
     if data.ammo or data.spell or data.marksman then
@@ -210,6 +254,11 @@ end
 local closeMenus = false
 handlers.fixCloseMenus = function(on) closeMenus = on end
 handlers.fixPlayerDraw = function() types.Actor.setStance(self, types.Actor.STANCE.Weapon) end
+-- FIST-08 (R3 Fists 11-25): the player's health refilled every update (nil
+-- = off); its longsword NPC killed the player (348 health in 9 blows) in the
+-- unguarded phase, so the guard phases never ran.
+local refillHealth = nil
+handlers.fixPlayerHealth = function(value) refillHealth = value end
 return {
     eventHandlers = handlers,
     engineHandlers = {
@@ -224,6 +273,11 @@ return {
             updateContactAim()
         end,
         onUpdate = function()
+            if refillHealth then
+                local health = types.Actor.stats.dynamic.health(self)
+                health.base = refillHealth
+                health.current = refillHealth
+            end
             if not cameraReady then
                 camera.setMode(camera.MODE.ThirdPerson)
                 camera.setPreferredThirdPersonDistance(180)

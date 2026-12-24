@@ -45,6 +45,7 @@ namespace MWInput
 
         bool actionIsActive(int id) const;
         float getActionValue(int id) const; // returns value in range [0, 1]
+        bool consumeJumpActionPressed();
 
         SDL_GameController* getControllerOrNull() const;
 
@@ -73,6 +74,7 @@ namespace MWInput
 
         std::unique_ptr<InputControlSystem> mInputBinder;
         std::unique_ptr<BindingsListener> mListener;
+        bool mJumpActionPressed = false;
 
         std::filesystem::path mUserFile;
 

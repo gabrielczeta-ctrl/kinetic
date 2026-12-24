@@ -34,6 +34,7 @@
 #include "../mwbase/mechanicsmanager.hpp"
 #include "../mwbase/world.hpp"
 #include "../mwmechanics/combat.hpp"
+#include "../mwphysics/playerclickline.hpp"
 #include "../mwmechanics/creaturestats.hpp"
 #include "../mwinput/actions.hpp"
 #include "../mwinput/inputmanagerimp.hpp"
@@ -583,6 +584,20 @@ namespace MWLua
             result["clashSlides"] = state->mClashSlides;
             result["kicks"] = state->mKicks;
             result["kickHits"] = state->mKickHits;
+            result["dodges"] = state->mDodges;
+            result["dodgeRolls"] = state->mDodgeRolls;
+            result["rollStands"] = state->mRollStands;
+            {
+                sol::table strikeResults(thisState, sol::create);
+                strikeResults["attacks"] = state->mStrikeResults.mAttacks;
+                strikeResults["touched"] = state->mStrikeResults.mTouched;
+                strikeResults["guarded"] = state->mStrikeResults.mGuarded;
+                strikeResults["interrupted"] = state->mStrikeResults.mInterrupted;
+                strikeResults["short"] = state->mStrikeResults.mShort;
+                strikeResults["notMade"] = state->mStrikeResults.mNotMade;
+                result["strikeResults"] = std::move(strikeResults);
+            }
+            result["targetLocked"] = ptr == getWorld().getPlayerPtr() && getWorld().isPlayerTargetLocked();
             result["dazeTime"] = state->mDazeTime;
             result["dazeDrop"] = state->mDazeDrop;
             result["dazeCount"] = state->mDazeCount;
@@ -1272,6 +1287,22 @@ namespace MWLua
             }, "InjectRagdollTestMouseInput");
         };
 
+        // A key down or up, as SDL reports it (the input bindings see it like a real one).
+        api["injectKey"] = [context](int scancode, bool down) {
+            if (scancode <= 0 || scancode >= SDL_NUM_SCANCODES)
+                throw std::runtime_error("Unknown test key");
+            context.mLuaManager->addAction([scancode, down] {
+                SDL_Event event{};
+                event.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+                event.key.windowID = SDL_GetWindowID(getRagdollTestWindow());
+                event.key.state = down ? SDL_PRESSED : SDL_RELEASED;
+                event.key.keysym.scancode = static_cast<SDL_Scancode>(scancode);
+                event.key.keysym.sym = SDL_GetKeyFromScancode(event.key.keysym.scancode);
+                if (SDL_PushEvent(&event) != 1)
+                    throw std::runtime_error("Unable to queue test key input");
+            }, "InjectRagdollTestKey");
+        };
+
         // The pilot channel (tools/body/pilot.py, the test_pilot suite): an
         // outside process plays the player through the test seams. Lua posts
         // one observation line to <OPENMW_RAGDOLL_PILOT_DIR>/obs.jsonl and
@@ -1404,6 +1435,26 @@ namespace MWLua
             }, "ApplyRagdollTestBlow");
         };
 
+        // Round 4: a blocked hit through the game's guard blow (applyGuardBlow):
+        // kind 'shield' or 'blade', beaten (nil = the shield's rule), the blade's
+        // travel (world), momentum kg u/s; attacker: an actor with a ragdoll.
+        api["applyGuardBlow"] = [context](const GObject& object, const GObject& attackerObject, std::string kind,
+                                    sol::optional<bool> beaten, const Misc::FiniteVec3f& direction, float momentum) {
+            const auto& ptr = requireActor(object);
+            const auto& attackerPtr = requireActor(attackerObject);
+            if (kind != "shield" && kind != "blade")
+                throw std::runtime_error("applyGuardBlow: kind is 'shield' or 'blade'");
+            std::optional<bool> given;
+            if (beaten)
+                given = *beaten;
+            context.mLuaManager->addAction([actor = Object(ptr), attacker = Object(attackerPtr),
+                                              shield = kind == "shield", given, direction = direction.mValue, momentum] {
+                if (!getPhysicsSystem().applyTestGuardBlow(
+                        actor.ptr(), attacker.ptr(), shield, given, direction, momentum, false))
+                    throw std::runtime_error("applyGuardBlow: no ragdoll on either side or bad numbers");
+            }, "ApplyRagdollTestGuardBlow");
+        };
+
         // SHOVE-01: the actor shoves the body in front of it (as the player's
         // double right click); false when nobody is in reach.
         api["shove"] = [context](const GObject& object) {
@@ -1412,11 +1463,45 @@ namespace MWLua
                 [actor = Object(ptr)] { getPhysicsSystem().shovePassiveRagdoll(actor.ptr()); }, "RagdollTestShove");
         };
 
-        // KICK-01: the actor kicks (as the player's middle button).
-        api["kick"] = [context](const GObject& object) {
+        // KICK-01: the actor kicks; `leg` "left" or "right" (none: the free one).
+        api["kick"] = [context](const GObject& object, sol::optional<std::string> leg) {
             const auto& ptr = requireActor(object);
             context.mLuaManager->addAction(
-                [actor = Object(ptr)] { getPhysicsSystem().kickPassiveRagdoll(actor.ptr()); }, "RagdollTestKick");
+                [actor = Object(ptr), right = leg ? std::optional<bool>(*leg == "right") : std::nullopt] {
+                    getPhysicsSystem().kickPassiveRagdoll(actor.ptr(), right);
+                }, "RagdollTestKick");
+        };
+
+        // ROLL-01: the actor dodges (as the player's Alt): the way it is moving, or back. Twice
+        // within 0.38 s is the double tap, a combat roll.
+        api["dodge"] = [context](const GObject& object) {
+            const auto& ptr = requireActor(object);
+            context.mLuaManager->addAction(
+                [actor = Object(ptr)] { getPhysicsSystem().requestRagdollDodge(actor.ptr(), std::nullopt); },
+                "RagdollTestDodge");
+        };
+
+        // K2_TARGET_LOCK: press A_PhysicalTarget (default V) through the normal input action path.
+        api["pressTargetLock"] = [context]() {
+            context.mLuaManager->addAction([] {
+                getRagdollTestInput().executeAction(MWInput::A_PhysicalTarget);
+            }, "RagdollTestTargetLock");
+        };
+        api["targetLockState"] = [](sol::this_state thisState) {
+            auto& world = getWorld();
+            const auto snap = world.getPlayerTargetLockSnapshot();
+            sol::table result(thisState, sol::create);
+            result["locked"] = snap.mLocked;
+            result["enabled"] = snap.mEnabled;
+            result["targetId"] = world.getPlayerTargetLockActorId();
+            result["distance"] = snap.mDistance;
+            result["outOfSight"] = snap.mOutOfSightSeconds;
+            result["lookAwayYaw"] = snap.mLookAwayYaw;
+            result["lookAwayPitch"] = snap.mLookAwayPitch;
+            result["lastReason"] = std::string(RagdollCore::targetLockReleaseReasonName(snap.mLastReleaseReason));
+            if (const auto pos = world.getPlayerTargetLockPosition())
+                result["position"] = *pos;
+            return result;
         };
 
         // Live tuning (TUNE-01): the same override the KINETIC page's
@@ -1480,6 +1565,10 @@ namespace MWLua
         api["playerRollWanted"] = []() {
             const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_PLAYER_ROLL");
             return text && std::atoi(text) != 0;
+        };
+        // AIM-05: the wheel line the player's clicks take (radians; nil = the game's own).
+        api["setPlayerClickLine"] = [](sol::optional<float> angle) {
+            MWPhysics::setPlayerClickLineOverride(angle ? *angle : std::numeric_limits<float>::quiet_NaN());
         };
         api["setPlayerAlwaysHits"] = [](bool alwaysHits) {
             MWMechanics::setPlayerAlwaysHits(alwaysHits);

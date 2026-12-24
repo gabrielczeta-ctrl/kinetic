@@ -208,6 +208,9 @@ namespace RagdollCore
         JPH::Vec3 mCenterOfMassVelocity = JPH::Vec3::sZero();
         JPH::Vec3 mTargetHorizontalVelocity = JPH::Vec3::sZero();
         JPH::Vec3 mTargetUp = JPH::Vec3::sAxisZ();
+        // Optional separate target-up for the chest/spine upright torque alone,
+        // leaving pelvis upright balance anchored to mTargetUp (world +Z when standing).
+        std::optional<JPH::Vec3> mTorsoTargetUp;
         JPH::Vec3 mPelvisUp = JPH::Vec3::sAxisZ();
         JPH::Vec3 mPelvisAngularVelocity = JPH::Vec3::sZero();
         JPH::Vec3 mTorsoUp = JPH::Vec3::sAxisZ();
@@ -331,6 +334,10 @@ namespace RagdollCore
         float mPelvisHeight = 0.0f;
         float mPelvisVerticalVelocity = 0.0f;
         bool mLocomotionRequested = false;
+        // K2_EARLY_RUN: the lowest believable standing height of this skeleton.
+        // Asked to move before it settled, the body takes it and counts as
+        // settled, instead of running unsettled until it next stands still.
+        std::optional<float> mReferenceHeight;
     };
 
     struct SettledPelvisHeightOutput
@@ -377,9 +384,17 @@ namespace RagdollCore
         // a slowing, upright fighter was called Fallen (user bookmarks 11-16:
         // "why did I fall there"; 15 such in one 7 minute session).
         float mPelvisAboveFeet = -1.0f;
+        // R3 (11-25 night): the body is held down on a knee or a hand by the
+        // stumble catch. A kneel puts the pelvis 25-30 u over its feet, under
+        // the fallen line, so a held catch was called Fallen and the get-up
+        // clip played with no fall decided (trials 2 and 4: GETUP_END
+        // since_fall=1017 and 1108, RAGDOLL_FALLEN_FROM_FEET pelvis 29 u).
+        // Never settled-fallen while held; a catch that fails decides its fall.
+        bool mHeldInCatch = false;
         JPH::Vec3 mCenterOfMassVelocity = JPH::Vec3::sZero();
         JPH::Vec3 mTargetHorizontalVelocity = JPH::Vec3::sZero();
         bool mRecoveryRequested = false;
+        std::optional<float> mRecoveryDelayOverride;
         // A gameplay hit is currently suppressing ordinary powered actuation.
         // Animation-assisted locomotion uses this to distinguish an authored
         // contact gap from a physical handoff; interrupted bodies receive no
@@ -432,6 +447,7 @@ namespace RagdollCore
         ActiveControllerMode mMode = ActiveControllerMode::Standing;
         float mTimeInMode = 0.0f;
         float mUnsupportedTime = 0.0f;
+        float mPostRecoveryGrace = 0.0f;
         bool mHasObservedFootSupport = false;
         float mFallingExitCandidateTime = 0.0f;
         float mRecoveryStandingTime = 0.0f;

@@ -450,4 +450,76 @@ namespace
         EXPECT_EQ(palmZone(JPH::Vec3(-10.0f, 30.0f, 0.0f)), WheelGuardZone::Left);
         EXPECT_EQ(palmZone(JPH::Vec3(10.0f, 30.0f, 0.0f)), WheelGuardZone::Right);
     }
+
+    TEST(PalmParryTest, UnifiedBareHandDefenseHandlesDeflectShellGuardBreakBodyBypassAndBlades)
+    {
+        // 1. Timed deflect on an incoming bare fist cleanly deflects & opens counter window.
+        BareHandDefenseInput in;
+        in.mGuardActive = true;
+        in.mTimedWindow = true;
+        in.mIncomingUnarmed = true;
+        in.mH2hSkill01 = 0.50f;
+        const BareHandDefenseResult fistDeflect = resolveBareHandDefense(in);
+        EXPECT_EQ(fistDeflect.mOutcome, BareHandDefenseOutcome::TimedDeflect);
+        EXPECT_TRUE(fistDeflect.mHandled);
+        EXPECT_TRUE(fistDeflect.mBlockedCleanly);
+        EXPECT_FLOAT_EQ(fistDeflect.mDamageScale, 0.0f);
+        EXPECT_GE(fistDeflect.mCounterWindow, 1.30f);
+        EXPECT_GT(fistDeflect.mAttackerLockout, 0.45f);
+        EXPECT_TRUE(fistDeflect.mAwardH2hXp);
+
+        // 2. Held forearm shell blocks upper/head jabs cleanly while adding arm strain.
+        in.mTimedWindow = false;
+        in.mIncomingHeavy = false;
+        in.mIncomingBodyShot = false;
+        in.mCurrentStrain = 0.1f;
+        const BareHandDefenseResult shell = resolveBareHandDefense(in);
+        EXPECT_EQ(shell.mOutcome, BareHandDefenseOutcome::ShellBlock);
+        EXPECT_TRUE(shell.mBlockedCleanly);
+        EXPECT_FALSE(shell.mBreaksGuard);
+        EXPECT_FLOAT_EQ(shell.mDamageScale, 0.0f);
+        EXPECT_GT(shell.mStrainCost, 0.05f);
+
+        // 3. Heavy punch against a strained / tired held forearm shell breaks the guard!
+        in.mIncomingHeavy = true;
+        in.mIncomingSpeed = 420.0f;
+        in.mCurrentStrain = 0.72f;
+        const BareHandDefenseResult broke = resolveBareHandDefense(in);
+        EXPECT_EQ(broke.mOutcome, BareHandDefenseOutcome::GuardBreak);
+        EXPECT_TRUE(broke.mBreaksGuard);
+        EXPECT_FALSE(broke.mBlockedCleanly);
+        EXPECT_GT(broke.mDamageScale, 0.30f);
+
+        // 4. Low body punch slips under a held high shell (BodyBypass).
+        in.mIncomingHeavy = false;
+        in.mCurrentStrain = 0.0f;
+        in.mIncomingBodyShot = true;
+        const BareHandDefenseResult body = resolveBareHandDefense(in);
+        EXPECT_EQ(body.mOutcome, BareHandDefenseOutcome::BodyBypass);
+        EXPECT_FALSE(body.mBlockedCleanly);
+        EXPECT_GT(body.mDamageScale, 0.50f);
+
+        // 5. Held forearm shell vs sharp melee blade only softens it (never 100% shield).
+        in.mIncomingBodyShot = false;
+        in.mIncomingUnarmed = false;
+        const BareHandDefenseResult blade = resolveBareHandDefense(in);
+        EXPECT_EQ(blade.mOutcome, BareHandDefenseOutcome::SoftenedBlade);
+        EXPECT_FALSE(blade.mBlockedCleanly);
+        EXPECT_GT(blade.mDamageScale, 0.45f);
+        EXPECT_LT(blade.mDamageScale, 0.80f);
+
+        // 6. Skilled timed palm-deflect against a melee blade turns it aside.
+        in.mTimedWindow = true;
+        in.mH2hSkill01 = 0.65f;
+        const BareHandDefenseResult bladeDeflect = resolveBareHandDefense(in);
+        EXPECT_EQ(bladeDeflect.mOutcome, BareHandDefenseOutcome::TimedDeflect);
+        EXPECT_TRUE(bladeDeflect.mBlockedCleanly);
+        EXPECT_LE(bladeDeflect.mDamageScale, 0.10f);
+
+        // 7. Strike from behind is never guarded.
+        in.mFacingDot = -0.60f;
+        const BareHandDefenseResult back = resolveBareHandDefense(in);
+        EXPECT_EQ(back.mOutcome, BareHandDefenseOutcome::None);
+        EXPECT_FALSE(back.mHandled);
+    }
 }

@@ -1,4 +1,5 @@
 #include <ragdollcore/contactoutcome.hpp>
+#include <ragdollcore/lodge.hpp>
 
 #include <gtest/gtest.h>
 
@@ -111,6 +112,27 @@ namespace
         thrust.mKind = BlowKind::Point;
         EXPECT_LT(classifyBodyContact(thrust).mCutEnergy, classifyBodyContact(slash).mCutEnergy);
         EXPECT_EQ(classifyBodyContact(thrust).mOutcome, BodyContactOutcome::Bite);
+    }
+
+    TEST(RagdollCoreContactOutcome, spearPointsConnectOnSoftObliqueAndStaffSweepsDontGlanceEasily)
+    {
+        // Oblique spear thrust on flesh/leather bites instead of skidding to Glance,
+        // while hard plate still deflects oblique pokes.
+        BodyContactInput spear = cut(220, 1.12f, 0.1f, false);
+        spear.mKind = BlowKind::Point;
+        spear.mTangentSpeed = 700.0f;
+        spear.mAllowObliquePointOnSoft = true;
+        EXPECT_NE(classifyBodyContact(spear).mOutcome, BodyContactOutcome::Glance);
+        spear.mHardness = 0.8f;
+        EXPECT_EQ(classifyBodyContact(spear).mOutcome, BodyContactOutcome::Glance);
+
+        // Two-handed quarterstaff sweep with relaxed shallow ratio lands as Stop, not Glance.
+        BodyContactInput staff = cut(260, 1.45f, 0.3f, false);
+        staff.mKind = BlowKind::Blunt;
+        staff.mTangentSpeed = 750.0f;
+        EXPECT_EQ(classifyBodyContact(staff).mOutcome, BodyContactOutcome::Glance);
+        staff.mShallowRatioOverride = 0.24f;
+        EXPECT_EQ(classifyBodyContact(staff).mOutcome, BodyContactOutcome::Stop);
     }
 
     TEST(RagdollCoreContactOutcome, clashTableFollowsPowerAngleAndTiming)
@@ -282,5 +304,111 @@ namespace
         EXPECT_LT(bodyCarryShare(AnatomicalRegion::LeftFoot), bodyCarryShare(AnatomicalRegion::LeftCalf));
         EXPECT_LT(bodyCarryShare(AnatomicalRegion::RightCalf), bodyCarryShare(AnatomicalRegion::RightThigh));
         EXPECT_LT(bodyCarryShare(AnatomicalRegion::RightThigh), 1.0f);
+    }
+
+    // KICK-02 (user 11-17 "it is OP": 2 of 3 landed kicks felled an unguarded
+    // foe): a victim steady on its feet is shoved at most the steady cap and
+    // stays up; only one already off balance is thrown and felled.
+    TEST(RagdollCoreContactOutcome, pushKickOnlyFellsAVictimAlreadyOffBalance)
+    {
+        // The play values (ragdollhelpers.cpp k2PushKick, OPENMW_RAGDOLL_KICK's
+        // steady cap): an average kicker - Strength 50, Hand-to-hand 30, a
+        // full-speed foot - on a 75 kg foe.
+        PushKickSettings s;
+        s.mOn = true;
+        s.mBodyBase = 0.1f;
+        s.mBodySkill = 0.25f;
+        s.mStrengthCap = 4.0f;
+        s.mCarry = 2.5f;
+        s.mCarryCap = 320.0f;
+        s.mRecoil = 0.2f;
+        s.mFell = 200.0f;
+        PushKickInput in;
+        in.mStrength = 50.0f;
+        in.mHandToHand = 30.0f;
+        in.mFootSpeed = 350.0f;
+        // As on 11-17 (no steady cap): this kick fells.
+        const PushKick before = pushKick(in, s);
+        EXPECT_GT(before.mCarry, s.mFell);
+        EXPECT_TRUE(before.mFells);
+        // Tamed: the same kick on a steady foe shoves and does not fell.
+        s.mSteadyCarryCap = 120.0f;
+        const PushKick steady = pushKick(in, s);
+        EXPECT_FLOAT_EQ(steady.mCarry, 120.0f);
+        EXPECT_FALSE(steady.mFells);
+        // The push itself (the struck part's) is unchanged.
+        EXPECT_FLOAT_EQ(steady.mSpeed, before.mSpeed);
+        EXPECT_FLOAT_EQ(steady.mMass, before.mMass);
+        // What the steady body did not take comes back at the kicker in full.
+        EXPECT_FLOAT_EQ(steady.mRecoil, before.mRecoil);
+        // No Strength fells a steady foe: capped just the same.
+        in.mStrength = 200.0f;
+        in.mHandToHand = 100.0f;
+        EXPECT_FLOAT_EQ(pushKick(in, s).mCarry, 120.0f);
+        EXPECT_FALSE(pushKick(in, s).mFells);
+        // A light kick is not raised to the cap.
+        in.mStrength = 30.0f;
+        in.mHandToHand = 0.0f;
+        in.mFootSpeed = 100.0f;
+        EXPECT_LT(pushKick(in, s).mCarry, 120.0f);
+        // Off balance: thrown and felled as before the cap.
+        in.mStrength = 50.0f;
+        in.mHandToHand = 30.0f;
+        in.mFootSpeed = 350.0f;
+        in.mVictimOffBalance = true;
+        const PushKick caught = pushKick(in, s);
+        EXPECT_FLOAT_EQ(caught.mCarry, before.mCarry);
+        EXPECT_TRUE(caught.mFells);
+        // ... but never through a guard.
+        in.mGuarded = true;
+        EXPECT_FALSE(pushKick(in, s).mFells);
+        in.mGuarded = false;
+        // Off balance and too light a kick: still up.
+        in.mFootSpeed = 100.0f;
+        in.mStrength = 30.0f;
+        EXPECT_FALSE(pushKick(in, s).mFells);
+    }
+
+    TEST(RagdollCoreContactOutcome, missedRollBecomesNonLodgingGlancePayingGlanceShare)
+    {
+        const BodyContactResult glance = makeMissedRollGlance(0.30f, 420.0f);
+        EXPECT_EQ(glance.mOutcome, BodyContactOutcome::Glance);
+        EXPECT_FLOAT_EQ(glance.mHoldTime, 0.0f);
+        EXPECT_FLOAT_EQ(glance.mSpeedAfter, 420.0f);
+        EXPECT_FLOAT_EQ(glance.mDamageScale, 0.30f);
+
+        // A missed-roll glance never lodges even on high speed / soft flesh.
+        LodgeInput lodgeIn;
+        lodgeIn.mKind = BlowKind::Edge;
+        lodgeIn.mOutcome = glance.mOutcome;
+        lodgeIn.mDamage = 12.0f;
+        lodgeIn.mHardness = 0.0f;
+        lodgeIn.mNormalSpeed = 800.0f;
+        lodgeIn.mTangentSpeed = 200.0f;
+        lodgeIn.mCarriedMass = 2.0f;
+        LodgeSettings lodgeSettings;
+        lodgeSettings.mStab = true;
+        lodgeSettings.mChop = true;
+        lodgeSettings.mPass = true;
+        EXPECT_EQ(planLodge(lodgeIn, lodgeSettings).mKind, LodgeKind::None);
+        lodgeIn.mKind = BlowKind::Point;
+        EXPECT_EQ(planLodge(lodgeIn, lodgeSettings).mKind, LodgeKind::None);
+
+        // Damage scale pays ~0.30 cleanly: neither raised to the 0.60 partial-pay
+        // floor nor double-multiplied by the 0.75 contact glance share.
+        EXPECT_FLOAT_EQ(
+            resolveBodyContactDamageScale(1.0f, 0.30f, true, glance.mOutcome, glance.mDamageScale, 0.75f, 0.60f, true),
+            0.30f);
+        // Normal contact glance still pays partialPaySettings()[1] and respects the floor.
+        EXPECT_FLOAT_EQ(
+            resolveBodyContactDamageScale(1.0f, 1.0f, false, BodyContactOutcome::Glance, 0.30f, 0.75f, 0.60f, true),
+            0.75f);
+        EXPECT_FLOAT_EQ(
+            resolveBodyContactDamageScale(0.5f, 1.0f, false, BodyContactOutcome::Stop, 0.50f, 0.75f, 0.60f, true),
+            0.60f);
+        // Deflected blow skips floor.
+        EXPECT_FLOAT_EQ(
+            resolveBodyContactDamageScale(0.5f, 1.0f, false, BodyContactOutcome::Stop, 0.50f, 0.75f, 0.60f, false),
+            0.25f);
     }
 }

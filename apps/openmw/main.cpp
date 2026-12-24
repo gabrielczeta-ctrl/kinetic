@@ -11,6 +11,7 @@
 
 #include "engine.hpp"
 #include "mwlua/kineticbindings.hpp"
+#include "mwphysics/physicssystem.hpp"
 #include "options.hpp"
 
 #include <boost/program_options/variables_map.hpp>
@@ -23,7 +24,11 @@
 extern "C" __declspec(dllexport) DWORD AmdPowerXpressRequestHighPerformance = 0x00000001;
 #endif
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <filesystem>
+#include <string_view>
 
 #if (defined(__APPLE__) || defined(__linux) || defined(__unix) || defined(__posix))
 #include <unistd.h>
@@ -89,21 +94,6 @@ bool parseOptions(int argc, char** argv, OMW::Engine& engine, Files::Configurati
     if (!local.empty())
         dataDirs.push_back(std::move(local));
 
-    cfgMgr.filterOutNonExistingPaths(dataDirs);
-
-    engine.setResourceDir(variables["resources"]
-                              .as<Files::MaybeQuotedPath>()
-                              .u8string()); // This call to u8string is redundant, but required to build on MSVC 14.26
-                                            // due to implementation bugs.
-    engine.setDataDirs(dataDirs);
-
-    // fallback archives
-    StringsVector archives = variables["fallback-archive"].as<StringsVector>();
-    for (StringsVector::const_iterator it = archives.begin(); it != archives.end(); ++it)
-    {
-        engine.addArchive(*it);
-    }
-
     StringsVector content = variables["content"].as<StringsVector>();
     if (content.empty())
     {
@@ -119,6 +109,122 @@ bool parseOptions(int argc, char** argv, OMW::Engine& engine, Files::Configurati
             Log(Debug::Error) << "Content file specified more than once: " << contentFile << ". Aborting...";
             return false;
         }
+    }
+
+    // Auto-mount KINETIC's bundled scripts and optional Duel Arena add-on beside
+    // openmw.exe so launching openmw.exe directly (Explorer, OpenMW Launcher,
+    // MO2, MOMW/umo, Portmod) loads user mods identically to normal OpenMW
+    // while keeping KINETIC active automatically.
+    {
+        const auto envFlagTrue = [](const char* name) {
+            const char* val = std::getenv(name);
+            return val != nullptr && *val != '\0' && std::atoi(val) != 0;
+        };
+        const auto asciiCiEqual = [](std::string_view a, std::string_view b) {
+            if (a.size() != b.size())
+                return false;
+            for (std::size_t i = 0; i < a.size(); ++i)
+                if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+                    return false;
+            return true;
+        };
+        const auto hasContent = [&](std::string_view name) {
+            return std::any_of(content.begin(), content.end(),
+                [&](const std::string& entry) { return asciiCiEqual(entry, name); });
+        };
+        const auto hasDataDir = [&](const std::filesystem::path& candidate) {
+            std::error_code ec;
+            for (const auto& dir : dataDirs)
+            {
+                if (std::filesystem::equivalent(dir, candidate, ec) && !ec)
+                    return true;
+                ec.clear();
+            }
+            return false;
+        };
+        // Insert KINETIC's bundled data right after resources/vfs-mw (if present)
+        // so user mods and data-local keep normal OpenMW override priority.
+        // Fall back to appending (never index 0 ahead of resources/vfs) if vfs-mw is absent.
+        std::size_t kineticInsertPos = dataDirs.size();
+        for (std::size_t i = 0; i < dataDirs.size(); ++i)
+        {
+            const std::u8string leaf = dataDirs[i].filename().u8string();
+            const std::string_view leafView(reinterpret_cast<const char*>(leaf.data()), leaf.size());
+            if (asciiCiEqual(leafView, "vfs-mw"))
+            {
+                kineticInsertPos = i + 1;
+                break;
+            }
+        }
+        const auto insertKineticDir = [&](const std::filesystem::path& dir) {
+            if (hasDataDir(dir))
+                return;
+            dataDirs.insert(dataDirs.begin() + static_cast<std::ptrdiff_t>(kineticInsertPos), dir);
+            ++kineticInsertPos;
+        };
+
+        const std::filesystem::path localDir = cfgMgr.getLocalPath();
+        std::error_code ec;
+        if (!envFlagTrue("OPENMW_KINETIC_NO_AUTO_SCRIPTS"))
+        {
+            const std::filesystem::path kineticDataDir = localDir / "data";
+            if (std::filesystem::is_regular_file(kineticDataDir / "kinetic.omwscripts", ec))
+            {
+                insertKineticDir(kineticDataDir);
+                if (!hasContent("kinetic.omwscripts"))
+                {
+                    content.emplace_back("kinetic.omwscripts");
+                    Log(Debug::Info) << "KINETIC: auto-loaded kinetic.omwscripts from " << kineticDataDir;
+                }
+            }
+            ec.clear();
+
+            // Keep data-arena/ opt-in (loaded by KINETIC-Arena*.cmd or explicit
+            // OPENMW_KINETIC_AUTO_ARENA=1 / --content=ragdoll_test_area.omwaddon)
+            // so normal playthrough saves never bake ragdoll_test_area.omwaddon into
+            // their master list.
+            const bool wantAutoArena
+                = (envFlagTrue("OPENMW_KINETIC_AUTO_ARENA") || hasContent("ragdoll_test_area.omwaddon"))
+                && !envFlagTrue("OPENMW_KINETIC_NO_AUTO_ARENA");
+            if (wantAutoArena && hasContent("Morrowind.esm"))
+            {
+                const std::filesystem::path arenaDataDir = localDir / "data-arena";
+                if (std::filesystem::is_regular_file(arenaDataDir / "kinetic_arena.omwscripts", ec))
+                {
+                    insertKineticDir(arenaDataDir);
+                    bool addedArena = false;
+                    ec.clear();
+                    if (std::filesystem::is_regular_file(arenaDataDir / "ragdoll_test_area.omwaddon", ec)
+                        && !hasContent("ragdoll_test_area.omwaddon"))
+                    {
+                        content.emplace_back("ragdoll_test_area.omwaddon");
+                        addedArena = true;
+                    }
+                    if (!hasContent("kinetic_arena.omwscripts"))
+                    {
+                        content.emplace_back("kinetic_arena.omwscripts");
+                        addedArena = true;
+                    }
+                    if (addedArena)
+                        Log(Debug::Info) << "KINETIC: loaded Duel Arena from " << arenaDataDir;
+                }
+            }
+        }
+    }
+
+    cfgMgr.filterOutNonExistingPaths(dataDirs);
+
+    engine.setResourceDir(variables["resources"]
+                              .as<Files::MaybeQuotedPath>()
+                              .u8string()); // This call to u8string is redundant, but required to build on MSVC 14.26
+                                            // due to implementation bugs.
+    engine.setDataDirs(dataDirs);
+
+    // fallback archives
+    StringsVector archives = variables["fallback-archive"].as<StringsVector>();
+    for (StringsVector::const_iterator it = archives.begin(); it != archives.end(); ++it)
+    {
+        engine.addArchive(*it);
     }
 
     for (auto& file : content)
@@ -227,6 +333,12 @@ int runApplication(int argc, char* argv[])
     if (parseOptions(argc, argv, *engine, cfgMgr))
     {
         MWLua::setKineticSwitchesDefaultPath(cfgMgr.getUserDataPath() / "kinetic-switches.cfg");
+        {
+            std::error_code ec;
+            const std::filesystem::path defaultRagdollDir = cfgMgr.getLocalPath() / "ragdoll";
+            if (std::filesystem::is_directory(defaultRagdollDir, ec))
+                MWPhysics::PhysicsSystem::setDefaultRagdollDir(defaultRagdollDir);
+        }
         if (!Misc::checkRequiredOSGPluginsArePresent())
             return 1;
 

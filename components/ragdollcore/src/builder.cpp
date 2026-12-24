@@ -10,6 +10,7 @@
 #include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
@@ -114,6 +115,39 @@ namespace RagdollCore
                 case ShapeType::Sphere:
                     shape = new JPH::SphereShape(profile.mRadius * scale);
                     break;
+                case ShapeType::ConvexPieces:
+                {
+                    JPH::StaticCompoundShapeSettings compound;
+                    for (const auto& piece : profile.mPieces)
+                    {
+                        JPH::Array<JPH::Vec3> points;
+                        points.reserve(piece.size());
+                        for (const JPH::Vec3& point : piece)
+                            points.push_back(point * scale);
+                        const JPH::ConvexHullShapeSettings hull(points, JPH::cDefaultConvexRadius);
+                        const auto made = hull.Create();
+                        if (made.HasError())
+                        {
+                            error = std::string("Convex piece creation failed: ") + made.GetError().c_str();
+                            return nullptr;
+                        }
+                        compound.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), made.Get());
+                    }
+                    if (compound.mSubShapes.size() == 1)
+                    {
+                        // Jolt's compound needs two shapes.
+                        shape = const_cast<JPH::Shape*>(compound.mSubShapes.front().mShapePtr.GetPtr());
+                        break;
+                    }
+                    const auto created = compound.Create();
+                    if (created.HasError())
+                    {
+                        error = std::string("Convex pieces creation failed: ") + created.GetError().c_str();
+                        return nullptr;
+                    }
+                    shape = created.Get();
+                    break;
+                }
                 case ShapeType::ConvexHull:
                 {
                     JPH::Array<JPH::Vec3> points;
@@ -332,7 +366,8 @@ namespace RagdollCore
             part.mObjectLayer = options.mObjectLayer;
             part.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
             part.mMassPropertiesOverride.mMass = options.mTotalMass * body.mMassFraction;
-            if (body.mShape.mType == ShapeType::ConvexHull && body.mShape.mBoundsInertia)
+            if ((body.mShape.mType == ShapeType::ConvexHull || body.mShape.mType == ShapeType::ConvexPieces)
+                && body.mShape.mBoundsInertia)
             {
                 JPH::MassProperties box;
                 box.SetMassAndInertiaOfSolidBox(shape->GetLocalBounds().GetSize(), 1.0f);
@@ -355,7 +390,7 @@ namespace RagdollCore
             }
             part.mLinearDamping = body.mMaterial.mLinearDamping;
             part.mAngularDamping = body.mMaterial.mAngularDamping;
-            part.mMaxLinearVelocity = UnitModel::fromMeters(500.0f);
+            part.mMaxLinearVelocity = UnitModel::fromMeters(45.0f);
             part.mFriction = body.mMaterial.mFriction;
             part.mRestitution = body.mMaterial.mRestitution;
             part.mMotionQuality
@@ -402,7 +437,39 @@ namespace RagdollCore
         {
             const BodyProfile& body = profile.mBodies[i];
             if (body.mParentBody)
-                groupFilter->DisableCollision(static_cast<JPH::uint>(i), bodyIndices.at(*body.mParentBody));
+            {
+                const int parentIdx = bodyIndices.at(*body.mParentBody);
+                groupFilter->DisableCollision(static_cast<JPH::uint>(i), static_cast<JPH::uint>(parentIdx));
+                // Arms swing right alongside the ribs and hips during running
+                // and punching, and bow draws bring the string hand right past
+                // the jaw and neck; oversized trunk/head primitives pop arms
+                // outward when self-collision is left enabled between them.
+                const bool isArmSegment = body.mName == "left_clavicle" || body.mName == "right_clavicle"
+                    || body.mName == "left_upper_arm" || body.mName == "right_upper_arm"
+                    || body.mName == "left_forearm" || body.mName == "right_forearm" || body.mName == "left_hand"
+                    || body.mName == "right_hand";
+                if (isArmSegment)
+                {
+                    for (const char* trunk : { "pelvis", "spine", "spine1", "spine2", "neck", "head" })
+                    {
+                        if (const auto trunkIt = bodyIndices.find(trunk); trunkIt != bodyIndices.end())
+                            groupFilter->DisableCollision(
+                                static_cast<JPH::uint>(i), static_cast<JPH::uint>(trunkIt->second));
+                    }
+                }
+                // Carried shields are wide plates (e.g. 45x54x15 for bonemold)
+                // welded rigidly to left_forearm. Exclude self-collision against the
+                // wearer's own ragdoll bodies so low-ready guard, rolls, get-ups, and
+                // cross-chest blocking never wedge the shield onto the trunk or thighs
+                // and force the left arm up into the camera (world & opponent
+                // collisions stay fully active via distinct collision group IDs).
+                if (body.mName == "equipped_shield")
+                {
+                    for (std::size_t j = 0; j < profile.mBodies.size(); ++j)
+                        if (j != i)
+                            groupFilter->DisableCollision(static_cast<JPH::uint>(i), static_cast<JPH::uint>(j));
+                }
+            }
             for (std::size_t j = 0; j < i; ++j)
             {
                 if (body.mSelfCollisionGroup != 0

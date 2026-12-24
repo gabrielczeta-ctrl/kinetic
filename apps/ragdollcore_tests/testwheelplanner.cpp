@@ -30,6 +30,7 @@ namespace
         bool mShove = false; // K2_SHOVE_ARMS
         float mArmLength = 55.0f;
         std::optional<JPH::Vec3> mPoint; // the physical point (K2_POINT_AIM)
+        std::optional<float> mTipGap; // the real tip from the commanded one (K2_ARM_LEASH)
         std::optional<FistSteerHold> mFistHold; // K2_FIST_STEER
         std::optional<FistSteerPunch> mFistPunch; // ... thrown on the next step
 
@@ -40,7 +41,7 @@ namespace
         }
 
         WheelEvents step(bool held, float dragRight = 0.0f, float dragUp = 0.0f, bool blocking = false,
-            WheelGuardZone zone = WheelGuardZone::Middle, bool nativeStarted = false)
+            WheelGuardZone zone = WheelGuardZone::Middle, bool nativeStarted = false, bool clickTap = false)
         {
             WheelInput input;
             input.mDt = sDt;
@@ -50,6 +51,7 @@ namespace
             input.mBlocking = blocking;
             input.mGuardZone = zone;
             input.mNativeStarted = nativeStarted;
+            input.mClickTap = clickTap;
             input.mShoulder = mShoulder;
             input.mThreat = mThreat;
             input.mThreatStrike = mThreatStrike;
@@ -57,6 +59,7 @@ namespace
             input.mShove = mShove;
             input.mArmLength = mArmLength;
             input.mPoint = mPoint;
+            input.mTipGap = mTipGap;
             input.mFistHold = mFistHold;
             input.mFistPunch = mFistPunch;
             mFistPunch.reset();
@@ -124,6 +127,176 @@ namespace
         const auto guard = guardPose(weaponLines(), rig.mStriker.mAxes);
         ASSERT_TRUE(guard);
         EXPECT_LT(rig.handTo(guard->mHand), 1e-3f);
+    }
+
+    // K2_ARM_LEASH: a click's route waits for a real blade that is far behind
+    // (the floor of its pace), runs on its clock for one that keeps up, and
+    // still ends and returns; an NPC's, a thrust's and the switch off are as before.
+    TEST(WheelPlannerTest, TheRouteWaitsForTheArmWithTheLeash)
+    {
+        const auto stepsToRouteEnd = [](bool leash, std::optional<float> gapShare, bool player, float angle) {
+            Rig rig;
+            rig.mStriker.mTip = 60.0f;
+            rig.mActor.mPlayer = player;
+            rig.mClickAngle = angle;
+            if (leash)
+            {
+                rig.mActor.mArmLeashFree = 0.3f;
+                rig.mActor.mArmLeashFull = 0.8f;
+                rig.mActor.mArmLeashFloor = 0.1f;
+            }
+            if (gapShare)
+                rig.mTipGap = *gapShare * rig.mStriker.mTip;
+            rig.step(true);
+            rig.step(false);
+            int steps = 0;
+            while (steps < 600 && !(rig.mPlanner.stage() == WheelStage::Cut && rig.mPlanner.shownU() >= 1.9f))
+            {
+                rig.step(false);
+                ++steps;
+            }
+            EXPECT_LT(steps, 600);
+            EXPECT_LT(rig.until(WheelStage::Guard, 4.0f), 4.0f);
+            return steps;
+        };
+        const float backhand = sPi, thrust = 1.5f * sPi;
+        const int before = stepsToRouteEnd(false, 2.0f, true, backhand);
+        EXPECT_EQ(stepsToRouteEnd(true, std::nullopt, true, backhand), before); // nothing measured
+        EXPECT_EQ(stepsToRouteEnd(true, 0.25f, true, backhand), before); // the arm keeps up
+        const int waited = stepsToRouteEnd(true, 2.0f, true, backhand); // the arm far behind
+        EXPECT_GE(waited, 2 * before);
+        EXPECT_LE(waited, 12 * before);
+        const int between = stepsToRouteEnd(true, 0.55f, true, backhand);
+        EXPECT_GT(between, before);
+        EXPECT_LT(between, waited);
+        EXPECT_EQ(stepsToRouteEnd(true, 2.0f, true, thrust), stepsToRouteEnd(false, 2.0f, true, thrust));
+        EXPECT_EQ(stepsToRouteEnd(true, 2.0f, false, backhand), stepsToRouteEnd(false, 2.0f, false, backhand));
+    }
+
+    // K2_CLICK_LEASH (user 12-21, "too heavy ... bordering on unresponsive"): with an arm part of the
+    // way behind, a click's route waits less than a held stroke's, which keeps K2_ARM_LEASH's wait.
+    TEST(WheelPlannerTest, AClickWaitsLessForTheArmThanAHeldStroke)
+    {
+        const auto stepsToRouteEnd = [](bool own, bool held) {
+            Rig rig;
+            rig.mStriker.mTip = 60.0f;
+            rig.mActor.mPlayer = true;
+            rig.mClickAngle = sPi;
+            rig.mActor.mArmLeashFree = 0.3f;
+            rig.mActor.mArmLeashFull = 0.8f;
+            rig.mActor.mArmLeashFloor = 0.1f;
+            if (own)
+            {
+                rig.mActor.mClickLeashFree = 0.5f;
+                rig.mActor.mClickLeashFull = 1.2f;
+                rig.mActor.mClickLeashFloor = 0.4f;
+                rig.mActor.mClickLeashLead = 110.0f;
+            }
+            rig.mTipGap = 0.7f * rig.mStriker.mTip;
+            rig.step(true);
+            if (held)
+            {
+                for (int i = 0; i < 12; ++i)
+                    rig.step(true, 40.0f);
+                for (int i = 0; i < 12; ++i)
+                    rig.step(true, -290.0f);
+            }
+            else
+                rig.step(false);
+            int steps = 0;
+            while (steps < 600 && !(rig.mPlanner.stage() == WheelStage::Cut && rig.mPlanner.shownU() >= 1.9f))
+            {
+                rig.step(held);
+                ++steps;
+            }
+            EXPECT_LT(steps, 600);
+            return steps;
+        };
+        EXPECT_LT(1.5f * stepsToRouteEnd(true, false), stepsToRouteEnd(false, false));
+        EXPECT_EQ(stepsToRouteEnd(true, true), stepsToRouteEnd(false, true));
+    }
+
+    // K2_ARM_LEASH and a second click (play 12-18: "the slash doesn't go all the way, it stops at the
+    // middle then begins the next swing"): a click that comes when the cut's clock is nearly out but the
+    // waiting route is not yet 0.78 of its way does not begin the next attack from there - the first cut
+    // goes to its end, then the second is cut. With and without the skill to chain.
+    TEST(WheelPlannerTest, ASecondClickLetsALeashedCutReachItsEnd)
+    {
+        for (const float skill : { 100.0f, 30.0f })
+        {
+            Rig rig;
+            rig.mStriker.mTip = 60.0f;
+            rig.mActor.mPlayer = true;
+            rig.mActor.mSkill = skill;
+            rig.mActor.mClickCommitCut = 0.78f;
+            rig.mActor.mArmLeashFree = 0.3f;
+            rig.mActor.mArmLeashFull = 0.8f;
+            rig.mActor.mArmLeashFloor = 0.1f;
+            rig.mClickAngle = sPi;
+            rig.mTipGap = 0.65f * rig.mStriker.mTip; // the arm behind: the route at under a third of its pace
+            rig.step(false);
+            rig.step(true);
+            rig.step(false);
+            rig.until(WheelStage::Cut);
+            while (rig.mPlanner.stage() == WheelStage::Cut && rig.mPlanner.cut() < 0.9f)
+                rig.step(false);
+            ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Cut) << skill;
+            ASSERT_LT(rig.mPlanner.shownU(), 1.7f) << skill; // the blade is at mid-arc
+            // The second click.
+            rig.step(true);
+            rig.step(false);
+            int cuts = 0;
+            float firstCutReached = rig.mPlanner.shownU();
+            for (int i = 0; i < 600 && cuts < 1; ++i)
+            {
+                // The arm catches up over the last of the way.
+                if (rig.mPlanner.stage() == WheelStage::Cut && rig.mPlanner.shownU() >= 1.6f)
+                    rig.mTipGap = 0.2f * rig.mStriker.mTip;
+                if (rig.mPlanner.stage() == WheelStage::Cut)
+                    firstCutReached = std::max(firstCutReached, rig.mPlanner.shownU());
+                if (rig.step(false).mCutStarted)
+                    ++cuts;
+            }
+            EXPECT_GE(firstCutReached, 1.9f) << skill;
+            EXPECT_EQ(cuts, 1) << skill; // and the second click's cut came
+        }
+    }
+
+    // ROLL_STRIKE: handed the arm with an attack asked for mid-roll, the wheel
+    // winds up at once from the pose it took (no return first), button up or
+    // down; without it the arm first returns to the guard; a block cancels it.
+    TEST(WheelPlannerTest, ARollsAttackStartsAsTheArmIsHandedBack)
+    {
+        const ChamberPose taken{ JPH::Vec3(4.0f, 10.0f, -20.0f), JPH::Vec3(0.3f, 0.1f, -0.95f).Normalized(),
+            JPH::Quat::sIdentity(), 0.0f };
+        for (const bool held : { false, true })
+        {
+            Rig rig;
+            rig.mActor.mPlayer = true;
+            rig.mClickAngle = 0.0f;
+            rig.mPlanner.take(taken);
+            rig.mPlanner.primeFromRoll();
+            const WheelEvents first = rig.step(held);
+            EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind) << held;
+            EXPECT_FALSE(rig.mPlanner.rollPrimed());
+            EXPECT_FALSE(first.mCutStarted);
+            EXPECT_LT(rig.until(WheelStage::Cut, 1.0f, held), 0.6f) << held;
+        }
+        Rig plain;
+        plain.mActor.mPlayer = true;
+        plain.mPlanner.take(taken);
+        plain.step(false);
+        EXPECT_EQ(plain.mPlanner.stage(), WheelStage::Recover);
+        Rig blocked;
+        blocked.mActor.mPlayer = true;
+        blocked.mPlanner.take(taken);
+        blocked.mPlanner.primeFromRoll();
+        blocked.step(false, 0.0f, 0.0f, true);
+        EXPECT_FALSE(blocked.mPlanner.rollPrimed());
+        for (int i = 0; i < 30; ++i)
+            blocked.step(false);
+        EXPECT_NE(blocked.mPlanner.stage(), WheelStage::Cut);
+        EXPECT_NE(blocked.mPlanner.stage(), WheelStage::Wind);
     }
 
     TEST(WheelPlannerTest, ACutBeginningIsAnAttack)
@@ -351,6 +524,219 @@ namespace
         EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
     }
 
+    // K2_ARM_LEASH's wind-ups (play 12-20): the wait is the cut's. A click's wind-up is as quick as
+    // with no leash; with 1 a wind-up from the guard waits, with 2 every one (before).
+    TEST(WheelPlannerTest, TheLeashWaitsInTheCutNotInTheWindUp)
+    {
+        const auto stepsToCut = [](bool leash, int windUps) {
+            Rig rig;
+            rig.mStriker.mTip = 60.0f;
+            rig.mActor.mPlayer = true;
+            rig.mClickAngle = sPi;
+            if (leash)
+            {
+                rig.mActor.mArmLeashFree = 0.3f;
+                rig.mActor.mArmLeashFull = 0.8f;
+                rig.mActor.mArmLeashFloor = 0.1f;
+                rig.mActor.mArmLeashWind = windUps;
+            }
+            rig.mTipGap = 2.0f * rig.mStriker.mTip; // the arm far behind
+            rig.step(true);
+            rig.step(false);
+            int steps = 0;
+            while (steps < 600 && !(rig.mPlanner.stage() == WheelStage::Cut && rig.mPlanner.shownU() >= 1.0f))
+            {
+                rig.step(false);
+                ++steps;
+            }
+            return steps;
+        };
+        const int plain = stepsToCut(false, 0);
+        EXPECT_EQ(stepsToCut(true, 0), plain);
+        EXPECT_GT(stepsToCut(true, 1), 2 * plain);
+        EXPECT_GT(stepsToCut(true, 2), 2 * plain);
+    }
+
+    // K2_SWING_FLOW's lead (play 12-20): past the limit the cut's route stands still, with no floor;
+    // within it the floor creeps on; a cut 0.5 s late (a held blade) goes on and ends all the same.
+    TEST(WheelPlannerTest, ACutsRouteStandsStillPastTheLeadLimit)
+    {
+        Rig rig;
+        rig.mStriker.mTip = 60.0f;
+        rig.mActor.mPlayer = true;
+        rig.mActor.mArmLeashFree = 0.3f;
+        rig.mActor.mArmLeashFull = 0.8f;
+        rig.mActor.mArmLeashFloor = 0.1f;
+        rig.mActor.mArmLeashLead = 75.0f; // the tips 1.22 blade lengths apart
+        rig.mClickAngle = sPi;
+        rig.step(true);
+        rig.step(false);
+        rig.until(WheelStage::Cut);
+        rig.mTipGap = 1.5f * rig.mStriker.mTip; // 97 degrees behind
+        rig.step(false);
+        const float held = rig.mPlanner.shownU();
+        for (int i = 0; i < 12; ++i)
+            rig.step(false);
+        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Cut);
+        EXPECT_NEAR(rig.mPlanner.shownU(), held, 1e-4f);
+        rig.mTipGap = 1.0f * rig.mStriker.mTip; // 60 degrees: past the leash's length, within the limit
+        for (int i = 0; i < 6; ++i)
+            rig.step(false);
+        EXPECT_GT(rig.mPlanner.shownU(), held + 0.01f);
+        rig.mTipGap = 1.5f * rig.mStriker.mTip; // held there for good
+        int steps = 0;
+        while (steps < 600 && !(rig.mPlanner.stage() == WheelStage::Cut && rig.mPlanner.shownU() >= 1.9f))
+        {
+            rig.step(false);
+            ++steps;
+        }
+        EXPECT_LT(steps, 600);
+        EXPECT_LT(rig.until(WheelStage::Guard, 4.0f), 4.0f);
+    }
+
+    // K2_SWING_FLOW's place (play 12-20: 33 of 33 hand-overs were held run-ons begun at mid-arc): a
+    // stroke dragged on past its end runs on into the next wind-up only when the blade has got there.
+    TEST(WheelPlannerTest, AHeldRunOnWaitsForTheBlade)
+    {
+        const auto run = [](float place, bool& early, bool& later, float& shownWhenChained) {
+            Rig rig;
+            rig.mStriker.mTip = 60.0f;
+            rig.mActor.mPlayer = true;
+            rig.mActor.mHeldRecover = true;
+            rig.mActor.mArmLeashFree = 0.3f;
+            rig.mActor.mArmLeashFull = 0.8f;
+            rig.mActor.mArmLeashFloor = 0.1f;
+            rig.mActor.mRunOnPlace = place;
+            windDeepAndCut(rig);
+            ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Cut);
+            rig.mTipGap = 0.7f * rig.mStriker.mTip; // the arm behind: the route at under a third of its pace
+            early = later = false;
+            shownWhenChained = 0.0f;
+            float shown = rig.mPlanner.shownU();
+            for (int i = 0; i < 10 && !early; ++i)
+            {
+                shown = rig.mPlanner.shownU();
+                early = rig.step(true, 0.0f, -800.0f).mChained; // on down the stroke, as fast as in play
+            }
+            if (early)
+            {
+                shownWhenChained = shown;
+                return;
+            }
+            rig.mTipGap = 0.2f * rig.mStriker.mTip; // the blade catches up
+            for (int i = 0; i < 120 && !later; ++i)
+            {
+                shown = rig.mPlanner.shownU();
+                later = rig.step(true, 0.0f, -800.0f).mChained;
+            }
+            shownWhenChained = shown;
+        };
+        bool early = false, later = false;
+        float shown = 0.0f;
+        run(0.0f, early, later, shown);
+        EXPECT_TRUE(early); // by the mouse alone: 7 steps in, from mid-arc
+        EXPECT_LT(shown, 1.4f);
+        run(0.78f, early, later, shown);
+        EXPECT_FALSE(early);
+        EXPECT_TRUE(later);
+        EXPECT_GT(shown, 1.6f);
+
+        // The mouse stroked back while the run-on waits: the hand-over begins at once.
+        Rig rig;
+        rig.mStriker.mTip = 60.0f;
+        rig.mActor.mPlayer = true;
+        rig.mActor.mHeldRecover = true;
+        rig.mActor.mArmLeashFree = 0.3f;
+        rig.mActor.mArmLeashFull = 0.8f;
+        rig.mActor.mArmLeashFloor = 0.1f;
+        rig.mActor.mRunOnPlace = 0.78f;
+        windDeepAndCut(rig);
+        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Cut);
+        rig.mTipGap = 0.7f * rig.mStriker.mTip;
+        for (int i = 0; i < 10; ++i)
+            ASSERT_FALSE(rig.step(true, 0.0f, -800.0f).mChained);
+        EXPECT_TRUE(rig.step(true, 0.0f, 400.0f).mChained);
+        EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+    }
+
+    // K2_SWING_FLOW's straight hand-over (play 12-20: after a right-to-left cut the blade stood up over
+    // the head before it went to the left shoulder): a chain's wind-up held shallow does not stand the
+    // blade up at the wind-up's half-way key.
+    TEST(WheelPlannerTest, AChainsWindUpGoesStraightToItsChamber)
+    {
+        const auto highestBlade = [](bool straight, float dragRight = -60.0f) {
+            Rig rig;
+            rig.mActor.mPlayer = true;
+            rig.mActor.mSkill = 100.0f;
+            rig.mActor.mChainStraight = straight;
+            rig.mClickAngle = 0.0f; // the forehand, right to left
+            rig.click();
+            rig.until(WheelStage::Cut);
+            while (rig.mPlanner.stage() == WheelStage::Cut && rig.mPlanner.cut() < 0.9f)
+                rig.step(false);
+            EXPECT_TRUE(rig.step(true).mChained);
+            for (int i = 0; i < 3; ++i)
+                rig.step(true, dragRight, 0.0f); // a shallow drag to the left: the backhand's wind-up
+            EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+            EXPECT_NEAR(std::abs(std::cos(rig.mPlanner.angle())), 1.0f, 1e-3f);
+            float highest = -1.0f;
+            for (int i = 0; i < 45; ++i)
+            {
+                rig.step(true);
+                highest = std::max(highest, (rig.mPlanner.lastPose()->mRotation * rig.mStriker.mBladeAxis).GetZ());
+            }
+            return highest;
+        };
+        const float before = highestBlade(false), straight = highestBlade(true);
+        EXPECT_GT(before, 0.6f); // over the top
+        EXPECT_LT(straight, before - 0.25f);
+        // Not to the same cut's chamber: the nearest way there from the cut's end is through
+        // the body, so that hand-over still goes over the top.
+        EXPECT_NEAR(highestBlade(true, 60.0f), highestBlade(false, 60.0f), 1e-4f);
+    }
+
+    // K2_SWING_WIDE (play 12-20, "arms/elbows stuck so close to the chest"): a level cut's hand goes
+    // wider on the weapon's side and across the body, a chop's stays, and the hand is never further
+    // from the shoulder than the line had it or 0.95 of the arm.
+    TEST(WheelPlannerTest, ALevelCutsHandGoesWiderWithSwingWide)
+    {
+        struct Span
+        {
+            float mLeft = 1e9f, mRight = -1e9f, mReach = 0.0f;
+        };
+        const JPH::Vec3 shoulder(11.5f, 0.0f, 8.0f);
+        const auto span = [&](float wide, float angle) {
+            Rig rig;
+            rig.mActor.mPlayer = true;
+            rig.mActor.mSwingWide = wide;
+            rig.mShoulder = shoulder;
+            rig.mArmLength = 35.0f;
+            rig.mClickAngle = angle;
+            rig.click();
+            Span result;
+            for (int i = 0; i < 200 && rig.mPlanner.stage() != WheelStage::Recover; ++i)
+            {
+                rig.step(false);
+                const JPH::Vec3 hand = rig.mPlanner.lastPose()->mHand;
+                result.mLeft = std::min(result.mLeft, hand.GetX());
+                result.mRight = std::max(result.mRight, hand.GetX());
+                result.mReach = std::max(result.mReach, (hand - shoulder).Length());
+            }
+            return result;
+        };
+        for (const float level : { 0.0f, sPi })
+        {
+            const Span plain = span(0.0f, level), wide = span(1.0f, level);
+            EXPECT_GT(wide.mRight, plain.mRight + 2.5f) << level;
+            EXPECT_LT(wide.mLeft, plain.mLeft - 0.5f) << level;
+            EXPECT_GT((wide.mRight - wide.mLeft) / (plain.mRight - plain.mLeft), 1.25f) << level;
+            EXPECT_LE(wide.mReach, std::max(plain.mReach, 0.95f * 35.0f) + 1e-2f) << level;
+        }
+        const Span chop = span(0.0f, 0.5f * sPi), wideChop = span(1.0f, 0.5f * sPi);
+        EXPECT_NEAR(wideChop.mRight, chop.mRight, 1e-3f);
+        EXPECT_NEAR(wideChop.mLeft, chop.mLeft, 1e-3f);
+    }
+
     TEST(WheelPlannerTest, ASkilledPressChainsWithMomentum)
     {
         Rig rig;
@@ -449,6 +835,111 @@ namespace
         // A quarter of the cuts at skill 100: a handful in 40 attacks.
         EXPECT_GT(feints, 2);
         EXPECT_LT(feints, 20);
+    }
+
+    // R3 order 3 (STRIKE_OPENER): an exchange's opener never feints and
+    // winds up no quicker than the read; its combo still chains, and the
+    // combo's own cuts are follow-ups that may feint.
+    TEST(WheelPlannerTest, AnNpcOpenerNeverFeintsAndWindsUpToTheRead)
+    {
+        Rig rig;
+        rig.mActor.mPlayer = false;
+        rig.mActor.mSkill = 100.0f;
+        rig.mActor.mSerial = 12345;
+        bool opener = true;
+        rig.mHooks.mClickLine = [&] {
+            if (opener)
+                rig.mPlanner.markNpcOpener(0.5f);
+            return 0.5f * sPi;
+        };
+        Rig plain; // the same fighter, no opener
+        plain.mActor = rig.mActor;
+        int feints = 0, plainFeints = 0;
+        for (int attack = 0; attack < 40; ++attack)
+        {
+            rig.until(WheelStage::Guard);
+            rig.step(false, 0.0f, 0.0f, false, WheelGuardZone::Middle, true);
+            ASSERT_TRUE(rig.mPlanner.openerSwing());
+            EXPECT_GE(rig.mPlanner.clickRead(), 0.5f);
+            for (int i = 0; i < 180 && rig.mPlanner.stage() != WheelStage::Recover; ++i)
+                feints += rig.step(false).mNpcFeint ? 1 : 0;
+            plain.until(WheelStage::Guard);
+            plain.step(false, 0.0f, 0.0f, false, WheelGuardZone::Middle, true);
+            EXPECT_FALSE(plain.mPlanner.openerSwing());
+            for (int i = 0; i < 180 && plain.mPlanner.stage() != WheelStage::Recover; ++i)
+                plainFeints += plain.step(false).mNpcFeint ? 1 : 0;
+        }
+        EXPECT_EQ(feints, 0);
+        EXPECT_GT(plainFeints, 2);
+
+        // The wind-up: click to cut at least the opener's 0.5 s (a quick
+        // weapon's own is shorter).
+        Rig quick;
+        quick.mActor.mPlayer = false;
+        quick.mActor.mSkill = 0.0f;
+        quick.mStriker.mWeight = 4.0f;
+        quick.mHooks.mClickLine = [&] {
+            quick.mPlanner.markNpcOpener(0.5f);
+            return 0.5f * sPi;
+        };
+        quick.until(WheelStage::Guard);
+        quick.step(false, 0.0f, 0.0f, false, WheelGuardZone::Middle, true);
+        const float openerToCut = quick.until(WheelStage::Cut);
+        EXPECT_GE(openerToCut, 0.5f);
+        Rig quickPlain;
+        quickPlain.mActor = quick.mActor;
+        quickPlain.mStriker.mWeight = 4.0f;
+        quickPlain.until(WheelStage::Guard);
+        quickPlain.step(false, 0.0f, 0.0f, false, WheelGuardZone::Middle, true);
+        EXPECT_LT(quickPlain.until(WheelStage::Cut), openerToCut - 0.1f);
+
+        // The combo after an opener chains, its clicks are no openers.
+        Rig combo;
+        combo.mActor.mPlayer = false;
+        combo.mActor.mSkill = 100.0f;
+        combo.mActor.mComboSecond = 1.0f;
+        combo.mHooks.mClickLine = [&] {
+            if (opener)
+                combo.mPlanner.markNpcOpener(0.5f);
+            opener = false;
+            return 0.0f;
+        };
+        combo.until(WheelStage::Guard);
+        combo.step(false, 0.0f, 0.0f, false, WheelGuardZone::Middle, true);
+        EXPECT_TRUE(combo.mPlanner.openerSwing());
+        int chained = 0;
+        bool openerAfterChain = false;
+        for (int i = 0; i < 360; ++i)
+        {
+            chained += combo.step(false).mChained ? 1 : 0;
+            if (chained > 0 && combo.mPlanner.stage() == WheelStage::Cut)
+                openerAfterChain = openerAfterChain || combo.mPlanner.openerSwing();
+        }
+        EXPECT_EQ(chained, 1);
+        EXPECT_FALSE(openerAfterChain);
+    }
+
+    // R3 order 3 (STRIKE_GUARD_CONTACT): an NPC's vanilla attack holds
+    // `held` while its wheel waits at the guard; that blade is no swing until
+    // the click winds it up. The player's held press still is one.
+    TEST(WheelPlannerTest, AnNpcGuardBladeIsNoSwingUntilItsCut)
+    {
+        Rig npc;
+        npc.mActor.mPlayer = false;
+        npc.until(WheelStage::Guard);
+        for (int i = 0; i < 40; ++i)
+            npc.step(true);
+        ASSERT_EQ(npc.mPlanner.stage(), WheelStage::Guard);
+        EXPECT_FALSE(npc.mPlanner.swinging(true));
+        npc.step(false); // the vanilla release: the click
+        EXPECT_TRUE(npc.until(WheelStage::Cut) < 3.0f);
+        EXPECT_TRUE(npc.mPlanner.swinging(true));
+        EXPECT_TRUE(npc.mPlanner.swinging(false));
+
+        Rig player;
+        player.until(WheelStage::Guard);
+        player.step(true);
+        EXPECT_TRUE(player.mPlanner.swinging(true));
     }
 
     TEST(WheelPlannerTest, AnOpenedGuardDoesNotBlockUntilItCloses)
@@ -784,6 +1275,30 @@ namespace
         EXPECT_EQ(chainsOf(1.0f, 1.0f, 0.0f), 0);
     }
 
+    // Video 2026-12-15 08-54-13: interrupting an NPC mid-combo (RAGDOLL_INTERRUPT ->
+    // beginKnock(..., true)) must clear mComboLeft so isRagdollAiStrikeBlocked never
+    // permanently locks the NPC out of attacking for the rest of its life.
+    TEST(WheelPlannerTest, InterruptedNpcComboClearsComboLeftSoAiCanAttackAgain)
+    {
+        Rig rig;
+        rig.mActor.mPlayer = false;
+        rig.mActor.mSkill = 100.0f;
+        rig.mActor.mComboSecond = 1.0f;
+        rig.mActor.mComboThird = 1.0f;
+        rig.step(false);
+        rig.click();
+        for (int i = 0; i < 4; ++i)
+            rig.step(false);
+        ASSERT_GT(rig.mPlanner.comboLeft(), 0);
+        ASSERT_NE(rig.mPlanner.stage(), WheelStage::Guard);
+
+        rig.mPlanner.beginKnock(JPH::Vec3(0.0f, -24.0f, 0.0f), true, false, 0.5f);
+        for (int i = 0; i < 90; ++i)
+            rig.step(false);
+        EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Guard);
+        EXPECT_EQ(rig.mPlanner.comboLeft(), 0);
+    }
+
     // User 11-08 (tick 29223): no path while winding up; the cut has one.
     TEST(WheelPlannerTest, TheWindUpShowsNoPathTheCutDoes)
     {
@@ -1099,7 +1614,6 @@ namespace
         rig.mStriker.mShort = true;
         rig.mStriker.mWeight = 0.0f;
         rig.mActor.mFistSteer = true;
-        rig.mActor.mFightNight = true; // steering takes its place
         for (int i = 0; i < 5; ++i)
             rig.step(false);
         const JPH::Vec3 guard = rig.mPlanner.lastPose()->mHand;
@@ -1126,6 +1640,7 @@ namespace
         punch.mKind = PunchKind::Hook;
         punch.mPower = 1.0f;
         punch.mWound = true;
+        punch.mCoilPrewound = 1.0f;
         punch.mFrom = hold.mHand;
         rig.mFistPunch = punch;
         const WheelEvents thrown = rig.step(false);
@@ -1165,5 +1680,819 @@ namespace
         for (int i = 0; i < 5; ++i)
             dropped.step(false);
         EXPECT_TRUE(dropped.mPlanner.lastPose()->mHand.IsClose(guard, 1e-2f));
+    }
+
+    // Bookmark 6:42.8 (2026-12-05): rapid 1-click LMB presses during Wind or
+    // early Cut commit to finishing the first swing before chaining the queued click.
+    TEST(WheelPlannerTest, ClickCommitCutFinishesSwingBeforeChainingRapidClicks)
+    {
+        Rig rig;
+        rig.mActor.mSkill = 100.0f;
+        rig.mActor.mClickCommitCut = 0.78f;
+        rig.step(false);
+        ASSERT_TRUE(rig.click().mClick);
+        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+
+        // Rapid second tap right in the middle of Wind: must NOT abort to Guard.
+        rig.step(false);
+        rig.step(true);
+        rig.step(true);
+        rig.step(false);
+        EXPECT_NE(rig.mPlanner.stage(), WheelStage::Guard);
+
+        int cutsStarted = 0;
+        float peakFirstCut = 0.0f;
+        for (int i = 0; i < 180; ++i)
+        {
+            const WheelEvents events = rig.step(false);
+            if (events.mCutStarted)
+                ++cutsStarted;
+            if (cutsStarted == 1 && rig.mPlanner.stage() == WheelStage::Cut)
+            {
+                peakFirstCut = std::max(peakFirstCut, rig.mPlanner.cut());
+                // Another rapid tap early in Cut (< 0.78) also stays committed.
+                if (rig.mPlanner.cut() > 0.15f && rig.mPlanner.cut() < 0.30f)
+                {
+                    rig.step(true);
+                    rig.step(false);
+                }
+            }
+        }
+        EXPECT_GE(peakFirstCut, 0.78f);
+        EXPECT_EQ(cutsStarted, 2);
+    }
+
+    // Bookmarks 0:03.9 & 0:05.8 (2026-12-06): player two-handed weapons return
+    // briskly to ready stance instead of hanging 1.6 s in follow-through, and
+    // chained clicks chamber back across before starting the next cut.
+    TEST(WheelPlannerTest, PlayerTwoHandedRecoversBrisklyAndChambersBeforeChainedCut)
+    {
+        Rig rig;
+        rig.mActor.mPlayer = true;
+        rig.mActor.mSkill = 85.0f;
+        rig.mActor.mResponse = 1.35f;
+        rig.mStriker.mTwoHanded = true;
+        rig.mStriker.mWeight = 24.0f;
+        rig.step(false);
+
+        ASSERT_TRUE(rig.click().mClick);
+        rig.until(WheelStage::Cut);
+        while (rig.mPlanner.stage() == WheelStage::Cut && rig.mPlanner.cut() < 1.0f)
+            rig.step(false);
+        const float postCutToGuard = rig.until(WheelStage::Guard, 2.5f);
+        EXPECT_LT(postCutToGuard, 0.90f);
+
+        // Chained click mid-cut: must spend >= 0.20 s chambering before the second cut starts.
+        ASSERT_TRUE(rig.click().mClick);
+        rig.until(WheelStage::Cut);
+        ASSERT_TRUE(rig.step(true).mChained);
+        rig.step(false);
+        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+        const float chamberTime = rig.until(WheelStage::Cut, 2.0f);
+        EXPECT_GE(chamberTime, 0.20f);
+    }
+
+    // 10-15-01 Claymore fixes: greatswordLines() finish poised in front of the
+    // torso/hips instead of wrapping behind the hip, and 2H overhead/high cuts
+    // cap backward trunk arch so swings on slopes never topple the player backward.
+    TEST(WheelPlannerTest, GreatswordLinesStayPoisedForwardAndCapBackwardSpineArch)
+    {
+        const auto& lines = greatswordLines();
+        for (const auto& line : lines)
+        {
+            ASSERT_FALSE(line.mCut.empty());
+            const auto& endKey = line.mCut.back();
+            EXPECT_GT(endKey.mHand.GetY(), 20.0f) << line.mName;
+            EXPECT_GT(endKey.mHand.GetZ(), -9.0f) << line.mName;
+        }
+
+        WheelPlanner planner;
+        WheelStriker striker;
+        striker.mLines = &greatswordLines();
+        striker.mAxes = { JPH::Vec3::sAxisY(), JPH::Vec3::sAxisX() };
+        striker.mTwoHanded = true;
+        striker.mWeight = 27.0f;
+        striker.mTip = 85.0f;
+        WheelActor actor;
+        actor.mPlayer = true;
+        actor.mSkill = 40.0f;
+        WheelHooks hooks;
+        hooks.mClickLine = [] { return 0.5f * sPi; };
+        WheelAimInput aim;
+        aim.mPlayer = true;
+        aim.mLookPitch = -0.65f; // aiming steeply upward
+
+        auto stepWithLaggingHand = [&](bool held) {
+            WheelInput in;
+            in.mDt = sDt;
+            in.mHeld = held;
+            in.mArmLength = 58.0f;
+            in.mHand = JPH::Vec3(8.0f, 20.0f, -18.0f); // physical hand lagging low
+            WheelEvents ev;
+            planner.step(in, striker, actor, hooks, &aim, ev);
+            return ev;
+        };
+
+        stepWithLaggingHand(false);
+        stepWithLaggingHand(true);
+        ASSERT_TRUE(stepWithLaggingHand(false).mClick);
+        float maxBackwardLean = -1.0f;
+        for (int i = 0; i < 90; ++i)
+        {
+            stepWithLaggingHand(false);
+            maxBackwardLean = std::max(maxBackwardLean, planner.trunk().mLean);
+        }
+        EXPECT_LE(maxBackwardLean, 0.14f);
+    }
+
+    // K2_REVERSE_CUT: player rig with the 450-count stance circle.
+    Rig makeReverseCutRig(float speed = 900.0f)
+    {
+        Rig rig;
+        rig.mActor.mPlayer = true;
+        rig.mActor.mStanceRadius = 450.0f;
+        rig.mActor.mReverseCutSpeed = speed;
+        rig.step(false);
+        return rig;
+    }
+
+    JPH::Vec3 bladeDirection(const Rig& rig)
+    {
+        const ChamberPose& pose = *rig.mPlanner.lastPose();
+        return (pose.mRotation * rig.mStriker.mBladeAxis).Normalized();
+    }
+
+    TEST(WheelPlannerTest, ReverseCutLeftToRightFromShortCharge)
+    {
+        for (const float charge : { 100.0f, 260.0f })
+        {
+            Rig rig = makeReverseCutRig();
+            rig.step(true);
+            const int chargeSteps = static_cast<int>(charge / 20.0f);
+            for (int i = 0; i < chargeSteps; ++i)
+                rig.step(true, -20.0f, 0.0f);
+            ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+
+            bool cutStarted = false;
+            bool pointedBehindRight = false;
+            const float stepCounts = 1500.0f * sDt;
+            for (int i = 0; i < 36; ++i)
+            {
+                const WheelEvents ev = rig.step(true, stepCounts, 0.0f);
+                cutStarted = cutStarted || ev.mCutStarted;
+                const ChamberPose& pose = *rig.mPlanner.lastPose();
+                const JPH::Vec3 blade = bladeDirection(rig);
+                if (pose.mHand.GetX() > 0.0f && blade.GetY() < 0.0f)
+                    pointedBehindRight = true;
+            }
+            EXPECT_TRUE(cutStarted) << "charge=" << charge;
+            EXPECT_NEAR(rig.mPlanner.cutAngle(), sPi, 1e-3f) << "charge=" << charge;
+            EXPECT_TRUE(rig.mPlanner.snapCut()) << "charge=" << charge;
+            EXPECT_FALSE(pointedBehindRight) << "charge=" << charge;
+        }
+    }
+
+    TEST(WheelPlannerTest, ReverseCutRightToLeftFromShortCharge)
+    {
+        for (const float charge : { 100.0f, 260.0f })
+        {
+            Rig rig = makeReverseCutRig();
+            rig.step(true);
+            const int chargeSteps = static_cast<int>(charge / 20.0f);
+            for (int i = 0; i < chargeSteps; ++i)
+                rig.step(true, 20.0f, 0.0f);
+            ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+
+            bool cutStarted = false;
+            bool pointedBehindLeft = false;
+            const float stepCounts = 1500.0f * sDt;
+            for (int i = 0; i < 36; ++i)
+            {
+                const WheelEvents ev = rig.step(true, -stepCounts, 0.0f);
+                cutStarted = cutStarted || ev.mCutStarted;
+                const ChamberPose& pose = *rig.mPlanner.lastPose();
+                const JPH::Vec3 blade = bladeDirection(rig);
+                if (pose.mHand.GetX() < 0.0f && blade.GetY() < 0.0f)
+                    pointedBehindLeft = true;
+            }
+            EXPECT_TRUE(cutStarted) << "charge=" << charge;
+            EXPECT_NEAR(std::cos(rig.mPlanner.cutAngle()), 1.0f, 1e-4f) << "charge=" << charge;
+            EXPECT_NEAR(std::sin(rig.mPlanner.cutAngle()), 0.0f, 1e-3f) << "charge=" << charge;
+            EXPECT_TRUE(rig.mPlanner.snapCut()) << "charge=" << charge;
+            EXPECT_FALSE(pointedBehindLeft) << "charge=" << charge;
+        }
+    }
+
+    TEST(WheelPlannerTest, ReverseCutOverheadStraightDown)
+    {
+        for (const float charge : { 100.0f, 260.0f })
+        {
+            Rig rig = makeReverseCutRig();
+            rig.step(true);
+            const int chargeSteps = static_cast<int>(charge / 20.0f);
+            for (int i = 0; i < chargeSteps; ++i)
+                rig.step(true, 0.0f, 20.0f);
+            ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+
+            bool cutStarted = false;
+            const float stepCounts = 1500.0f * sDt;
+            for (int i = 0; i < 36; ++i)
+            {
+                const WheelEvents ev = rig.step(true, 0.0f, -stepCounts);
+                cutStarted = cutStarted || ev.mCutStarted;
+            }
+            EXPECT_TRUE(cutStarted) << "charge=" << charge;
+            EXPECT_NEAR(rig.mPlanner.cutAngle(), 0.5f * sPi, 1e-3f) << "charge=" << charge;
+            EXPECT_TRUE(rig.mPlanner.snapCut()) << "charge=" << charge;
+        }
+    }
+
+    TEST(WheelPlannerTest, ReverseCutSlowStrokeStillReaims)
+    {
+        Rig rig = makeReverseCutRig();
+        rig.step(true);
+        for (int i = 0; i < 13; ++i)
+            rig.step(true, -20.0f, 0.0f); // 260 counts left
+        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+
+        const float stepCounts = 500.0f * sDt;
+        for (int i = 0; i < 60; ++i)
+        {
+            const WheelEvents ev = rig.step(true, stepCounts, 0.0f);
+            EXPECT_FALSE(ev.mCutStarted);
+            EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+        }
+        EXPECT_GT(rig.mPlanner.stanceX(), 200.0f);
+    }
+
+    TEST(WheelPlannerTest, ReverseCutAroundCircleStillReaims)
+    {
+        Rig rig = makeReverseCutRig();
+        rig.step(true);
+        const float radius = 260.0f;
+        for (int i = 0; i < 13; ++i)
+            rig.step(true, -20.0f, 0.0f); // (-260, 0)
+        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+
+        float theta = sPi;
+        const float stepTheta = (2000.0f * sDt) / radius;
+        while (theta > 0.5f * sPi)
+        {
+            const float next = std::max(0.5f * sPi, theta - stepTheta);
+            const float dx = radius * (std::cos(next) - std::cos(theta));
+            const float dy = radius * (std::sin(next) - std::sin(theta));
+            const WheelEvents ev = rig.step(true, dx, dy);
+            EXPECT_FALSE(ev.mCutStarted);
+            EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+            theta = next;
+        }
+        EXPECT_NEAR(rig.mPlanner.angle(), 0.5f * sPi, 0.05f);
+    }
+
+    TEST(WheelPlannerTest, ReverseCutDisabledAtZeroChangesNothing)
+    {
+        Rig rig = makeReverseCutRig(0.0f);
+        rig.step(true);
+        for (int i = 0; i < 5; ++i)
+            rig.step(true, -20.0f, 0.0f); // 100 counts left
+        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+
+        bool pointedBehindRight = false;
+        const float stepCounts = 1500.0f * sDt;
+        for (int i = 0; i < 24; ++i)
+        {
+            const WheelEvents ev = rig.step(true, stepCounts, 0.0f);
+            EXPECT_FALSE(ev.mCutStarted);
+            EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+            const ChamberPose& pose = *rig.mPlanner.lastPose();
+            const JPH::Vec3 blade = bladeDirection(rig);
+            if (pose.mHand.GetX() > 0.0f && blade.GetY() < 0.0f)
+                pointedBehindRight = true;
+        }
+        EXPECT_GT(rig.mPlanner.stanceX(), 450.0f);
+        EXPECT_TRUE(pointedBehindRight);
+    }
+
+    TEST(WheelPlannerTest, ReverseCutExclusionsAndOutsideCircle)
+    {
+        // Outside the stance circle (550 counts), raw drag still triggers even
+        // though the stance point is held still for the first 120 counts.
+        {
+            Rig rig = makeReverseCutRig();
+            rig.step(true);
+            for (int i = 0; i < 11; ++i)
+                rig.step(true, -50.0f, 0.0f); // 550 counts left
+            bool cutStarted = false;
+            for (int i = 0; i < 12 && !cutStarted; ++i)
+                cutStarted = rig.step(true, 1500.0f * sDt, 0.0f).mCutStarted;
+            EXPECT_TRUE(cutStarted);
+            EXPECT_NEAR(rig.mPlanner.cutAngle(), sPi, 1e-3f);
+        }
+        // Exclusions: fists, spear thrust-only lines, NPC, blocking.
+        const auto runsCut = [](auto configure, bool blocking = false) {
+            Rig rig = makeReverseCutRig();
+            configure(rig);
+            rig.step(true);
+            for (int i = 0; i < 5; ++i)
+                rig.step(true, -20.0f, 0.0f);
+            for (int i = 0; i < 16; ++i)
+                if (rig.step(true, 1500.0f * sDt, 0.0f, blocking).mCutStarted)
+                    return true;
+            return false;
+        };
+        EXPECT_FALSE(runsCut([](Rig& r) { r.mStriker.mLines = &fistLines(); }));
+        EXPECT_FALSE(runsCut([](Rig& r) { r.mStriker.mSpearThrusts = true; }));
+        EXPECT_FALSE(runsCut([](Rig& r) { r.mActor.mPlayer = false; }));
+        EXPECT_FALSE(runsCut([](Rig&) {}, true));
+    }
+
+    TEST(WheelPlannerTest, ReverseCutResetsAndMinimumRadius)
+    {
+        // Under 60 counts does not trigger; 60 counts with 0 pause at 1000 counts/s does.
+        {
+            Rig shortRig = makeReverseCutRig();
+            shortRig.step(true);
+            shortRig.step(true, -50.0f, 0.0f);
+            bool cut = false;
+            for (int i = 0; i < 16; ++i)
+                cut = cut || shortRig.step(true, 1500.0f * sDt, 0.0f).mCutStarted;
+            EXPECT_FALSE(cut);
+
+            Rig minRig = makeReverseCutRig();
+            minRig.step(true);
+            minRig.step(true, -60.0f, 0.0f);
+            bool minCut = false;
+            for (int i = 0; i < 16 && !minCut; ++i)
+                minCut = minRig.step(true, 1000.0f * sDt, 0.0f).mCutStarted;
+            EXPECT_TRUE(minCut);
+            EXPECT_NEAR(minRig.mPlanner.cutAngle(), sPi, 1e-3f);
+        }
+        // Outward move (> 10 counts) restarts the run so one fast step is not enough.
+        {
+            Rig rig = makeReverseCutRig();
+            rig.step(true);
+            for (int i = 0; i < 13; ++i)
+                rig.step(true, -20.0f, 0.0f); // -260 (need = 104)
+            for (int i = 0; i < 9; ++i)
+                rig.step(true, 10.0f, 0.0f); // 90 back (< 104, px = -170)
+            rig.step(true, -15.0f, 0.0f); // > 10 outward -> reset (px = -185, new need = 74)
+            EXPECT_FALSE(rig.step(true, 30.0f, 0.0f).mCutStarted); // 30 < 74, would have been 120 >= 104
+            EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+        }
+        // 0.1 s without movement restarts the run.
+        {
+            Rig rig = makeReverseCutRig();
+            rig.step(true);
+            for (int i = 0; i < 13; ++i)
+                rig.step(true, -20.0f, 0.0f); // -260 (need = 104)
+            for (int i = 0; i < 9; ++i)
+                rig.step(true, 10.0f, 0.0f); // 90 back (px = -170)
+            for (int i = 0; i < 6; ++i)
+                rig.step(true, 0.0f, 0.0f); // 0.1 s idle -> reset (new need = 68)
+            EXPECT_FALSE(rig.step(true, 30.0f, 0.0f).mCutStarted);
+            EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+        }
+        // Leaving the 35-degree cone restarts the run.
+        {
+            Rig rig = makeReverseCutRig();
+            rig.step(true);
+            for (int i = 0; i < 13; ++i)
+                rig.step(true, -20.0f, 0.0f); // -260 (need = 104)
+            for (int i = 0; i < 6; ++i)
+                rig.step(true, 10.0f, 0.0f); // 60 back
+            rig.step(true, 0.0f, 80.0f); // 53 deg > 35 deg -> reset
+            EXPECT_FALSE(rig.step(true, 50.0f, 0.0f).mCutStarted);
+            EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+        }
+        // Point guard stays in point guard on a modest drag, never reverse-cuts.
+        {
+            Rig rig = makeReverseCutRig();
+            makePointRig(rig);
+            rig.mActor.mStanceRadius = 450.0f;
+            rig.mActor.mReverseCutSpeed = 900.0f;
+            for (int i = 0; i < 10; ++i)
+                rig.step(true);
+            ASSERT_TRUE(rig.mPlanner.pointing());
+            for (int i = 0; i < 5; ++i)
+                rig.step(true, -20.0f, 0.0f);
+            for (int i = 0; i < 8; ++i)
+                EXPECT_FALSE(rig.step(true, 25.0f, 0.0f).mCutStarted);
+            EXPECT_TRUE(rig.mPlanner.pointing());
+        }
+    }
+
+    // Slow cross past the middle ends the back run at r0 + 40, so pushing on
+    // outward on the opposite side never fires an unwanted reverse cut.
+    TEST(WheelPlannerTest, ReverseCutSlowCrossThenOutwardPushNeverCuts)
+    {
+        for (const float charge : { 100.0f, 260.0f })
+        {
+            for (const float slowSpeed : { 300.0f, 500.0f, 800.0f })
+            {
+                for (const float fastSpeed : { 1200.0f, 2500.0f })
+                {
+                    Rig rig = makeReverseCutRig();
+                    rig.step(true);
+                    const int chargeSteps = static_cast<int>(charge / 20.0f);
+                    for (int i = 0; i < chargeSteps; ++i)
+                        rig.step(true, -20.0f, 0.0f);
+                    ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+
+                    bool cut = false;
+                    const float slowStep = slowSpeed * sDt;
+                    while (rig.mPlanner.stanceX() < 60.0f)
+                        cut = cut || rig.step(true, slowStep, 0.0f).mCutStarted;
+                    const float fastStep = fastSpeed * sDt;
+                    for (int i = 0; i < 18; ++i)
+                        cut = cut || rig.step(true, fastStep, 0.0f).mCutStarted;
+                    EXPECT_FALSE(cut) << "charge=" << charge << " slow=" << slowSpeed << " fast=" << fastSpeed;
+                    EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+                }
+            }
+        }
+    }
+
+    TEST(WheelPlannerTest, ReverseCutMinimumChargeAt1000AndAccessors)
+    {
+        // Short charge of 60 swung at 1,000 counts/s still cuts cleanly.
+        {
+            Rig rig = makeReverseCutRig();
+            rig.step(true);
+            for (int i = 0; i < 3; ++i)
+                rig.step(true, -20.0f, 0.0f);
+            bool cut = false;
+            for (int i = 0; i < 16 && !cut; ++i)
+                cut = rig.step(true, 1000.0f * sDt, 0.0f).mCutStarted;
+            EXPECT_TRUE(cut);
+            EXPECT_STREQ(rig.mPlanner.lastCutBegan(), "reverse");
+            EXPECT_GE(rig.mPlanner.strokeSpeed(), 900.0f);
+        }
+        // Verify the other three cut origins reported by lastCutBegan().
+        {
+            Rig clickRig = makeReverseCutRig();
+            clickRig.click();
+            clickRig.until(WheelStage::Cut);
+            EXPECT_STREQ(clickRig.mPlanner.lastCutBegan(), "click");
+
+            Rig strokeRig = makeReverseCutRig();
+            strokeRig.mActor.mStanceRadius = 300.0f;
+            strokeRig.mActor.mReverseCutSpeed = 0.0f;
+            windDeepAndCut(strokeRig);
+            EXPECT_STREQ(strokeRig.mPlanner.lastCutBegan(), "stroke");
+
+            Rig flickRig = makeReverseCutRig();
+            flickRig.step(true);
+            for (int i = 0; i < 10; ++i)
+                flickRig.step(true, -25.0f, 0.0f); // -250 (> 0.3 * 450 = 135)
+            for (int i = 0; i < 6; ++i)
+                flickRig.step(true, 0.0f, 0.0f); // settle velocity so 1st flick step > 3500
+            flickRig.step(true, 110.0f, 0.0f); // 6600 counts/s -> filtered ~3667 > sSnapSpeed
+            ASSERT_EQ(flickRig.mPlanner.stage(), WheelStage::Cut);
+            EXPECT_STREQ(flickRig.mPlanner.lastCutBegan(), "flick");
+        }
+    }
+
+    TEST(WheelPlannerTest, ExplicitClickTapWaitsForFullGuardAndIgnoresMidSwingSpam)
+    {
+        Rig rig;
+        rig.mActor.mPlayer = true;
+        rig.mActor.mSkill = 100.0f;
+        rig.mActor.mClickCommitCut = 0.78f;
+        rig.mActor.mExplicitClickTap = true;
+        rig.mActor.mDaggerThrust = true;
+        rig.step(false);
+
+        // 1. Clean quick tap from Guard starts Wind -> Cut -> Recover -> Guard.
+        const WheelEvents start = rig.step(false, 0.0f, 0.0f, false, WheelGuardZone::Middle, false, true);
+        ASSERT_TRUE(start.mClick);
+        ASSERT_TRUE(start.mPress);
+        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+
+        // 2. Rapid spam taps during Wind, Cut (< 0.78 and > 0.78), follow-through
+        //    hold, and Recover must ALL be ignored (never queued, never cutting short).
+        int cutsStarted = 0;
+        int spamIgnored = 0;
+        bool sawWind = false;
+        bool sawLateCut = false;
+        bool sawRecover = false;
+        for (int i = 0; i < 240; ++i)
+        {
+            const WheelStage st = rig.mPlanner.stage();
+            const bool spamNow = (st == WheelStage::Wind) || (st == WheelStage::Cut) || (st == WheelStage::Recover);
+            if (st == WheelStage::Wind)
+                sawWind = true;
+            if (st == WheelStage::Cut && rig.mPlanner.cut() >= 0.80f)
+                sawLateCut = true;
+            if (st == WheelStage::Recover)
+                sawRecover = true;
+            const WheelEvents ev = rig.step(false, 0.0f, 0.0f, false, WheelGuardZone::Middle, false, spamNow);
+            if (spamNow)
+            {
+                EXPECT_FALSE(ev.mClick);
+                EXPECT_FALSE(ev.mPress);
+                ++spamIgnored;
+            }
+            if (ev.mCutStarted)
+                ++cutsStarted;
+            if (sawRecover && rig.mPlanner.stage() == WheelStage::Guard)
+                break;
+        }
+        EXPECT_TRUE(sawWind);
+        EXPECT_TRUE(sawLateCut);
+        EXPECT_TRUE(sawRecover);
+        EXPECT_GT(spamIgnored, 10);
+        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Guard);
+
+        // Idle steps after reaching Guard: NO queued phantom second cut fires!
+        for (int i = 0; i < 30; ++i)
+        {
+            const WheelEvents ev = rig.step(false);
+            EXPECT_FALSE(ev.mClick);
+            if (ev.mCutStarted)
+                ++cutsStarted;
+        }
+        EXPECT_EQ(cutsStarted, 1);
+
+        // 3. Once fully back in Guard, a fresh tap fires the second swing immediately.
+        const WheelEvents second = rig.step(false, 0.0f, 0.0f, false, WheelGuardZone::Middle, false, true);
+        EXPECT_TRUE(second.mClick);
+        EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+
+        // 4. Lowering a block into block-recovery still permits an immediate riposte tap.
+        Rig riposteRig;
+        riposteRig.mActor.mPlayer = true;
+        riposteRig.mActor.mSkill = 100.0f;
+        riposteRig.mActor.mExplicitClickTap = true;
+        riposteRig.step(false);
+        for (int i = 0; i < 10; ++i)
+            riposteRig.step(false, 0.0f, 0.0f, true);
+        riposteRig.step(false, 0.0f, 0.0f, false); // enters block Recover
+        ASSERT_EQ(riposteRig.mPlanner.stage(), WheelStage::Recover);
+        const WheelEvents riposte = riposteRig.step(false, 0.0f, 0.0f, false, WheelGuardZone::Middle, false, true);
+        EXPECT_TRUE(riposte.mClick);
+        EXPECT_EQ(riposteRig.mPlanner.stage(), WheelStage::Wind);
+    }
+
+    TEST(WheelPlannerTest, ExplicitClickTapCancelsUndraggedHoldAndKeepsDragCombos)
+    {
+        Rig rig;
+        rig.mActor.mPlayer = true;
+        rig.mActor.mSkill = 100.0f;
+        rig.mActor.mClickCommitCut = 0.78f;
+        rig.mActor.mExplicitClickTap = true;
+        rig.mActor.mStanceRadius = 450.0f;
+        rig.mActor.mReverseCutSpeed = 900.0f;
+        rig.step(false);
+
+        // 1. Holding mHeld without dragging (representing > 500 ms undragged hold)
+        //    and releasing must cancel cleanly with ZERO click attack.
+        for (int i = 0; i < 20; ++i)
+            rig.step(true, 0.0f, 0.0f);
+        const WheelEvents releaseEv = rig.step(false, 0.0f, 0.0f);
+        EXPECT_FALSE(releaseEv.mClick);
+        EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Guard);
+        for (int i = 0; i < 15; ++i)
+        {
+            const WheelEvents ev = rig.step(false);
+            EXPECT_FALSE(ev.mClick);
+            EXPECT_FALSE(ev.mCutStarted);
+        }
+
+        // 2. Held Aim Wheel drag + flick still winds up and cuts normally.
+        rig.step(true, 0.0f, 0.0f);
+        for (int i = 0; i < 10; ++i)
+            rig.step(true, -25.0f, 0.0f);
+        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
+        bool dragCut = false;
+        for (int i = 0; i < 16 && !dragCut; ++i)
+            dragCut = rig.step(true, 1000.0f * sDt, 0.0f).mCutStarted;
+        EXPECT_TRUE(dragCut);
+        EXPECT_EQ(rig.mPlanner.stage(), WheelStage::Cut);
+    }
+
+    TEST(WheelPlannerTest, NpcQueuedComboChecksReachOnStart)
+    {
+        WheelPlanner planner;
+        WheelStriker striker;
+        striker.mTip = 55.0f;
+        WheelActor actor;
+        actor.mPlayer = false;
+        actor.mSkill = 100.0f;
+        actor.mComboSecond = 1.0f;
+        actor.mComboThird = 1.0f;
+        actor.mComboMaxFollowUps = 3;
+        WheelHooks hooks;
+        WheelAimInput aim;
+        aim.mPlayer = false;
+        aim.mFoe = JPH::Vec3(0.0f, 70.0f, 0.0f);
+
+        WheelInput in;
+        in.mDt = sDt;
+        in.mArmLength = 55.0f;
+        WheelEvents ev;
+        planner.step(in, striker, actor, hooks, &aim, ev);
+
+        // Press and release -> opener click with a 3-hit combo queued.
+        in.mHeld = true;
+        planner.step(in, striker, actor, hooks, &aim, ev);
+        in.mHeld = false;
+        planner.step(in, striker, actor, hooks, &aim, ev);
+        ASSERT_TRUE(ev.mClick);
+        ASSERT_EQ(planner.comboLeft(), 2);
+
+        // Advance through cut 1; verify cut stage is reported as Cut even while comboLeft > 0.
+        bool sawCutWithComboLeft = false;
+        bool chainedToSecond = false;
+        for (int i = 0; i < 120 && !chainedToSecond; ++i)
+        {
+            ev = {};
+            planner.step(in, striker, actor, hooks, &aim, ev);
+            if (planner.stage() == WheelStage::Cut && planner.comboLeft() > 0)
+                sawCutWithComboLeft = true;
+            if (ev.mChained)
+                chainedToSecond = true;
+        }
+        EXPECT_TRUE(sawCutWithComboLeft);
+        ASSERT_TRUE(chainedToSecond);
+        EXPECT_TRUE(planner.comboQueued());
+
+        // Move the foe far out of reach BEFORE the queued 2nd cut starts (while recovering
+        // back to Guard): must cancel cleanly without clicking or starting a 2nd cut!
+        aim.mFoe = JPH::Vec3(0.0f, 220.0f, 0.0f);
+        bool secondClicked = false, secondCut = false;
+        for (int i = 0; i < 60; ++i)
+        {
+            ev = {};
+            planner.step(in, striker, actor, hooks, &aim, ev);
+            secondClicked = secondClicked || ev.mClick;
+            secondCut = secondCut || ev.mCutStarted;
+        }
+        EXPECT_FALSE(secondClicked);
+        EXPECT_FALSE(secondCut);
+        EXPECT_EQ(planner.stage(), WheelStage::Guard);
+        EXPECT_EQ(planner.comboLeft(), 0);
+        EXPECT_FALSE(planner.comboQueued());
+    }
+
+    TEST(WheelPlannerTest, PlayerNeverAutoStoopsInGuardAndCapsCombinedForwardLean)
+    {
+        WheelPlanner planner;
+        WheelStriker striker;
+        striker.mTip = 57.0f;
+        striker.mTwoHanded = true;
+        WheelActor actor;
+        actor.mPlayer = true;
+        actor.mSkill = 50.0f;
+        WheelHooks hooks;
+        WheelAimInput aim;
+        aim.mPlayer = true;
+        aim.mLookPitch = 0.65f; // looking down at a low creature / downed foe
+        aim.mFoe = JPH::Vec3(0.0f, 55.0f, -35.0f);
+        aim.mFoeDowned = true;
+
+        WheelInput in;
+        in.mDt = sDt;
+        in.mArmLength = 55.0f;
+        // Simulate hand lagging behind target so torso assist pushes forward lean too.
+        in.mHand = JPH::Vec3(0.0f, -30.0f, 30.0f);
+        WheelEvents ev;
+
+        // 1. Standing in Guard over a downed foe/rat: zero automatic stoop, upright trunk.
+        for (int i = 0; i < 60; ++i)
+            planner.step(in, striker, actor, hooks, &aim, ev);
+        ASSERT_EQ(planner.stage(), WheelStage::Guard);
+        EXPECT_FLOAT_EQ(planner.trunk().mLow, 0.0f);
+        EXPECT_GE(planner.trunk().mLean, -0.01f);
+
+        // 2. Enter Wind and Cut: stoop eases in smoothly (no single-step snap) and combined
+        //    forward lean (stoop + torso assist + 2H cut) never exceeds 0.52 rad.
+        in.mHeld = true;
+        planner.step(in, striker, actor, hooks, &aim, ev);
+        in.mHeld = false;
+        planner.step(in, striker, actor, hooks, &aim, ev);
+        ASSERT_EQ(planner.stage(), WheelStage::Wind);
+
+        float prevLow = planner.trunk().mLow;
+        float maxLow = 0.0f;
+        float minLean = 0.0f;
+        bool sawCut = false;
+        bool sawRecover = false;
+        for (int i = 0; i < 180; ++i)
+        {
+            ev = {};
+            planner.step(in, striker, actor, hooks, &aim, ev);
+            const float low = planner.trunk().mLow;
+            const float lean = planner.trunk().mLean;
+            EXPECT_LE(std::abs(low - prevLow), 5.5f * sDt + 1e-4f);
+            prevLow = low;
+            maxLow = std::max(maxLow, low);
+            minLean = std::min(minLean, lean);
+            EXPECT_GE(lean, -0.50f - 1e-5f);
+            if (lean < 0.0f)
+                EXPECT_LE(std::hypot(-lean, planner.trunk().mRoll), 0.50f + 1e-5f);
+            if (planner.stage() == WheelStage::Cut)
+                sawCut = true;
+            if (planner.stage() == WheelStage::Recover)
+                sawRecover = true;
+            if (sawRecover && planner.stage() == WheelStage::Guard)
+                break;
+        }
+        EXPECT_TRUE(sawCut);
+        EXPECT_TRUE(sawRecover);
+        EXPECT_GT(maxLow, 0.5f); // still stoops during Wind/Cut to reach low targets
+        EXPECT_GE(minLean, -0.52f - 1e-5f);
+
+        // 3. After returning to Guard, stoop eases cleanly back to 0 without snapping.
+        for (int i = 0; i < 45; ++i)
+        {
+            ev = {};
+            planner.step(in, striker, actor, hooks, &aim, ev);
+            const float low = planner.trunk().mLow;
+            EXPECT_LE(std::abs(low - prevLow), 5.5f * sDt + 1e-4f);
+            prevLow = low;
+        }
+        EXPECT_EQ(planner.stage(), WheelStage::Guard);
+        EXPECT_NEAR(planner.trunk().mLow, 0.0f, 1e-4f);
+        EXPECT_GE(planner.trunk().mLean, -0.01f);
+    }
+
+    TEST(WheelPlannerTest, RunningWideHaftCapsCombinedTrunkTilt)
+    {
+        WheelPlanner planner;
+        WheelStriker striker;
+        striker.mTip = 85.0f;
+        striker.mTwoHanded = true;
+        striker.mWideSpearGrip = true;
+        WheelActor actor;
+        actor.mPlayer = true;
+        actor.mSkill = 80.0f;
+        WheelHooks hooks;
+        WheelAimInput aim;
+        aim.mPlayer = true;
+        aim.mLookPitch = 0.55f;
+
+        WheelInput in;
+        in.mDt = sDt;
+        in.mArmLength = 55.0f;
+        in.mHand = JPH::Vec3(35.0f, -25.0f, 35.0f);
+        in.mBodyVelocity = JPH::Vec3(200.0f, 220.0f, 0.0f); // running (~297 u/s)
+        WheelEvents ev;
+
+        in.mHeld = true;
+        planner.step(in, striker, actor, hooks, &aim, ev);
+        in.mHeld = false;
+        planner.step(in, striker, actor, hooks, &aim, ev);
+        for (int i = 0; i < 120; ++i)
+        {
+            ev = {};
+            planner.step(in, striker, actor, hooks, &aim, ev);
+            const float tilt = std::hypot(planner.trunk().mLean, planner.trunk().mRoll);
+            EXPECT_LE(tilt, 0.08f + 1e-4f);
+        }
+    }
+
+    TEST(WheelPlannerTest, CommittedManualCutAdvancesAtWeaponPaceWithoutExtraDrag)
+    {
+        // A manual held drag that triggers a cut finishes at weapon cut pace even if the
+        // mouse stops moving or jitters slightly backward, while a deliberate pull-back still feints.
+        Rig cutRig;
+        cutRig.until(WheelStage::Guard);
+        for (int i = 0; i < 12 && cutRig.mPlanner.stage() != WheelStage::Wind; ++i)
+            cutRig.step(true, 0.0f, 120.0f);
+        for (int i = 0; i < 30 && cutRig.mPlanner.wind() < 0.85f; ++i)
+            cutRig.step(true, 0.0f, 80.0f);
+        for (int i = 0; i < 10 && cutRig.mPlanner.stage() != WheelStage::Cut; ++i)
+            cutRig.step(true, 0.0f, -150.0f);
+        ASSERT_EQ(cutRig.mPlanner.stage(), WheelStage::Cut);
+
+        // Stop dragging (and add tiny -5 count jitter): cut must finish cleanly within 0.35 s!
+        float elapsed = 0.0f;
+        for (int i = 0; i < 25 && cutRig.mPlanner.cut() < 1.0f; ++i)
+        {
+            cutRig.step(true, 0.0f, 5.0f); // tiny opposite jitter (< 20 counts)
+            elapsed += sDt;
+        }
+        EXPECT_GE(cutRig.mPlanner.cut(), 0.99f);
+        EXPECT_LE(elapsed, 0.35f);
+
+        // Deliberate pull-back while in early cut still retracts/feints.
+        Rig feintRig;
+        feintRig.until(WheelStage::Guard);
+        for (int i = 0; i < 12 && feintRig.mPlanner.stage() != WheelStage::Wind; ++i)
+            feintRig.step(true, 0.0f, 120.0f);
+        for (int i = 0; i < 30 && feintRig.mPlanner.wind() < 0.85f; ++i)
+            feintRig.step(true, 0.0f, 80.0f);
+        for (int i = 0; i < 10 && feintRig.mPlanner.stage() != WheelStage::Cut; ++i)
+            feintRig.step(true, 0.0f, -150.0f);
+        ASSERT_EQ(feintRig.mPlanner.stage(), WheelStage::Cut);
+        bool feinted = false;
+        for (int i = 0; i < 20; ++i)
+        {
+            const WheelEvents ev = feintRig.step(true, 0.0f, 220.0f);
+            feinted = feinted || ev.mFeintFatigue > 0.0f;
+            if (feintRig.mPlanner.stage() == WheelStage::Wind)
+                break;
+        }
+        EXPECT_TRUE(feinted || feintRig.mPlanner.stage() == WheelStage::Wind);
     }
 }

@@ -13,14 +13,15 @@ namespace MWInput
         EndDrag,
     };
 
-    // Defers the left-button decision just long enough to distinguish a click
-    // from deliberate physical control. The threshold reuses the existing
-    // 0.16-second physical click extension instead of introducing another
-    // independently tuned combat duration.
+    // Defers the left-button decision long enough to distinguish a quick click
+    // (< 500 ms undragged) from a deliberate Aim Wheel hold or drag. Dragging
+    // >= sDragCounts enters Aim Wheel immediately; holding >= sHoldThreshold
+    // without dragging enters Aim Wheel ready state (and releasing undragged
+    // cancels cleanly rather than firing a click attack).
     class RagdollTapDrag
     {
     public:
-        static constexpr float sHoldThreshold = 0.16f;
+        static constexpr float sHoldThreshold = 0.50f;
         // K2_HOLD_AIM (user 11-05: "holding down click lets the player start the
         // swing from that direction"; "if you miss the click the camera moves a
         // lot"): the undecided press keeps the mouse off the view, and this much

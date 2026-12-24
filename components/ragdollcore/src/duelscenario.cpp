@@ -4,7 +4,7 @@
 #include <ragdollcore/builder.hpp>
 #include <ragdollcore/contact.hpp>
 #include <ragdollcore/controller.hpp>
-#include <ragdollcore/gaitcontroller.hpp>
+#include <ragdollcore/twoboneik.hpp>
 #include <ragdollcore/impactdamage.hpp>
 #include <ragdollcore/passiveragdoll.hpp>
 #include <ragdollcore/reactionmechanics.hpp>

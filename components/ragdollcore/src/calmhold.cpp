@@ -9,15 +9,31 @@ namespace RagdollCore
 {
     CalmHoldSettings calmHoldSettings()
     {
+        // K2_CALM, settled (was a switch, "0.9,0.2,4,1,14,0.15").
         CalmHoldSettings s;
-        std::array<float, 6> v{ s.mStrength, s.mEaseDown, s.mQuiet, s.mEaseUp, s.mBump, s.mBumpFor };
-        tuningList("OPENMW_RAGDOLL_K2_CALM", v);
-        s.mStrength = std::clamp(v[0], 0.0f, 1.0f);
-        s.mEaseDown = std::max(v[1], 0.0f);
-        s.mQuiet = std::max(v[2], 0.0f);
-        s.mEaseUp = std::max(v[3], 0.0f);
-        s.mBump = std::max(v[4], 0.0f);
-        s.mBumpFor = std::max(v[5], 0.0f);
+        s.mStrength = 0.9f;
+        s.mEaseDown = 0.2f;
+        s.mQuiet = 4.0f;
+        s.mEaseUp = 1.0f;
+        s.mBump = 14.0f;
+        s.mBumpFor = 0.15f;
+        s.mMaxDraw = 1.0f;
+        return s;
+    }
+
+    CalmHoldSettings playerWalkCalmHoldSettings()
+    {
+        // Unbothered player walking: closer-to-vanilla walk (0.82 share -> ~91%
+        // smoothstep blend, keeping subtle live physical grounding) with smooth
+        // crossfades into/out of physical running, stairs, and combat.
+        CalmHoldSettings s;
+        s.mStrength = 0.9f;
+        s.mEaseDown = 0.30f;
+        s.mQuiet = 0.20f;
+        s.mEaseUp = 0.50f;
+        s.mBump = 14.0f;
+        s.mBumpFor = 0.15f;
+        s.mMaxDraw = 0.82f;
         return s;
     }
 
@@ -63,9 +79,13 @@ namespace RagdollCore
                 state.mLevel = settings.mEaseUp > 0.0f ? std::min(1.0f, state.mLevel + dt / settings.mEaseUp) : 1.0f;
         }
         out.mLevel = state.mLevel;
-        state.mDraw = state.mLevel >= state.mDraw || !(settings.mEaseDown > 0.0f)
-            ? state.mLevel
-            : std::max(state.mLevel, state.mDraw - dt / settings.mEaseDown);
+        const float targetDraw = state.mLevel * std::clamp(settings.mMaxDraw, 0.0f, 1.0f);
+        const float drawEase = settings.mEaseDown > 0.0f
+            ? (dt * std::max(0.1f, std::clamp(settings.mMaxDraw, 0.0f, 1.0f)) / settings.mEaseDown)
+            : 1.0f;
+        state.mDraw = targetDraw >= state.mDraw || !(settings.mEaseDown > 0.0f)
+            ? targetDraw
+            : std::max(targetDraw, state.mDraw - drawEase);
         out.mDraw = state.mDraw;
         // Let go, the legs step at once from where the feet are; taken back,
         // the root holds first and the legs follow the clip from half way.

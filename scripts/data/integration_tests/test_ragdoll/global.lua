@@ -3257,13 +3257,20 @@ registerRagdollTest('fallen actor gets up without being asked', function()
     end, 8)
 
     demo.setAutomaticRecovery(true)
-    demo.fall(actor)
+    -- A fall the body cannot hold (R3, 25 Nov): with play defaults the steps,
+    -- and now the stumble catch, held even a 4.5 m/s chest shove, so the case
+    -- never fell. A paralysis falls for sure (stiff); it is lifted as soon as
+    -- the actor lies, so what is measured is the gameplay get-up.
+    local effects = types.Actor.activeEffects(actor)
+    local fellAt = core.getSimulationTime()
+    effects:set(1, 'paralyze')
 
     -- It must reach the fallen state, then leave it unaided.
     waitFor('the actor to fall', function()
         local state = ragdoll.getState(actor)
         return state and state.controller and state.controller.mode == 'fallen'
     end, 10)
+    effects:set(0, 'paralyze')
     local recovered, lost = false, false
     local started, deadline = core.getSimulationTime(), core.getRealTime() + 20
     repeat
@@ -3272,6 +3279,8 @@ registerRagdollTest('fallen actor gets up without being asked', function()
         lost = lost or not state or not state.controller
         recovered = state and state.powered and state.controller and state.controller.mode == 'standing'
     until recovered or lost or core.getSimulationTime() - started >= 12 or core.getRealTime() >= deadline
+    emitTelemetry('getup_time', { lying_to_standing = core.getSimulationTime() - started,
+        paralyze_to_standing = core.getSimulationTime() - fellAt, recovered = recovered and true or false })
     demo.setAutomaticRecovery(false)
     demo.disable(actor)
     coroutine.yield()
@@ -3292,11 +3301,16 @@ registerRagdollTest('a fallen actor braces its hands while it gets up', function
     -- The brace belongs to getting up, not to lying there, so recovery has
     -- to be the gameplay one for it to arrive at all.
     demo.setAutomaticRecovery(true)
-    demo.fall(actor)
+    -- A fall the body cannot hold (R3, 25 Nov): the play-defaults steps catch
+    -- the default shove; a paralysis lifted once it lies, as in "fallen actor
+    -- gets up without being asked".
+    local effects = types.Actor.activeEffects(actor)
+    effects:set(1, 'paralyze')
     waitFor('the actor to fall', function()
         local state = ragdoll.getState(actor)
         return state and state.controller and state.controller.mode == 'fallen'
     end, 10)
+    effects:set(0, 'paralyze')
 
     local left, right
     waitFor('both hands to reach for the ground', function()
@@ -4584,6 +4598,18 @@ for index, scenario in ipairs({
     { name = 'strafes right', movement = 0, sideMovement = 0.4 },
     { name = 'strafes left', movement = 0, sideMovement = -0.4 },
     { name = 'walks forward', movement = 0.4, sideMovement = 0 },
+    -- 12-13: the full walk and the run (falls of the population; the gait table's run rows).
+    { name = 'walks forward at full pace', movement = 1, sideMovement = 0 },
+    { name = 'runs forward', movement = 1, sideMovement = 0, run = true },
+    { name = 'runs strafing right', movement = 0, sideMovement = 1, run = true },
+    { name = 'sprints forward at Speed 130', movement = 1, sideMovement = 0, run = true, speed = 130, duration = 4 },
+    { name = 'sprints forward at Speed 200', movement = 1, sideMovement = 0, run = true, speed = 200, duration = 3 },
+    -- 12-13: the moves, on every walker at once (act at 1.5 s; the kick at the air, the shove
+    -- without a foe): does the body keep its feet through them.
+    { name = 'stands and kicks', movement = 0, sideMovement = 0, act = 'kick', duration = 5 },
+    { name = 'walks at full pace and kicks', movement = 1, sideMovement = 0, act = 'kick', duration = 5 },
+    { name = 'runs and kicks', movement = 1, sideMovement = 0, run = true, act = 'kick', duration = 5 },
+    { name = 'stands and shoves', movement = 0, sideMovement = 0, act = 'shove', duration = 4 },
 }) do
     registerRagdollTest('manual walker population ' .. scenario.name, function()
         local demo = interfaces.RagdollDev
@@ -4591,8 +4617,20 @@ for index, scenario in ipairs({
         waitFor('manual C population source', function() return demo.samples().gait end)
         local config = ragdoll.populationTestConfig()
         demo.spawnWalkers(config.n, config.spacing)
-        local segments = { { duration = 6, movement = scenario.movement, sideMovement = scenario.sideMovement } }
-        demo.runPopulation(segments, 6, 910000 + index * 100)
+        local duration = scenario.duration or 6
+        local segments = { { duration = duration, movement = scenario.movement, sideMovement = scenario.sideMovement,
+            run = scenario.run, speed = scenario.speed } }
+        demo.runPopulation(segments, duration, 910000 + index * 100)
+        if scenario.act then
+            local actAt = core.getSimulationTime() + 1.5
+            waitFor('the move\'s moment', function() return core.getSimulationTime() >= actAt end, 5)
+            local player = world.players[1]
+            for _, actor in ipairs(world.activeActors) do
+                if actor:isValid() and actor ~= player and types.NPC.objectIsInstance(actor) then
+                    ragdoll[scenario.act](actor)
+                end
+            end
+        end
         local report = waitFor('population paths', function() return demo.populationStatus().report end, 20)
         print(string.format('NATIVE-02 population %s: falls %d / %d; p95 %.6f ms', scenario.name, report.falls, config.n, report.frameP95 * 1000))
         testing.expect(report.invalidReason == nil, report.invalidReason or '')
@@ -4617,6 +4655,68 @@ registerRagdollTest('dead ragdoll actor remains activatable', function()
     victim:activateBy(player)
     coroutine.yield()
     testing.expect(ragdoll.getState(victim) ~= nil, 'activation removed the corpse ragdoll')
+end)
+
+-- Paralyze as a stiff fall (lifecycle item 3, 11-24; OPENMW_RAGDOLL_PARALYZE_STIFF,
+-- on by default): a standing powered NPC paralyzed for 4 s goes down stiff, stays
+-- down while the effect lasts (no get-up), and is back on its feet soon after.
+registerRagdollTest('a paralyzed actor falls stiff and gets up when it wears off', function()
+    local demo = interfaces.RagdollDev
+    demo.setup()
+    local actor = waitFor('paralyze actor', function() return demo.samples().powered end)
+    demo.power(actor, true)
+    local standingPelvisZ = waitFor('powered standing before the paralysis', function()
+        local state = ragdoll.getState(actor)
+        return state and state.controller and state.controller.mode == 'standing'
+            and findBody(state, 'pelvis').position.z
+    end, 8)
+    demo.setAutomaticRecovery(true)
+    local effects = types.Actor.activeEffects(actor)
+    effects:set(1, 'paralyze')
+
+    local lost, gotUp, lowestPelvis, flattest = false, false, standingPelvisZ, 1
+    local started, deadline = core.getSimulationTime(), core.getRealTime() + 30
+    repeat
+        coroutine.yield()
+        local state = ragdoll.getState(actor)
+        lost = lost or not state or not state.controller
+        if state and state.controller then
+            local up = state.controller.torsoUpDot
+            flattest = math.min(flattest, up)
+            lowestPelvis = math.min(lowestPelvis, findBody(state, 'pelvis').position.z)
+            -- Once down, it must not rise while still paralyzed.
+            if flattest < 0.4 and up > 0.8 then gotUp = true end
+        end
+    until lost or core.getSimulationTime() - started >= 4 or core.getRealTime() >= deadline
+    local downAtEnd = false
+    do
+        local state = ragdoll.getState(actor)
+        downAtEnd = (state and state.controller and state.controller.torsoUpDot < 0.5) and true or false
+    end
+    effects:set(0, 'paralyze')
+
+    local recovered = false
+    local released = core.getSimulationTime()
+    repeat
+        coroutine.yield()
+        local state = ragdoll.getState(actor)
+        lost = lost or not state or not state.controller
+        recovered = state and state.powered and state.controller and state.controller.mode == 'standing'
+            and state.controller.torsoUpDot > 0.85
+    until recovered or lost or core.getSimulationTime() - released >= 12 or core.getRealTime() >= deadline
+    recovered = recovered and true or false
+    emitTelemetry('paralyze_stiff', { flattest_up = flattest, pelvis_drop = standingPelvisZ - lowestPelvis,
+        down_at_end = downAtEnd, rose_while_paralyzed = gotUp, recovered = recovered,
+        recovery_seconds = core.getSimulationTime() - released })
+    demo.setAutomaticRecovery(false)
+    demo.disable(actor)
+    coroutine.yield()
+    testing.expect(not lost, 'paralysis discarded the physical body')
+    testing.expectLessOrEqual(flattest, 0.4, 'the paralyzed actor did not go down (torso never flat)')
+    testing.expectGreaterOrEqual(standingPelvisZ - lowestPelvis, 30, 'the paralyzed actor pelvis never came low')
+    testing.expect(downAtEnd, 'the paralyzed actor was not lying when the effect ended')
+    testing.expect(not gotUp, 'the paralyzed actor rose while still paralyzed')
+    testing.expect(recovered, 'the actor did not get back up within 12 s of the paralysis ending')
 end)
 
 local eventHandlers = {}

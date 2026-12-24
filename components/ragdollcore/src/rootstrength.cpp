@@ -3,6 +3,7 @@
 #include <ragdollcore/recoverycontrol.hpp>
 
 #include <algorithm>
+#include <cmath>
 
 namespace RagdollCore
 {
@@ -26,6 +27,19 @@ namespace RagdollCore
         const float scale
             = 1.0f - std::clamp(recoverySkill, 0.0f, 0.9f) * (1.0f - std::clamp(weaponControl, 0.2f, 1.0f)) / 0.8f;
         return std::min(1.0f, strength + perSecond * scale * dt);
+    }
+
+    float rootCatchUpShare(float share, float trail, const std::array<float, 3>& catchUp, float* level)
+    {
+        float k = 0.0f;
+        if (catchUp[2] > share && catchUp[1] > catchUp[0] && std::isfinite(trail))
+        {
+            k = std::clamp((trail - catchUp[0]) / (catchUp[1] - catchUp[0]), 0.0f, 1.0f);
+            k = k * k * (3.0f - 2.0f * k);
+        }
+        if (level)
+            *level = k;
+        return share + (std::min(catchUp[2], 1.0f) - share) * k;
     }
 
     RootStrength updateRootStrength(
@@ -57,7 +71,8 @@ namespace RagdollCore
             if (settings.mMoveVertical > 0.0f
                 && std::max(input.mRequestSpeed, input.mBodySpeed) > settings.mMoveVertical)
             {
-                state.mHorizontalBudget = budget.mSettings.mMoving;
+                state.mHorizontalBudget
+                    = rootCatchUpShare(budget.mSettings.mMoving, input.mTrail, settings.mCatchUp, &r.mCatchUp);
                 r.mMovingVertical = true;
             }
             else
@@ -76,10 +91,18 @@ namespace RagdollCore
             // (the budgeted strength scales the weight support and the upward
             // cap too: a walk up a slope had 0.3 of them). The horizontal
             // hold keeps its budget.
-            if (input.mUneven && settings.mSagHold[1] > settings.mSagHold[0] && strength < r.mHeld)
+            // ... and on flat ground for a body given its own band (RootStrengthInput::mFlatSag).
+            std::array<float, 2> sagBand = settings.mSagHold;
+            bool sagHold = input.mUneven;
+            if (!sagHold && input.mFlatSag[1] > input.mFlatSag[0])
             {
-                const float k = std::clamp(
-                    (input.mSag - settings.mSagHold[0]) / (settings.mSagHold[1] - settings.mSagHold[0]), 0.0f, 1.0f);
+                sagBand = input.mFlatSag;
+                sagHold = true;
+            }
+            if (sagHold && sagBand[1] > sagBand[0] && strength < r.mHeld)
+            {
+                const float k
+                    = std::clamp((input.mSag - sagBand[0]) / (sagBand[1] - sagBand[0]), 0.0f, 1.0f);
                 if (k > 0.0f)
                 {
                     const float raised = strength + (r.mHeld - strength) * k;
@@ -129,8 +152,19 @@ namespace RagdollCore
             horizontal = std::min(horizontal, 1.0f - input.mStumble);
         r.mHorizontalHold = horizontal;
         float rootHorizontal = std::min(horizontal, state.mHorizontalBudget);
-        if (input.mLegsLeading)
-            rootHorizontal = std::min(rootHorizontal, std::max(0.0f, settings.mLegsLeadShare));
+        // The legs lead, eased (settings.mLegsLeadEase): the hold goes toward
+        // the share by the lead's level instead of switching to it.
+        if (settings.mLegsLeadEase > 0.0f && dt > 0.0f)
+            state.mLegsLead = std::clamp(
+                state.mLegsLead + (input.mLegsLeading ? dt : -dt) / settings.mLegsLeadEase, 0.0f, 1.0f);
+        else
+            state.mLegsLead = input.mLegsLeading ? 1.0f : 0.0f;
+        r.mLegsLead = state.mLegsLead;
+        if (state.mLegsLead > 0.0f)
+        {
+            const float share = std::clamp(settings.mLegsLeadShare, 0.0f, 1.0f);
+            rootHorizontal = std::min(rootHorizontal, 1.0f - state.mLegsLead * (1.0f - share));
+        }
         if (input.mRoll != RootRollPhase::None)
         {
             const float k = std::clamp(input.mRollPhaseTime / 0.4f, 0.0f, 1.0f);
@@ -140,6 +174,28 @@ namespace RagdollCore
         }
         if (calm > 0.0f)
             rootHorizontal += (1.0f - rootHorizontal) * calm;
+        // No snap-back (settings.mRighting).
+        if (settings.mRighting[0] > 0.0f && input.mTilt.mKnown && dt > 0.0f)
+        {
+            const float tilt = torsoTiltDegrees(input.mTilt.mTorsoUpDot);
+            const float rate = state.mLastTilt >= 0.0f ? (state.mLastTilt - tilt) / dt : 0.0f;
+            state.mLastTilt = tilt;
+            float wanted = 1.0f;
+            if (!input.mRecoveryOwns && input.mRoll == RootRollPhase::None && !(calm > 0.0f)
+                && tilt > settings.mRighting[1] && rate > settings.mRighting[0])
+                wanted = std::max(std::clamp(settings.mRighting[2], 0.0f, 1.0f), settings.mRighting[0] / rate);
+            // Yields within 0.05 s, comes back over 0.3 s.
+            const float tau = wanted < state.mRighting ? 0.05f : 0.3f;
+            state.mRighting += (wanted - state.mRighting) * std::min(1.0f, dt / tau);
+            r.mRighting = state.mRighting;
+            r.mStrength *= r.mRighting;
+            rootHorizontal *= r.mRighting;
+        }
+        else
+        {
+            state.mLastTilt = -1.0f;
+            state.mRighting = 1.0f;
+        }
         r.mHorizontal = rootHorizontal;
         return r;
     }

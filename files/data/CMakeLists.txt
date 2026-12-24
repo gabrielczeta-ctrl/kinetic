@@ -56,7 +56,10 @@ set(BUILTIN_DATA_FILES
     animations/animation-config.yaml
 
     # Passive ragdoll profiles
+    ragdoll/active-body.cfg
+    ragdoll/footfall-gaits.cfg
     ragdoll/humanoid-v1.yaml
+    ragdoll/motion-tracks.cfg
 
     # Month names and date formatting
     l10n/Calendar/de.yaml

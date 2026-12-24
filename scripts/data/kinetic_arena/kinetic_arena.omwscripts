@@ -1,0 +1,3 @@
+GLOBAL: kinetic_arena_global.lua
+PLAYER: kinetic_arena_player.lua
+CUSTOM: kinetic_arena_fighter.lua

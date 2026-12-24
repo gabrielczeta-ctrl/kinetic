@@ -87,6 +87,8 @@ namespace RagdollCore
             upright.mTargetUp = *a.mGetUpTargetUp;
         else if (a.mHeldFollowTargetUp)
             upright.mTargetUp = *a.mHeldFollowTargetUp;
+        if (a.mTorsoTargetUp && !a.mGetUpTargetUp)
+            upright.mTorsoTargetUp = *a.mTorsoTargetUp;
         upright.mTotalMass = a.mTotalMass;
         upright.mSupportFriction = a.mSupportFriction;
         upright.mGravityMagnitude = a.mGravity;
@@ -102,6 +104,15 @@ namespace RagdollCore
             input.mLimitToSupportFriction = true;
             input.mSupportFriction = standFriction;
         }
+    }
+
+    std::optional<UprightControllerOutput> planUprightControl(UprightControllerInput& input, bool locomoting,
+        bool correctTranslation, std::span<const GroundContact> contacts, FootBodyIndices feet, float standFriction,
+        const ActiveControllerProfile& profile)
+    {
+        configureStandingSupportBudget(locomoting, correctTranslation, contacts, feet, input);
+        limitStandingFriction(input, standFriction, correctTranslation);
+        return calculateUprightControl(input, profile);
     }
 
     UprightControllerOutput composeUprightControl(const UprightControllerOutput& output, bool heldAssisted,
@@ -122,5 +133,48 @@ namespace RagdollCore
         if (!verticalReactions)
             control.mPelvisForce.SetZ(0.0f);
         return control;
+    }
+
+    bool judgeWalkLean(float tiltDegrees, float requestSpeed, bool walking, const WalkLeanSettings& settings,
+        WalkLeanState& state, float dt)
+    {
+        if (!(settings.mDegrees > 0.0f) || !(dt > 0.0f))
+            return false;
+        state.mSince += dt;
+        const bool leaning = walking && requestSpeed > settings.mSpeed && tiltDegrees > settings.mDegrees;
+        if (!leaning)
+        {
+            state.mTime = 0.0f;
+            state.mPeak = 0.0f;
+            return false;
+        }
+        state.mTime += dt;
+        state.mPeak = std::max(state.mPeak, tiltDegrees);
+        if (state.mTime < settings.mSeconds || state.mSince < 1.0f)
+            return false;
+        state.mSince = 0.0f;
+        return true;
+    }
+
+    JPH::Vec3 blendClampedTorsoTargetUp(JPH::Vec3Arg poseTorsoUp, float blend, float maxAngleRadians) noexcept
+    {
+        const float w = std::clamp(std::isfinite(blend) ? blend : 0.0f, 0.0f, 1.0f);
+        const float maxAng = std::clamp(std::isfinite(maxAngleRadians) ? maxAngleRadians : 0.0f, 0.0f, 1.2f);
+        if (w <= 1e-4f || maxAng <= 1e-4f)
+            return JPH::Vec3::sAxisZ();
+        const float lenSq = poseTorsoUp.LengthSq();
+        if (!std::isfinite(lenSq) || lenSq < 1e-6f)
+            return JPH::Vec3::sAxisZ();
+        const JPH::Vec3 up = poseTorsoUp / std::sqrt(lenSq);
+        const float ang = std::acos(std::clamp(up.GetZ(), -1.0f, 1.0f));
+        if (ang <= 1e-4f)
+            return JPH::Vec3::sAxisZ();
+        const JPH::Vec3 horiz(up.GetX(), up.GetY(), 0.0f);
+        const float horizLenSq = horiz.LengthSq();
+        if (horizLenSq < 1e-8f)
+            return JPH::Vec3::sAxisZ();
+        const float targetAng = std::min(ang, maxAng) * w;
+        const JPH::Vec3 dir = horiz / std::sqrt(horizLenSq);
+        return (JPH::Vec3::sAxisZ() * std::cos(targetAng) + dir * std::sin(targetAng)).Normalized();
     }
 }

@@ -82,6 +82,18 @@ namespace MWRender
         // being replaced by an equipment change.
         std::array<float, ESM::PRT_Count> mPartDamageTint{};
         void applyPartDamageTint(ESM::PartReferenceType type);
+        // A live touch palm (user 12-01): the whole hand takes the spell's
+        // colour and glows, with the spell's particle aura on it. Only while
+        // the palm is live, not for a spell that is merely readied. The part
+        // nodes that carry the tint now, so it is taken off the same ones.
+        std::array<osg::observer_ptr<osg::Node>, 4> mSpellHandTinted;
+        void applySpellHandTint(osg::Node* node, const osg::Vec4f& tint);
+        void clearSpellHandGlow();
+        float mSpellHandPulsePhase = 0.0f;
+        float mSpellHandUpdateAccum = 0.0f;
+        osg::Vec4f mSpellHandLastColor{ 0.0f, 0.0f, 0.0f, 0.0f };
+        std::string mSpellHandVfxKey;
+        void updateSpellHandGlow(float timepassed);
         struct WoundOverlay
         {
             osg::ref_ptr<osg::Group> mParent;
@@ -211,7 +223,12 @@ namespace MWRender
         void setRenderBin();
         // KINETIC: the own body dissolves near the first-person camera.
         void applyNearDissolve();
+        // K2_ARM_FADE: each arm's wrist, elbow and shoulder in view space.
+        osg::ref_ptr<osg::Uniform> mArmFadeJoints[2][3];
+        bool mArmFadeOn = false;
+        float mTumbleFade = 0.0f; // 0 = the usual near fade, 1 = the whole own body gone
         std::uint64_t mDissolveTuning = 0; // tuning generation of the last applyNearDissolve
+        float mShieldThreatBlend = 0.0f; // 0..1 proximity of nearby enemy weapon to solidify 1st-person shield
 
         osg::ref_ptr<RotateController> mFirstPersonNeckController;
 
@@ -268,12 +285,18 @@ namespace MWRender
         void setWeaponGripTurn(const std::optional<osg::Matrixf>& handFrame) override;
         // The equipped shield's part node (on "Shield Bone"), or null.
         osg::Node* getShieldNode();
+        void updateShieldThreatOpacity(float proximity, float dt);
         Resource::ResourceSystem* getResourceSystem() override;
 
         // WeaponAnimation
         void showWeapon(bool show) override { showWeapons(show); }
 
         void setViewMode(ViewMode viewMode);
+        /// The arms fade along their length from the hand (first person): called once the frame's view is known.
+        void updateArmFade(const osg::Matrixf& view);
+        /// The stable first-person view stays level while the body tumbles past it: the own body fades out
+        /// for as long as the hips are not well below the eye.
+        void updateTumbleFade(const osg::Matrixf& view, bool stable);
 
         void updateParts();
 

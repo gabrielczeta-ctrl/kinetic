@@ -1,4 +1,5 @@
 #include "projectilemanager.hpp"
+#include <ragdollcore/spellblow.hpp>
 #include <ragdollcore/tuning.hpp>
 
 #include <iomanip>
@@ -35,6 +36,7 @@
 #include "../mwworld/class.hpp"
 #include "../mwworld/esmstore.hpp"
 #include "../mwworld/inventorystore.hpp"
+#include "../mwworld/kineticnet.hpp"
 #include "../mwworld/manualref.hpp"
 #include "../mwworld/worldmodel.hpp"
 
@@ -333,6 +335,33 @@ namespace MWWorld
             return;
         }
 
+        // A powered caster's bolt leaves the casting hand toward the point
+        // the view meets, so it still lands where the caster aims; a hand
+        // knocked off its pose throws the aim (SPELL_HAND; MAGIC-DESIGN.md:
+        // before, the bolt left the chest whatever the glowing hand did).
+        // Point-blank (the view meets something within 90 u) it keeps the
+        // chest start: a bolt born at the hand would start inside the target
+        // and pass through it (SPELL-03, 11-26: a target 75 u away).
+        static const auto handGain_tuned
+            = RagdollCore::tuned([] { return RagdollCore::spellCastSettings().mAimGain; });
+        if (handGain_tuned.get() > 0.0f && caster.getClass().isActor() && mPhysics->isPoweredRagdoll(caster))
+        {
+            const osg::Vec3f view = orient * osg::Vec3f(0, 1, 0);
+            const osg::Vec3f eye = MWBase::Environment::get().getWorld()->getActorHeadTransform(caster).getTrans();
+            const osg::Vec3f from = eye.valid() && eye.length2() > 0.0f ? eye : pos;
+            constexpr float aimReach = 4000.0f;
+            const MWPhysics::RayCastingResult ray = mPhysics->castRay(from, from + view * aimReach, { caster }, {},
+                MWPhysics::CollisionMask_Default | MWPhysics::Layers::POWERED_ACTOR);
+            const bool pointBlank = ray.mHit && (ray.mHitPos - from).length() < 90.0f;
+            const osg::Vec3f aim = ray.mHit ? ray.mHitPos : from + view * aimReach;
+            if (!pointBlank)
+                if (const auto launch = mPhysics->getSpellLaunch(caster, aim))
+                {
+                    pos = launch->first;
+                    orient.makeRotate(osg::Vec3f(0, 1, 0), launch->second);
+                }
+        }
+
         const MWWorld::ESMStore& esmStore = *MWBase::Environment::get().getESMStore();
         MWWorld::ManualRef ref(esmStore, state.mIdMagic.at(0));
         MWWorld::Ptr ptr = ref.getPtr();
@@ -353,6 +382,58 @@ namespace MWWorld
 
         // in case there are multiple effects, the model is a dummy without geometry. Use the second effect for physics
         // shape
+        if (state.mIdMagic.size() > 1)
+        {
+            model = Misc::ResourceHelpers::correctMeshPath(
+                esmStore.get<ESM::Weapon>().find(state.mIdMagic[1])->mModel.getNormalized());
+        }
+        state.mProjectileId = mPhysics->addProjectile(caster, pos, model, true);
+        state.mToDelete = false;
+        mMagicBolts.push_back(state);
+
+        // NET-02: sync local player's cast magic bolt to remote opponent.
+        if (KineticNet::get().state() == KineticNet::State::Connected && caster == MWMechanics::getPlayer())
+        {
+            NetProjectile net;
+            net.mIsMagic = true;
+            net.mRecordId = spellId.serializeText();
+            net.mPosition = { pos.x(), pos.y(), pos.z() };
+            net.mOrientation = { static_cast<float>(orient.x()), static_cast<float>(orient.y()),
+                static_cast<float>(orient.z()), static_cast<float>(orient.w()) };
+            net.mSpeed = state.mSpeed;
+            KineticNet::get().sendProjectile(net);
+        }
+    }
+
+    void ProjectileManager::spawnNetMagicBolt(
+        const ESM::RefId& spellId, const Ptr& caster, const osg::Vec3f& pos, const osg::Quat& orient)
+    {
+        if (caster.isEmpty() || spellId.empty())
+            return;
+        MagicBoltState state;
+        state.mSpellId = spellId;
+        state.mCasterHandle = caster;
+        MWBase::Environment::get().getWorldModel()->registerPtr(caster);
+        state.mCaster = caster.getCellRef().getRefNum();
+        VFS::Path::NormalizedView texture;
+        state.mEffects = getMagicBoltData(
+            state.mIdMagic, state.mSoundIds, state.mSpeed, texture, state.mSourceName, state.mSpellId);
+        if (state.mEffects.mList.empty() || state.mIdMagic.empty())
+            return;
+        const MWWorld::ESMStore& esmStore = *MWBase::Environment::get().getESMStore();
+        MWWorld::ManualRef ref(esmStore, state.mIdMagic.at(0));
+        MWWorld::Ptr ptr = ref.getPtr();
+        osg::Vec4 lightDiffuseColor = getMagicBoltLightDiffuseColor(state.mEffects);
+        auto model = ptr.getClass().getCorrectedModel(ptr);
+        createModel(state, model, pos, orient, true, true, lightDiffuseColor, texture);
+        MWBase::SoundManager* sndMgr = MWBase::Environment::get().getSoundManager();
+        for (const auto& soundid : state.mSoundIds)
+        {
+            MWBase::Sound* sound
+                = sndMgr->playSound3D(pos, soundid, 1.0f, 1.0f, MWSound::Type::Sfx, MWSound::PlayMode::Loop);
+            if (sound)
+                state.mSounds.push_back(sound);
+        }
         if (state.mIdMagic.size() > 1)
         {
             model = Misc::ResourceHelpers::correctMeshPath(
@@ -383,6 +464,48 @@ namespace MWWorld
         if (!ptr.getClass().getEnchantment(ptr).empty())
             SceneUtil::addEnchantedGlow(state.mNode, mResourceSystem, ptr.getClass().getEnchantmentColor(ptr));
 
+        state.mProjectileId = mPhysics->addProjectile(actor, pos, model, false);
+        state.mToDelete = false;
+        mProjectiles.push_back(state);
+
+        // NET-02: sync local player's fired arrow/bolt/thrown projectile to remote opponent.
+        if (KineticNet::get().state() == KineticNet::State::Connected && actor == MWMechanics::getPlayer())
+        {
+            NetProjectile net;
+            net.mIsMagic = false;
+            net.mRecordId = state.mIdArrow.serializeText();
+            net.mBowId = state.mBowId.serializeText();
+            net.mPosition = { pos.x(), pos.y(), pos.z() };
+            net.mOrientation = { static_cast<float>(orient.x()), static_cast<float>(orient.y()),
+                static_cast<float>(orient.z()), static_cast<float>(orient.w()) };
+            net.mSpeed = speed;
+            net.mStrength = attackStrength;
+            net.mWindUp = attackWindUp;
+            KineticNet::get().sendProjectile(net);
+        }
+    }
+
+    void ProjectileManager::spawnNetProjectile(const Ptr& actor, const ESM::RefId& ammoId, const ESM::RefId& bowId,
+        const osg::Vec3f& pos, const osg::Quat& orient, float speed, float attackStrength, float attackWindUp)
+    {
+        if (actor.isEmpty() || ammoId.empty())
+            return;
+        ProjectileState state;
+        MWBase::Environment::get().getWorldModel()->registerPtr(actor);
+        state.mCaster = actor.getCellRef().getRefNum();
+        state.mBowId = bowId.empty() ? ammoId : bowId;
+        state.mVelocity = orient * osg::Vec3f(0, 1, 0) * speed;
+        state.mIdArrow = ammoId;
+        state.mCasterHandle = actor;
+        state.mAttackStrength = attackStrength;
+        state.mAttackWindUp = attackWindUp;
+
+        MWWorld::ManualRef ref(*MWBase::Environment::get().getESMStore(), ammoId);
+        MWWorld::Ptr ptr = ref.getPtr();
+        const auto model = ptr.getClass().getCorrectedModel(ptr);
+        createModel(state, model, pos, orient, false, false, osg::Vec4(0, 0, 0, 0));
+        if (!ptr.getClass().getEnchantment(ptr).empty())
+            SceneUtil::addEnchantedGlow(state.mNode, mResourceSystem, ptr.getClass().getEnchantmentColor(ptr));
         state.mProjectileId = mPhysics->addProjectile(actor, pos, model, false);
         state.mToDelete = false;
         mProjectiles.push_back(state);
@@ -568,8 +691,11 @@ namespace MWWorld
             if (projectile->getHitWater())
                 mRendering->emitWaterRipple(hitPosition);
 
-            MWMechanics::projectileHit(caster, target, bow, projectileRef.getPtr(), hitPosition,
-                projectileState.mAttackStrength, projectileState.mAttackWindUp);
+            // NET-02: arrows/bolts are also spawned on the victim's game so dodging/shield-blocking
+            // is fair; skip remote damage on the shooter's puppet to avoid double-hits.
+            if (target.isEmpty() || !mPhysics->isNetPuppet(target))
+                MWMechanics::projectileHit(caster, target, bow, projectileRef.getPtr(), hitPosition,
+                    projectileState.mAttackStrength, projectileState.mAttackWindUp);
             projectileState.mToDelete = true;
         }
 
@@ -606,6 +732,10 @@ namespace MWWorld
                 hitNormal = projectile->velocity();
                 hitNormal.normalize();
             }
+            // Where the bolt reached a powered body, and which way it flew
+            // (SPELL_BLOW: read when its effects land).
+            if (!target.isEmpty() && target.getClass().isActor())
+                mPhysics->noteSpellContact(target, hitPos, magicBoltState.mNode->getAttitude() * osg::Vec3f(0, 1, 0));
             MWBase::Environment::get().getLuaManager()->magicProjectileHit(
                 magicBoltState.mSpellId, caster, magicBoltState.mItem, target, hitPos, hitNormal);
 

@@ -17,6 +17,12 @@ namespace osg
     class Drawable;
     class Geometry;
     class Group;
+    class Node;
+}
+
+namespace osgUtil
+{
+    class IncrementalCompileOperation;
 }
 
 namespace SceneUtil
@@ -49,7 +55,7 @@ namespace MWRender
     {
     public:
         static constexpr unsigned int sBindPositionUnit = 6;
-        static constexpr unsigned int sMaxWounds = 12;
+        static constexpr unsigned int sMaxWounds = 24;
         /// FX4: blood marks kept on one weapon drawable (the oldest gives way).
         static constexpr unsigned int sMaxBladeMarks = 3;
         /// FX4: how long (simulation seconds) a fresh wound's blood still runs
@@ -119,7 +125,11 @@ namespace MWRender
         /// armour drawn `size` times as long and wide, and a blow of severity
         /// `bleed` or more (red blood, FX4) also oozes blood from the mark
         /// down the plate. "1,0" = before (small faint marks, no blood).
+        /// A third value scales a blunt dent on a helmet (user 12-21: "too
+        /// big ... after only 2-3 blunt weapon hits it almost starts to
+        /// flatten out"): a cuirass-sized dent covers most of a head.
         static float armourMarkScale();
+        static float helmetDentScale();
         static float armourBleedSeverity(); // >1 = never
 
         /// FX4: this actor's blood type (BloodType), for the wounds applied
@@ -186,6 +196,12 @@ namespace MWRender
         void clear();
 
         std::size_t getCount() const;
+
+        /// Pre-create and queue GPU compilation of the woundVolumes shader
+        /// variants for any drawables under `root` (called when an NPC equips
+        /// or attaches a part/weapon) so first combat hits never hitch.
+        static void prewarm(osg::Node* root, Shader::ShaderManager& shaderManager,
+            osgUtil::IncrementalCompileOperation* ico);
 
         /// The simulation time the shader ages wounds by.
         static float now();

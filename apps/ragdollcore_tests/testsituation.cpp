@@ -174,4 +174,30 @@ namespace
         EXPECT_NEAR(signedDistanceToPolygon(square, { 5, 5 }), 5.0f, 1e-4f);
         EXPECT_NEAR(signedDistanceToPolygon(square, { 15, 5 }), -5.0f, 1e-4f);
     }
+
+    TEST(RagdollCoreSituation, invertedNormalReportsFootOrBodySource)
+    {
+        const JPH::Vec3 invertedNormal(0.0f, 0.144f, -0.9895f); // ~171.7 deg
+        {
+            SituationReader reader;
+            const auto in = standing();
+            const auto& s = reader.read(in, [&](const JPH::RVec3& from, float) -> std::optional<GroundHit> {
+                return GroundHit{ JPH::RVec3(from.GetX(), from.GetY(), 0.0), invertedNormal };
+            });
+            EXPECT_GT(s.mSlopeDegrees, 90.0f);
+            EXPECT_EQ(s.mSlopeSource, SlopeSource::Foot);
+        }
+        {
+            SituationReader reader;
+            auto in = standing();
+            in.mFeet = { JPH::RVec3(-8, 0, 200), JPH::RVec3(8, 0, 200) }; // foot rays miss ground at z=0
+            const auto& s = reader.read(in, [&](const JPH::RVec3& from, float length) -> std::optional<GroundHit> {
+                if (from.GetZ() - length > 0.0)
+                    return std::nullopt;
+                return GroundHit{ JPH::RVec3(from.GetX(), from.GetY(), 0.0), invertedNormal };
+            });
+            EXPECT_GT(s.mSlopeDegrees, 90.0f);
+            EXPECT_EQ(s.mSlopeSource, SlopeSource::Body);
+        }
+    }
 }

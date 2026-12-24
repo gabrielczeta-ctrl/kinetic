@@ -2,6 +2,7 @@
 #define OPENMW_COMPONENTS_RAGDOLLCORE_UPRIGHTHOLDER_HPP
 
 #include <ragdollcore/controller.hpp>
+#include <ragdollcore/twoboneik.hpp>
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Math/Real.h>
@@ -11,9 +12,8 @@
 
 namespace RagdollCore
 {
-    // KINETIC-2 phase 3, the upright holder (PLAN.md "KINETIC-2"; the
-    // pipeline's Upright area, owner of the trunk's tilt). What holds the
-    // trunk up on a powered body, in one place:
+    // KINETIC-2 phase 3, the upright holder (PLAN.md "KINETIC-2"). What holds
+    // the trunk up on a powered body, in one place:
     // - the upright controller's input, assembled from the step's support,
     //   height and gait decisions (assembleUprightInput; the controller
     //   itself is calculateUprightControl in controller.hpp);
@@ -21,8 +21,8 @@ namespace RagdollCore
     //   (composeUprightControl);
     // - the tilt hold, which asks the soft root for its held strength when a
     //   body stands still tipped (TiltHold; rootstrength.hpp spends it).
-    // Moved from the old integration behind OPENMW_RAGDOLL_K2_UPRIGHT; the
-    // old path stays beside it until the user's verdict.
+    // Moved from the old integration. It is the only path: the old copy and
+    // its switch, OPENMW_RAGDOLL_K2_UPRIGHT, are gone.
     //
     // Pure: no engine types.
 
@@ -67,6 +67,29 @@ namespace RagdollCore
     // The torso's tilt from vertical, degrees.
     float torsoTiltDegrees(float torsoUpDot);
 
+    // RAGDOLL_WALK_LEAN (R3 Movement, 11-25): no record measured a body
+    // leaning while it walks (the user's "drunk" and the forward-lean play
+    // of 11-24 had no number). A body on its feet, the root held, no
+    // stagger or hit stun, asked over `speed` u/s, whose torso stays more
+    // than `degrees` off vertical for `seconds` writes a line (one a second
+    // at most) with the peak tilt of the episode.
+    // OPENMW_RAGDOLL_WALK_LEAN_LOG = "degrees, seconds, speed" (degrees 0 = off).
+    struct WalkLeanSettings
+    {
+        float mDegrees = 12.0f;
+        float mSeconds = 0.3f;
+        float mSpeed = 30.0f;
+    };
+    struct WalkLeanState
+    {
+        float mTime = 0.0f; // seconds leaning
+        float mSince = 1e9f; // seconds since the last line
+        float mPeak = 0.0f; // the episode's largest tilt, degrees
+    };
+    // `walking`: on its feet, held, no stagger or stun. True: write a line.
+    bool judgeWalkLean(float tiltDegrees, float requestSpeed, bool walking, const WalkLeanSettings& settings,
+        WalkLeanState& state, float dt);
+
     // What the observation stage knows when it builds the upright
     // controller's input (the old updateControllerObservation's block).
     struct UprightAssembly
@@ -104,6 +127,10 @@ namespace RagdollCore
         // = world up.
         std::optional<JPH::Vec3> mGetUpTargetUp; // set only while getting up
         std::optional<JPH::Vec3> mHeldFollowTargetUp; // set only under a held root with the switch on
+        // Optional separate torso-only target-up (e.g. clamped strike bow / duck-slip weave)
+        // so the upright controller assists intentional combat torso lean instead of wrestling
+        // the chest vertical while keeping pelvis upright balance strictly on world +Z.
+        std::optional<JPH::Vec3> mTorsoTargetUp;
 
         float mTotalMass = 0.0f;
         float mSupportFriction = 0.0f;
@@ -111,6 +138,11 @@ namespace RagdollCore
         JPH::RVec3 mCenterOfMassPosition = JPH::RVec3::sZero();
         float mCenterOfMassHeight = 0.0f;
     };
+
+    // Smoothly blends world +Z toward a drive-pose torso-up vector by `blend` [0..1],
+    // clamping tilt from vertical to `maxAngleRadians` so intentional combat lean
+    // never asks the upright controller to topple the body.
+    JPH::Vec3 blendClampedTorsoTargetUp(JPH::Vec3Arg poseTorsoUp, float blend, float maxAngleRadians) noexcept;
 
     // The controller's input, before the gait policy's contact budget
     // (configureGaitSupportBudget) and the standing friction limit
@@ -123,6 +155,14 @@ namespace RagdollCore
     // skate, PGC 2026-09-30). OPENMW_RAGDOLL_STAND_FRICTION = the limit as a
     // share of weight (0 = unlimited).
     void limitStandingFriction(UprightControllerInput& input, float standFriction, bool correctTranslation);
+
+    // The upright stage in its one order, for the game and the offline
+    // scenario alike: the gait policy's contact budget, the standing friction
+    // limit (`standFriction` 0 = unlimited), then the controller. `input`
+    // leaves as the controller read it. Unset: the controller rejected it.
+    std::optional<UprightControllerOutput> planUprightControl(UprightControllerInput& input, bool locomoting,
+        bool correctTranslation, std::span<const GroundContact> contacts, FootBodyIndices feet, float standFriction,
+        const ActiveControllerProfile& profile);
 
     // What of the controller's output reaches the body. Under the held root
     // on the animation-assisted route (`heldAssisted`) the pelvis parts are

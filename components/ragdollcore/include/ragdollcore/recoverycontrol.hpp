@@ -59,6 +59,25 @@ namespace RagdollCore
         // (mFriction x the planted feet's load); 0 = the even split and the
         // weight cap only.
         float mGripMargin = 0.0f;
+        // Minimum assumed stance normal load as a fraction of body weight
+        // (prevents 1-step Jolt contact dips from zeroing leg drive mid-stride).
+        float mMinimumLoadShare = 0.0f;
+        // > 0: cap pure lateral acceleration perpendicular to fast travel (> 150 u/s)
+        // to this share of gravity so sharp running cuts bank athletically instead
+        // of throwing the body into a 40-degree sideways speed-skater lean.
+        float mLateralFrictionShare = 0.0f;
+        // mLeadTaperEnd > mLeadTaperStart >= 0: while moving, the push's cap
+        // eases off as the body already leads the middle of its planted feet
+        // along the push - whole up to Start u, Floor of it from End u on.
+        // The cap, not the force: a body moving as asked asks little and
+        // keeps it; braking (the push against the lead) is never eased.
+        // Capture 12-04 15:27 ("he planks forward", "his feet stay behind",
+        // "super lean"): asked 145 u/s a fighter's push sat on its cap (22 of
+        // 42 samples) while his weight ran 36-52 u past feet that had not
+        // stepped yet.
+        float mLeadTaperStart = 0.0f;
+        float mLeadTaperEnd = 0.0f;
+        float mLeadTaperFloor = 0.2f;
     };
 
     struct StanceForceInput

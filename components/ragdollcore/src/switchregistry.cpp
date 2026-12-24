@@ -12,71 +12,264 @@ namespace RagdollCore
     {
         // Sorted by name. Add a switch here when new code first reads it.
         constexpr SwitchSpec sSwitches[] = {
-            { "OPENMW_RAGDOLL_K2_AIM_PREVIEW", SwitchKind::Experiment, SwitchArea::Weapon, "16", 0.0f, 40.0f,
-                "foe radius: the cut's path on the reticle marks where the blade first meets the foe's body of that "
-                "radius, or its closest pass (user 11-04: \"can't tell where it'll land\"), where K2_WEAPON runs the "
-                "wheel; 0 = no mark. The wind-up shows no path (user 11-08)",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_AI_ARRIVE", SwitchKind::Experiment, SwitchArea::Ai, "900,0", 0.0f, 5000.0f,
-                "deceleration u/s^2, strike hold share: a duelling NPC brakes to stop at its mark instead of running through "
-                "it, holds its gap at that share of its strike reach while its own attack runs, and never presses in "
-                "inside half its reach - strike hold 0 = its attack presses in as before (the hold cost hits: NPCHIT-01 at 0.85 4/7, at 0.5 0-13 a run, off 8-13; user 11-06: \"the enemy npcs arent attacking\"); user bookmark 11-05: \"the enemy torpedos into the player as a charge ... if I "
-                "dont move they dont hit me\"; the level-50 guard ran in at ~680 u/s and cut at a gap of 0-2 u); 0 = off",
-                "the user's play decides (release 0.2)" },
             // Duel aggression (user 11-07 after the level-matched Skaal duel - 23
             // attacks in 105 s, 5 landed, 4 of 23 chained: "make them chain
             // attacks, step out less and also if the player is charging at them
             // make them be able to attack while walking back, or try to attack
             // when staggered"). DuelPressSettings, dueltactics.hpp.
-            { "OPENMW_RAGDOLL_K2_AI_BACK_CUT", SwitchKind::Experiment, SwitchArea::Ai, "0.3,0.9", 0.0f, 1.0f,
+            { "OPENMW_RAGDOLL_ARMABS_TRACE", SwitchKind::Debug, SwitchArea::Reaction, "", 0.0f, 1.0f,
+                "set: once a second for every powered actor, each arm's absolute elevation above the horizontal "
+                "(physics, motor target, render) and its owner, shield, stagger plan (RAGDOLL_ARMABS); never "
+                "changes behaviour",
+                "" },
+            { "OPENMW_RAGDOLL_ARM_SELF_NOCOLLIDE", SwitchKind::Debug, SwitchArea::Reaction, "0", 0.0f, 2.0f,
+                "test only (round 4 shield arm): 1 = an arm body (upper arm, forearm, hand, shield) collides with "
+                "none of its actor's other bodies; 2 = nor with the actor's own capsule; 0 = as today",
+                "" },
+            { "OPENMW_RAGDOLL_ASK_SLEW", SwitchKind::Experiment, SwitchArea::Legs, "0,0", 0.0f, 5000.0f,
+                "NPC, player (u/s^2): the asked horizontal velocity that drives the legs' push, the root lead and "
+                "the gait changes at most this fast; a stun or stagger still zeroes it at once. Council of 18 Dec "
+                "('the body is carried ahead and the steps catch up'): the AI's request jumps at once and the "
+                "push follows it at 20/s up to 1.45 g. 0 = no limit, as before",
+                "the user's eye; SHIELD-03 and THREAT-01: catch steps with no blow, falls, blows landed, closing in" },
+            // The stepping council of 17 December (a blow was answered with 5-7 small quick catch steps,
+            // often by one foot): BAL3_ALT_FOOT, BAL3_SETTLE and BAL3_STEP_SHAPE (balancecontroller.hpp).
+            { "OPENMW_RAGDOLL_BAL3_ALT_FOOT", SwitchKind::Experiment, SwitchArea::Legs, "0.7,0,20", 0.0f, 40.0f,
+                "seconds, load share, gather width (u): from stage 3 a foot whose capture step would land crossed is barred while "
+                "the other foot's would not, whatever the cost (an enemy stepped its left foot three times "
+                "running, log steps 45-47). With this, when the uncrossed foot landed the last step less than "
+                "`seconds` ago or carries more than `load share` of the weight, the crossed foot is not barred "
+                "and lands on its own side (no crossover); after a step of the uncrossed foot the next is the "
+                "other foot's unless it does not touch the ground, its path is blocked or its own-side landing "
+                "is under 8 u away or ends less than 6 u nearer the fall than the foot stands (18 Dec: without "
+                "that it stepped away from the fall; the load share is 0 = off by default, measured: on, one "
+                "foot repeated 3-4 times); when the turn is refused for its gain or its length the foot is tried once "
+                "more as a gathering step: `gather width` on its own side of the other foot, without the "
+                "asked-movement lead, 12 u or more, kept while it swings (duel film of 18 Dec, 0:38: the loaded foot hopped; "
+                "gather width 0 = off; 20 since the tester measured 16 leaving twice as many landings under 14 u apart) (RAGDOLL_BAL3 event=step: step_crossed=, wrong_side=, alt=, alt_refused= "
+                "1 near foot neither stepped nor loaded, 2 crossed, 3 blocked, 4 too short, 5 no nearer the "
+                "fall, alt_gain=, gather=, gate=, disturbed=); 0 = the bar as before",
+                "the user's verdict in play (falls and crossed-leg stalls must not rise); "
+                "RagdollCoreBalanceController" },
+            { "OPENMW_RAGDOLL_BAL3_EPISODE_GATE", SwitchKind::Experiment, SwitchArea::Legs, "60,0.4,1", 0.0f, 400.0f,
+                "asked speed (u/s), quiet seconds, push: for 3 s after a blow of dv 25 or more an NPC's own "
+                "walking push passed the slow-shove gate as a shove, and the leg push is held while any "
+                "balance reaction runs (film of 20 Dec 14:06, 0:59-1:03: an enemy asking 260 u/s made 30-100 "
+                "on eleven catch steps; 21.6 s of 73.8 s in a reaction, about half begun by no blow). With "
+                "`asked` above 0, an NPC asking that speed or more, `quiet` seconds after the blow, is no "
+                "longer counted as disturbed by the episode alone (hit stun, a stagger plan and a body "
+                "faster than asked still count; the severe-lean gate is untouched); push 1 = such an NPC's "
+                "leg push stays on in a reaction no blow began (RAGDOLL_BAL3 event=step: gate=, "
+                "disturbed=episode_waived); on since 20 Dec after ten short runs (enemy catch steps a minute, off "
+                "to on: SHIELD-03 84 to 73, slow-shove steps 12 to 5; CHAOS-04 50 to 32; CHAOS-02 33 to 54; enemy "
+                "falls 7 to 1); asked 0 = as before",
+                "falls and catch steps on SHIELD-03, THREAT-01, CHAOS-02, CHAOS-04 (six runs each way); the "
+                "user's eye on enemies walking after a blow; RagdollCoreBalanceController" },
+            // Balance V3 stage 7, the player's step numbers (build\overnight\balance-v3\STAGE7-PLAN.md).
+            { "OPENMW_RAGDOLL_BAL3_PLAYER_TUNE", SwitchKind::Tunable, SwitchArea::Legs, "", 0.0f, 400.0f,
+                "at OPENMW_RAGDOLL_BALANCE_V3>=7, the player's copy of OPENMW_RAGDOLL_BAL3_TUNE (same fields, plus "
+                "24 min_reaction, 25 idle_repair); empty fields keep the player's defaults: reaction_max 1.5, "
+                "end_hold 0.1, settle_speed 30 (past his request), repair_gap 3, repair_delay 0.5, swing 0.22-0.35, "
+                "idle_repair 0.5 (no balance or repair step at rest until he has been idle that long), "
+                "min_reaction 0.3 (asking to move, a reaction with no capture step ends then), the rest as BAL3_TUNE's "
+                "defaults",
+                "his own movement: getting hit while walking and while standing" },
+            { "OPENMW_RAGDOLL_BAL3_RELEASE_BRAKE", SwitchKind::Tunable, SwitchArea::Legs, "1200", 0.0f, 5000.0f,
+                "u/s^2: the asked velocity taken out of the capture point shrinks no faster than this when "
+                "the keys (or an NPC's AI) let go; the keys' own ramp is about 0.2 s, a 520 u/s body needs "
+                "twice that; and the give-up clock (cannot capture -> fall) runs only after that. Turns and "
+                "reversals at speed pass at once. 0 = as before. Found by the "
+                "CHAOS-04 test: the player fell upright (bal3_cannot_capture, up 0.99) after letting go at a sprint",
+                "CHAOS-04: player falls with cause bal3_cannot_capture; THREAT-01 falls" },
+            { "OPENMW_RAGDOLL_BAL3_SETTLE", SwitchKind::Experiment, SwitchArea::Legs, "0.20,-16,100", -100.0f, 400.0f,
+                "seconds, margin (u), speed (u/s): the settle beat - within `seconds` of the last landing a new "
+                "catch or repair step of the balance controller starts only when the capture margin is under "
+                "`margin` (negative = outside the feet), the centre of mass is faster than `speed`, the "
+                "controller cannot capture, or a new stagger began since that landing (before: any step 0.03 s "
+                "after a landing; that floor stays); and the small-step filter widens from a body under 18 u/s, "
+                "a step under 10 u and a margin above -10 u to 35, 30 and -14 (RAGDOLL_BAL3 event=step: "
+                "settle_held= physics steps the beat held a wanted step back since the landing); 0 = as before",
+                "the user's verdict in play (falls, refalls and long leans must not rise); "
+                "RagdollCoreBalanceController" },
+            { "OPENMW_RAGDOLL_BAL3_STEP_SHAPE", SwitchKind::Experiment, SwitchArea::Legs, "64,38,48,0.34,0.55", 0.0f,
+                200.0f,
+                "along, across, from centre of mass (u), swing (s), freeze (swing phase; the limits an ellipse, the "
+                "centre of mass taken where it will be at touchdown; 18 Dec, six runs of BITE-01 each: 64 along took "
+                "117 steps for 48 blows, 56 took 150 like before, falls 15, 17 and 21 before): the first catch step "
+                "after a blow may land up to `along` u from the other foot along the push but `across` u across "
+                "it and `from centre of mass` u from the weight (before: 52 u any way, 44 u), swings for at "
+                "least `swing` s (the quick-step tuning cut it to 0.16-0.27), and its re-aimed landing passes "
+                "the same limits and stops moving once the swing is `freeze` through; every other controller "
+                "step's re-aimed landing passes the take-off limits too, 52 u from the other foot and 44 u from "
+                "the centre of mass (before: a re-aim had only its slew limit and 34 of 77 landings ended "
+                "wider than 52 u) (RAGDOLL_BAL3 event=step: shaped=, limited=); 0 = as before",
+                "the user's verdict in play (fewer catch steps per blow without wide splits or more falls); "
+                "RagdollCoreBalanceController" },
+            // Balance V3's step rule (balancecontroller.hpp): the capture margin, the landing's overshoot,
+            // the stance widths, the reach and the costs that pick the foot. Read from stage 1.
+            { "OPENMW_RAGDOLL_BAL3_TUNE", SwitchKind::Tunable, SwitchArea::Legs, "", 0.0f, 400.0f,
+                "Balance V3 step choice: margin,overshoot,min_width,width,fight_width,reach[,swing_min,swing_max,"
+                "path_clear,blocked_cost,loaded_cost,cross_cost,repair_delay,repair_speed] (u, s, u/s; empty "
+                "fields keep 5,6,18,24,38,75,0.25,0.4,1.2,60,25,40,0.3,20); only with OPENMW_RAGDOLL_BALANCE_V3>=1; "
+                "fields 26-28 (stage 3, 27 Nov, KNEEL.md): give_up_steps,give_up_hold,npc_asked = 1,0.6,1 - cannot "
+                "capture gives up only after that many of the reaction's steps landed or after holding that many s "
+                "(0 = at once, as before); npc_asked 1 = an NPC's capture point and settle are taken relative to "
+                "what its AI asks (0 = its whole velocity, as before); fields 29-42 (movement fixes, 27 Nov, "
+                "docs\\ragdoll\\MOVEMENT-TARGET.html): knee_rise,lift_cost,asked_lead,asked_end,max_stance,"
+                "still_speed,reaim_remaining,asked_release,give_up_min_hold,feet_hold,trail_lift,back_max,side_max,"
+                "npc_run_max,flat_sag_from,flat_sag_full,rest_margin,clip_hold,settle_alternate,gait_alternate,calm_stride = 0.8,2,1,1,50,20,1,0.3,0.15,2,0,130,120,260,6,20,5,0,1,1,0 - a catch rises no quicker than "
+                "knee_rise s; a step's cost adds the capture point's distance outside the foot left standing; a "
+                "body asked to move lands where it will be and (NPCs too) ends its reaction once it moves as asked; "
+                "a stance wider than max_stance u is gathered in (a still one instead of a capture step); re-aims "
+                "look over the swing left; a released request fades over asked_release s; giving up after a landed "
+                "step needs give_up_min_hold s; planted feet are held at their plant (grip); a foot trail_lift u "
+                "behind the weight steps through; from stage 4 a powered NPC is asked at most back_max backwards, "
+                "side_max sideways and npc_run_max u/s, and a fighting NPC gets the root's lift back as its pelvis "
+                "sags flat_sag_from-flat_sag_full u (on flat ground too); at rest and still a capture step needs the weight "
+                "rest_margin u further out; a walk-clip leg is held while the clip's foot moves under clip_hold u/s; "
+                "standing settle steps and walking overrun lifts alternate the feet (settle_alternate, gait_alternate); a "
+                "calm NPC drawn as the game's animation walks at its own speed (calm_stride); "
+                "0 in any field = as before",
+                "" },
+            // Balance V3 stage 6 (balancecontroller.hpp, root-causes.md part 2 section 6).
+            { "OPENMW_RAGDOLL_BAL6_TUNE", SwitchKind::Tunable, SwitchArea::Legs, "", 0.0f, 400.0f,
+                "at OPENMW_RAGDOLL_BALANCE_V3>=6, a fighting NPC's stance and footwork: blade_width,blade_length,"
+                "blade_slack,shuffle_max,shuffle_look,shuffle_min_step,shuffle_max_step,fight_crouch,fight_knee,"
+                "root_ramp (u, u/s, s, degrees; empty fields keep 26,30,12,75,0.35,6,35,4,22,0.5): the bladed stance "
+                "(left foot blade_length ahead, blade_width across) that the stance repair and Footfall's settle aim "
+                "at, step-and-drag under shuffle_max u/s, the knees bent, and the root's lead ramped to 0 over "
+                "root_ramp s while the legs carry the body",
+                "the Arena: walking up to fight, the stance between exchanges, lunges" },
+            // Balance V3 stage 7, the player's capsule (build\overnight\balance-v3\STAGE7-PLAN.md).
+            { "OPENMW_RAGDOLL_BAL7_CAPSULE", SwitchKind::Experiment, SwitchArea::Legs, "1", 0.0f, 2.0f,
+                "at OPENMW_RAGDOLL_BALANCE_V3>=7, the player's capsule: 0 = as today (the movement solver moves it "
+                "from his keys); 1 = it follows his body (stage 4) while a balance reaction runs or the "
+                "controller's step is in the air, then hands back where he stands; 2 = always, as the NPCs' "
+                "(starts and stops become the legs' work)",
+                "the user's feel of his own starts, stops and getting hit" },
+            { "OPENMW_RAGDOLL_BAL7_LEAN_CAPTURE", SwitchKind::Experiment, SwitchArea::Legs, "0", 0.0f, 1.0f,
+                "1 = the player's body may take the severe-lean catch step the NPCs take while moving (torso "
+                "tilted past about 28 degrees or the ankles far out, and the weight well outside the feet); "
+                "0 = never, as before (duel film of 18 Dec, 0:29: the player reversed at 318 u/s with a foot in "
+                "the air and fell with no catch step) (RAGDOLL_BAL3 event=step gate=severe_lean)",
+                "the user's feel of sprinting, turning and slopes: no step he did not ask for; the moving-player "
+                "course" },
+            // Balance V3 (26 Nov, build\overnight\bookmarks-1302\root-causes.md part 2): one balance
+            // controller from the capture point and the support area, staged. Each stage includes the
+            // ones before it; 0 = today's controller, untouched.
+            { "OPENMW_RAGDOLL_BALANCE_V3", SwitchKind::Experiment, SwitchArea::Legs, "7", 0.0f, 7.0f,
+                "stage of the balance controller: 1 = shadow (the controller estimates and chooses steps and only "
+                "logs RAGDOLL_BAL3, plus the trace lines facing/feet/shield box); 2 = one owner per arm per step, "
+                "the shield box kept from the rig build, a knockdown takes its catch step then goes down along the "
+                "blow; 3 = reaction steps: for NPCs the controller takes every step after a blow and every balance "
+                "step at rest (the stagger plan keeps only its posture and clock; STEP_NEED, recovery and give-up "
+                "margins, PGC_STUMBLE, the standing/stage/stuck catches, poise debt and the guard step caps stand "
+                "aside), landings re-aimed until 70% of the swing and landing on contact, a knockdown roll dips the "
+                "reach for 0.5 s, no capture within 3 chained steps falls (RAGDOLL_BAL3 event=step/reaim/"
+                "cannot_capture; BAL3_TUNE fields 15-22: chain_steps,reaim_until,settle_speed,end_hold,"
+                "dip_strength,dip_time,reaction_max,repair_gap,knockdown_falls = 3,0.7,20,0.2,0.5,0.5,4,1.5,1; a "
+                "decided fall gets no upright push until it is recovered (2.5 s at most) and no topple rehold "
+                "before 4 s for a knockdown); OPENMW_RAGDOLL_BALANCE_V3_SKIP=3,4 reads those stages as off when a "
+                "higher one is set (bench one stage alone); 4-7 = capsule "
+                "follows the body, push from the impulse, stance and footwork, the player (a stage above "
+                "balancev3.hpp sBalanceV3Built reads as that one); stages stopped on their bench harm lines "
+                "(sBalanceV3Stopped: 5 and 6, 27 Nov) read as off unless named in OPENMW_RAGDOLL_BALANCE_V3_TRY "
+                "(e.g. 6, to judge the fighting stance by eye); 0 = as today",
+                "the user's verdict on each stage in the Arena" },
+            // Balance V3 stage 7, the player's capsule follow numbers (capsulefollow.hpp).
+            { "OPENMW_RAGDOLL_BODY_RAM", SwitchKind::Tunable, SwitchArea::Reaction, "420,700", 0.0f, 3000.0f,
+                "trigger, knock (closing speed, u/s): a body that runs or is thrown into a standing fighter at "
+                "`trigger` or more, centres within 62 u, is a blow to the chest (no wound) that staggers it and "
+                "carries the whole body along, the rammer taking 0.3 of it back; at `knock` (x1.25 into a raised "
+                "guard) the struck fighter goes down (RAGDOLL_RAM); not during a roll, not twice within 0.8 s, "
+                "never a fall just after a get-up; 0 = no rule (before: the limbs met as raw contacts and the "
+                "root hold cancelled the push)",
+                "the user's play decides (12-17: 'being projected into a ragdoll with enough speed pushes it "
+                "hard'); RagdollCoreShovePath" },
+            { "OPENMW_RAGDOLL_CAPSULE4_PLAYER", SwitchKind::Tunable, SwitchArea::Legs, "", 0.0f, 1000.0f,
+                "at OPENMW_RAGDOLL_BALANCE_V3>=7, the player's copy of OPENMW_RAGDOLL_CAPSULE4 (com_weight,"
+                "support_reach,follow_cap,smoothing,root_lead,rest_deadband; empty fields keep 0.9,45,400,0,16,2)",
+                "" },
+            { "OPENMW_RAGDOLL_FIGHT_STANCE", SwitchKind::Tunable, SwitchArea::Legs, "0,0.11,4,22,7.5,28", 0.0f, 90.0f,
+                "the commanded fighting stance while standing or shuffling (fades out from 80-115 u/s): the trunk's "
+                "forward lean for a fighting NPC (rad) and for the armed player, the NPC's crouch floor (u) and "
+                "knee floor (degrees), the player's crouch and knee. 16-18 Dec: 0.16,0.11,10,36,7.5,28 (the look of "
+                "those days; set it to get it back). Before 16 Dec: 0.12, 0, 9.5, 34, 4.5, 18. "
+                "Council of 18 Dec: with the NPC lean off and the floors at BAL3_TUNE's own 4 and 22, shield-duel "
+                "catch steps fell 247 to 158 and 218 to 175, hard-lean steps 44 to 15 and 38 to 9, hips under "
+                "56 u 37% to 12%; no change in a moving fight; the player's values were left alone",
+                "the user's eye (12-18: crouched body, held leans); SHIELD-03: catch steps with no blow, falls" },
+            { "OPENMW_RAGDOLL_FIST_STEP_STEADY", SwitchKind::Tunable, SwitchArea::Weapon, "1", 0.0f, 1.0f,
+                "1 = a punch never lunges (K2_FIST_STEP) while its thrower is staggering or stunned from a blow, "
+                "and a lunge under way stops when one begins (RAGDOLL_FIST_STEP_HELD). R3 Fists 11-25: in FIST-09 "
+                "(04:08) the player, just shoved by the dummy (a flinch), lunged 40 u at a foe 92 u off and fell "
+                "(cause=catch). 0 = as before (RagdollCore::fistLungeGap)",
+                "FistControlTest; FIST-09's falls; the user's play decides" },
+            { "OPENMW_RAGDOLL_FIST_THROUGH", SwitchKind::Tunable, SwitchArea::Weapon, "0.35", 0.0f, 1.0f,
+                "share: a left hook or uppercut aims through its line's end, along its last direction, by this share "
+                "of its chord, and returns from there (punched through the target). R3 Fists 11-25 (user 11-24: hand "
+                "to hand \"a 4/10\"): FIST-13's hooks covered 40-70% of their strike, the hand lagging its command. "
+                "Straights, body shots, the wind-up and the guard are untouched; the right fist's hooks run on the "
+                "cut wheel and are not changed. RAGDOLL_FIST_PATH per left punch (commanded and physical strike "
+                "path). 0 = the line's own end, as before (RagdollCore::fistLinePunchPose)",
+                "FistControlTest; FIST-12's left swings; the user's play decides" },
+            { "OPENMW_RAGDOLL_FOOTFALL_SIDE_WALK", SwitchKind::Tunable, SwitchArea::Legs, "200,60,76", 0.0f, 200.0f,
+                "from,over,travel (22 Dec, refined): from `from` u/s off-axis (smoothly blended over `over` u/s) "
+                "fast jog/run strafes transition into speed-scaled crossover strides while walking speeds keep crisp "
+                "uncrossed step-and-gather / diagonal strides; straight sideways one cycle covers at most `travel` u "
+                "so feet stay under upright hips; 0,0,0 = legacy crossover at 200..260 u/s",
+                "the user's verdict in play; RagdollCoreStrideSim.offAxisWalkingKeepsFeetUnderTheHips" },
+            { "OPENMW_RAGDOLL_FOOTWORK", SwitchKind::Tunable, SwitchArea::Legs, "1,1", 0.0f, 2.0f,
+                "player,enemies (22 Dec, footwork.hpp): the size of the short step that goes with a cut, a punch or "
+                "a parry (the player's with a direction held; an enemy's by its skill, Agility, Speed, level, "
+                "fatigue and load), the hips' turn at the foe and the second foot's pivot in a side-step "
+                "(RAGDOLL_FIGHT_STEP); 0 = none",
+                "the user's verdict in play; RagdollCoreFootwork" },
+            { "OPENMW_RAGDOLL_FULL_PHYSICAL", SwitchKind::Experiment, SwitchArea::Legs, "1", 0.0f, 1.0f,
+                "1 = full physical locomotion prototype: body-led capsule (BAL7_CAPSULE=2) and Newton's-3rd-law "
+                "ground-routed leg propulsion for both player and NPCs with zero external pelvis tow while feet "
+                "are planted, downward stance-press traction, and lean-into-acceleration; 0 = hybrid Stage 4/7",
+                "the Arena F8 menu live toggle and motion_metrics stance drift" },
+            { "OPENMW_RAGDOLL_K2_AI_BACK_CUT", SwitchKind::Tunable, SwitchArea::Ai, "0.3,0.9", 0.0f, 1.0f,
                 "chance at attack skill 0, at 100: a duelling NPC backing away from a charge (its backpedal, or its "
                 "step-out with the foe closing faster than 180 u/s) strikes as the foe comes into reach, leading it by "
                 "its strike's time, and keeps walking back through the attack - before, only a fighter with nerve over "
                 "0.6 cut a charge off, standing; decided once per charge or step-out; 0,0 = off",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_AI_BEARINGS", SwitchKind::Experiment, SwitchArea::Ai, "0.35", 0.0f, 1.0f,
-                "the most of its movement a duelling NPC uses while it gets its bearings after a blow, no run and "
-                "no dodge burst (user bookmark 11-09: \"sling away ... then they go back and sling back\"; 0.5 s "
-                "after the blow, 1.1 s before the bearings ended, the AI ran its capsule at the foe, and the body "
-                "went 0 to 426 u/s on a curve); 0 = off",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_AI_PRESS", SwitchKind::Experiment, SwitchArea::Ai, "0.2,0.6,3", 0.0f, 6.0f,
+                "settled 2026-11-23: a dial on the options page" },
+            { "OPENMW_RAGDOLL_K2_AI_PRESS", SwitchKind::Tunable, SwitchArea::Ai, "0.2,0.6,3", 0.0f, 6.0f,
                 "chance at attack skill 0, at 100, attacks in a row: a duelling NPC whose attack is over with the foe "
                 "still in reach (+30 u) attacks again at once instead of stepping out, up to that many attacks (fatigue "
                 "0.4 and up); the vanilla attack delay is skipped; attacks 1 = off (one attack, then the step-out)",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_AI_SPACE", SwitchKind::Experiment, SwitchArea::Ai, "110,0.6,1.5,40", 0.0f, 1000.0f,
-                "chase speed u/s, chase time s, patience x, margin u: how much room a duelling NPC gives - it "
-                "chases only an opponent whose gap opens faster than the speed for the time (the tactics' 45 u/s "
-                "for 0.25 s: any step back was run down), waits `patience` times as long at its measure before "
-                "stepping in unprovoked (openings, cut-offs and ripostes are not slowed), and holds its measure "
-                "`margin` beyond the longer reach (14). User 11-12: \"make it so the enemies walk less towards "
-                "the player otherwise all fights would be holding back\"; that evening's session (1,029 phase "
-                "changes): 39% of the NPCs' time stepping in, 25% chasing (92 chases), 16% at their measure. "
-                "A scripted 60 s spear fight against a Hlaalu guard (the player stands, steps back, thrusts; 1 run each): as before (0, K2_AI_PRESS 0.2,0.7,3, K2_AI_STEP_OUT 0.3) the guard spent 66-76% of its time stepping in, 14-17% at its measure, the gap's median 73-75 u; with 110,0.6,2.5,40, press 0.1,0.3,2 and step-out 1.0 (the game's since 11-12): 49%, 24%, 98 u. The space values alone, or with the step-out only: 62-70%. Retuned 11-13 (user: \"the enemies should attack a bit more ... at least try to swing\"; with 2.5 and press 0.1,0.3,2, step-out 1.0 the NPCs' attacks in play fell from 22 to 15 a minute and their hits on the player from 6.7 to 2.4-4.3): 110,0.6,1.5,40 with press 0.2,0.6,3 and step-out 0.8 - the same scripted fight, 2 runs: 61-68% stepping in, the gap's median 78-82 u (p75 127-142; as before 92). Each value 0 = as before",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_AI_STAGGER_CUT", SwitchKind::Experiment, SwitchArea::Ai, "0.1,0.6,0.15", 0.0f, 2.0f,
+                "settled 2026-11-23: a dial on the options page" },
+            { "OPENMW_RAGDOLL_K2_AI_STAGGER_CUT", SwitchKind::Tunable, SwitchArea::Ai, "0.1,0.6,0.15", 0.0f, 2.0f,
                 "chance at attack skill 0, at 100, delay s: a staggered duelling NPC with the foe in reach (+20 u) swings "
                 "back after the delay - the reaction's hold on its weapon arm (no new attack while a stagger has it) "
                 "lets go for that attack; decided once per stagger; 0,0 = off",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_AI_STEP_OUT", SwitchKind::Experiment, SwitchArea::Ai, "0.8", 0.0f, 3.0f,
+                "settled 2026-11-23: a dial on the options page" },
+            { "OPENMW_RAGDOLL_K2_AI_STEP_OUT", SwitchKind::Tunable, SwitchArea::Ai, "0.8", 0.0f, 3.0f,
                 "seconds a duelling NPC backs off after its last strike (twice that at most, until it is back at its "
                 "hold distance); 0 = the tactics' own 0.6",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_ARMED_HANDS", SwitchKind::Experiment, SwitchArea::Reaction, "1", 0.0f, 1.0f,
-                "1 = a fighter with a weapon in hand strikes with the weapon only, never with the hand round its "
-                "hilt: an AI or player strike made its weapon hand a fist striker even armed, so a sword hand "
-                "brushing the other fighter dealt hand-to-hand blows on fatigue (11-07 play: a Hlaalu guard's "
-                "\"fists\" took 19.6 fatigue from the exhausted player and knocked them out; user: \"I fall for "
-                "some reason\"); 0 = the hand strikes too",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_ARM_STEP", SwitchKind::Experiment, SwitchArea::Legs, "1,0.5", 0.0f, 2.0f,
-                "on, gain: the movement clip's loop takes as long as the legs' cycle and is pulled onto their phase "
-                "(user 11-08: do the arms keep pace with the legs; session 025541, running: the clip's arm swing "
-                "0.40 s, the legs' stride 0.82 s, the clip playing at speed / 222); on 0 = the clip's own rate",
-                "the user's play" },
-            { "OPENMW_RAGDOLL_K2_ARM_STRAIN", SwitchKind::Experiment, SwitchArea::Weapon, "0.5,1.5,0.2,0.6,0", 0.0f,
+                "settled 2026-11-23: a dial on the options page" },
+            { "OPENMW_RAGDOLL_K2_ARM_FADE", SwitchKind::Tunable, SwitchArea::Hud, "9,30", 0.0f, 80.0f,
+                "first person, units from the wrist: the own arm is solid within the first and takes the body's near fade from "
+                "the second on, so forearm and upper arm fade as one instead of ending at the elbow; 0 = each part by itself, as before",
+                "" },
+            { "OPENMW_RAGDOLL_K2_ARM_LEASH", SwitchKind::Tunable, SwitchArea::Weapon, "0.42,1.0,0.28,1", 0.0f, 4.0f,
+                "free, full (blade lengths), floor (share of pace), wind-ups: the player's swing route waits for the arm - "
+                "full pace while the real tip is within `free` blade lengths of the commanded tip, down to `floor` "
+                "of the pace at `full`, so the real blade follows the planned path through the crosshair instead "
+                "of going straight to the cut's end (RAGDOLL_K2_SIGHT; AIM-05, steel longsword, first person, the "
+                "backhand click: the real tip wound up 51 degrees left and crossed the middle 20 degrees high at "
+                "0 - 103 left, 22 high at 0.6,1.2,0.25 - 109 left, 7 high, as fast, at 0.3,0.8,0.1 - at "
+                "0.2,0.5,0.05 half as fast and a dragged stroke stopped short); 0 = the route runs on its clock "
+                "(before; play 12-20 with 0: 31 of 37 level cuts missed the crosshair, a left-to-right cut's blade "
+                "turned behind the player). Wind-ups: 2 = every wind-up waits (before; play 12-20, \"janky as "
+                "hell\": the wait held a hand-over's wind-up at its start while its blend ran out by the clock, and "
+                "the blade stood up over the head), 1 = a wind-up from the guard waits, a hand-over's does not, "
+                "0 = the wait is the cut's only (AIM-05 12-20, a click's forehand: the real tip began the cut 53 "
+                "degrees right at 0, 126 at 1; the backhand 14 left and 104)",
+                "the user's play decides; AIM-05, WheelPlannerTest" },
+            { "OPENMW_RAGDOLL_K2_ARM_STRAIN", SwitchKind::Tunable, SwitchArea::Weapon, "0.5,1.5,0.2,0.6,0", 0.0f,
                 10.0f,
                 "per clash, hold s, recover/s, weaken, you: every clash a fighter parries strains its weapon arm by "
                 "per clash x the clash's ratio (0.3-1.8), held that long, then eased off; the strained arm is weaker "
@@ -84,12 +277,7 @@ namespace RagdollCore
                 "strain it is spent - the guard drops and stays down until the strain is back to half (user 11-07: "
                 "\"can we make it so they lose strength in the arm? a couple of clashes should open up their "
                 "guard\"); you = the player's share (0 = NPCs only); per clash 0 = off (RagdollCore::ArmStrain)",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_BALANCE_RISK", SwitchKind::Experiment, SwitchArea::Hud, "1", 0.0f, 1.0f,
-                "1 = the reticle's four wedges warn together when the body is about to go over: amber off balance, red "
-                "and pulsing when going (ragdollcore balanceRisk: the capture point past the feet, Stumbling, Falling; "
-                "user 11-08: the indicator says nothing about falling); 0 = as before",
-                "the user's play" },
+                "settled 2026-11-23: a dial on the options page" },
             { "OPENMW_RAGDOLL_K2_BALANCE_SIGIL", SwitchKind::Experiment, SwitchArea::Hud, "0", 0.0f, 1.0f,
                 "1 = the balance sigil at the bottom of the screen (user 11-12): a bronze triangle of the three senses "
                 "(eye, labyrinth, boot) around the stance seen from above - a moon per foot filled by the weight it "
@@ -98,153 +286,43 @@ namespace RagdollCore
                 "\"we need to remove the balance graphic triangle from onscreen\"); its options left the KINETIC "
                 "page with it. Unit-tested; drawn in the HUD-02 case's screenshots (640x480, one run)",
                 "off by the user's play (11-17); kept, not deleted (user: \"Keep it off\")" },
-            { "OPENMW_RAGDOLL_K2_BLOCK_NO_KNOCKOUT", SwitchKind::Experiment, SwitchArea::Reaction, "1", 0.0f, 1.0f,
-                "1 = a block's fatigue cost (BLOCK_FATIGUE) stops at 0: a parry can exhaust its blocker but never "
-                "knocks it out - every weapon parry is a block in KINETIC, and the cost went below zero (vanilla's "
-                "shield rule), a knockout (user 11-07: \"I've fallen from getting parried from a dagger\"); 0 = "
-                "below zero as vanilla",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_BLOW_PRESS", SwitchKind::Experiment, SwitchArea::Weapon, "1,0.15,8", 0.0f, 75.0f,
-                "on, body share, mass cap kg: a blade that bites into flesh, or is stopped by it, presses on - no "
-                "hit-stop, no throw-back; its contact drives the struck body away while the stroke carries "
-                "through (plate struck blunt or flat still rebounds, an edge stuck in armour still sticks); and "
-                "a blow carries `body share` of the attacker's mass by how much of its speed is the body moving "
-                "along it (a jumping chop, a step into the cut), at most `cap` kg (user 11-05: \"the sword "
-                "should push them away, but ... shouldnt bounce\"); 0 = the old hit-stop and weapon mass",
-                "the user's play decides" },
             { "OPENMW_RAGDOLL_K2_BLOW_TRACE", SwitchKind::Debug, SwitchArea::Reaction, "", 0.0f, 1.0f,
                 "set: for 3 s after a blow, the struck actor's capsule, pelvis, root target and asked speed "
                 "(RAGDOLL_BLOW_TRACK); never changes behaviour",
                 "" },
-            { "OPENMW_RAGDOLL_K2_CALM", SwitchKind::Experiment, SwitchArea::Root, "0.9,0.2,4,1,14,0.15", 0.0f, 60.0f,
-                "strength, ease down s, quiet s, ease up s, bump u, bump s: a calm NPC's body is held to the game's animation - "
-                "the root at `strength` with its whole sideways hold and weight support, the legs on the clip instead "
-                "of the stepping controller and its balance catches - and let go onto its own legs over `ease down` when "
-                "it is bothered: in a fight, weapon or spell out, hit, shoved, staggering, falling, getting up, in the "
-                "air, or its pelvis pushed `bump` u (plus a tenth of a second of its own travel) off the animation's for `bump s` "
-                "(11-16 play: 14 one-step bumps on town walkers in 15 min, each only dipping the hold to 0.92; a bump "
-                "now lasts and lets go all the way). Unbothered, upright and within `bump` of the animation for `quiet` s the hold "
-                "returns over `ease up` (the root first, the legs from half way). A blow lets go at once. A body "
-                "powered unbothered starts held. User 11-14: \"keeping it kinetic body with like 90% strength ... "
-                "blended\"; in the 11 playthrough sessions of 11-05 to 11-13, 208 of 305 NPC body faults (stuck, legs "
-                "failed, get-ups) were NPCs nobody fought or touched; strength 0 = every NPC body kinetic all the time",
-                "the user's play of a town street, a hillside and a fight's end" },
-            { "OPENMW_RAGDOLL_K2_CALM_DRAW", SwitchKind::Experiment, SwitchArea::Root, "1", 0.0f, 1.0f,
-                "1 = a held NPC (K2_CALM) is drawn as the game's animation itself, blended to its physical body by the "
-                "hold's level as it is let go (a blow lets the body go in one step; the picture follows over the ease "
-                "down time). The physical body stays under it, held, for blows, shoves and the let-go. User 11-16 on "
-                "play-2026-11-15-1, which drew the held physical body: \"weirder an goofier and not vanilla like at "
-                "all\"; 0 = a held body is drawn from its physical body",
-                "the user's play of a town street: calm NPCs look as in the original game, no pop at a let-go" },
-            { "OPENMW_RAGDOLL_K2_CAMERA_STEADY", SwitchKind::Experiment, SwitchArea::Root, "1", 0.0f, 1.0f,
-                "1 = the camera of a body on its feet takes the actor's share of the balance target from where the "
-                "actor is drawn this frame, not from the position the last physics step read: under 60 fps a frame "
-                "holds two steps now and then and the stepped position moves 0 or two steps of travel where the "
-                "body moves one, which shook the whole body 3.8 u along its run against the camera (user 11-12, "
-                "11-13: \"the model vibrates back an forth\"; every 6 steps at 54 fps, every 3 at 47); 0 = the "
-                "stepped target",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_CAPSULE_LEASH", SwitchKind::Experiment, SwitchArea::Root, "45", 0.0f, 500.0f,
-                "units: the capsule more than this far ahead of the physical pelvis is drawn back to it, so it waits for "
-                "the body (user bookmark 11-05: \"slingshotting the model with the capsule at high speed\"; the capsule "
-                "ran 547 u/s with the pelvis 100-110 u behind, then the body snapped up at ~770 u/s); 0 = off",
-                "the user's play decides (release 0.2)" },
-            { "OPENMW_RAGDOLL_K2_CLASH_OPEN", SwitchKind::Experiment, SwitchArea::Weapon, "25,0.6", 0.0f, 120.0f,
-                "units, seconds: an unparried clash throws the struck side's hand that far up and away and keeps "
-                "its block down that long (play-6 bookmark), where K2_WEAPON runs the wheel; 0 = off",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_CORPSE_FRAME", SwitchKind::Experiment, SwitchArea::Lifecycle, "1", 0.0f, 1.0f,
-                "a limp body is built and drawn in a frame that turns with the visible actor, as a powered body's "
-                "is (user 11-17, the hand-off: \"it almost looks like it rotates 180 upon change\"; the corpse's "
-                "frame took the capsule's rotation, identity for every humanoid, so bodies carried over at their "
-                "true places were drawn turned by the actor's facing about the actor, half round for one facing "
-                "south, and a corpse built from the skeleton stood in the physics turned the other way); "
-                "0 = the capsule's rotation. RAGDOLL_DEATH_DRAWN body_off is the farthest a bone was drawn from "
-                "its body",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_CUT_HIP_CAP", SwitchKind::Experiment, SwitchArea::Weapon, "0.6", 0.0f, 0.6f,
-                "radians: in a cut and its follow-through the hips may turn this far over the planted legs "
-                "(K2_HIP_TURN's share; 0.45 otherwise), eased at 1.5 rad/s, so a slash's follow-through turns "
-                "the chest further past its end (user 11-05: \"bigger follow-through\"; it stopped ~57 deg "
-                "against the wind-up's ~79), where K2_WEAPON runs the wheel; 0 = 0.45 throughout",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_CUT_LEAD", SwitchKind::Experiment, SwitchArea::Weapon, "0.1", 0.0f, 0.3f,
-                "seconds: in a cut the chest's turn is taken this far ahead on the cut's route, the hips leading "
-                "it as before (user 11-05: \"rotate the chest when the chop/slash is being executed\"; the "
-                "spine's motors trailed the turn 0.1-0.2 s, so it landed after the blade), where K2_WEAPON runs "
-                "the wheel; 0 = the turn where the blade is",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_CUT_REACH", SwitchKind::Experiment, SwitchArea::Weapon, "0.8,1000", 0.0f, 2000.0f,
-                "share, units/s: a one-handed cut closes this share of the gap between the grip's distance "
-                "from the shoulder and 0.95 of the arm's reach, most from a third of the cut to three "
-                "quarters, and its elbow may open at this speed (ARM_ELBOW_SPEED's 250 otherwise) "
-                "(bookmark 11-05: \"a left to right hard swing should extend the arm more with 1 handed "
-                "sword\"; the sparksword's backhand struck with the elbow at 78 deg), not thrusts, fists, "
-                "daggers or two-handed grips, where K2_WEAPON runs the wheel; 0 = the keys' reach and speed",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_DAGGER_THRUST", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "the player's dagger thrust winds up in 0.04 s, strikes in 0.07, returns in 0.16 (/ the weapon's response) "
-                "and a press chains from any stage at any skill (user bookmark 11-05: \"almost not even cap how fast it "
-                "can be done\"), where K2_WEAPON runs the wheel; 0 = the short blade's pace",
-                "the user's play decides (release 0.2)" },
-            { "OPENMW_RAGDOLL_K2_DEATH_DRAW", SwitchKind::Experiment, SwitchArea::Lifecycle, "1", 0.0f, 1.0f,
-                "on the frame a dying body goes limp its corpse is drawn in the pose the living body was drawn in "
-                "(user 11-17: the ragdolls \"are not doing a continuous motion\" at the hand-off, \"it almost looks "
-                "like it rotates 180\"; the swap runs after the frame's poses are written, the living body's "
-                "binding put the death clip's pose back on the bones as it went and the corpse's wrote nothing "
-                "until the next frame, so that one frame drew the animation); 0 = that frame from the animation. "
-                "RAGDOLL_DEATH_SWAP logs how far the drawn pelvis moved and turned over the swap",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_DEATH_JOINTS", SwitchKind::Experiment, SwitchArea::Lifecycle, "1", 0.0f, 1.0f,
-                "a corpse carried over from a living body takes that body's joint frames (its build skeleton, "
-                "standing frames, anatomical elbows and knees) and is drawn from the physics at once (user 11-06: "
-                "the angles snap at death; the corpse's joints came from the animation pose, 20-97 u off the body, "
-                "and the solver yanked them into range, and the first 0.08 s blended from that pose); 0 = the "
-                "animation pose's frames and the blend",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_DEATH_LIMITS", SwitchKind::Experiment, SwitchArea::Lifecycle, "0.5", 0.0f, 3.0f,
-                "seconds: a joint the corpse takes over outside its own range (the living body's were opened to "
-                "fight: a weapon hand's wrist to 2.0 rad against the corpse's 0.45/0.35, the shoulders for a "
-                "swing) starts in a range opened to hold it, which closes to the authored one over that long; "
-                "0 = the authored range from the first step, where the solver pulls the joint into it at once. "
-                "RAGDOLL_DEATH_LIMITS logs how many joints were outside and the worst",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_DEATH_MOMENTUM", SwitchKind::Experiment, SwitchArea::Lifecycle, "1,0,0", 0.0f,
-                1000.0f,
-                "share, cap u/s, drag rate: the corpse keeps that share of each part's own motion and spin, the "
-                "body's mean capped at `cap` (0 = none), the horizontal mean drained at `drag` per second (user "
-                "11-06: real momentum at death; deaths moved at 52-374 u/s and all hit DEATH_CARRY_VELOCITY's "
-                "15 u/s cap, then DEATH_DRAG's 3/s); share 0 = off, the old cap and drag",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_DESCENT", SwitchKind::Experiment, SwitchArea::Legs, "30,0.8,4", 0.0f, 60.0f,
-                "most u, share, slack u: going down, the pelvis comes down by that share of how far the ground under "
-                "the foot ahead (planted, or its landing) lies below the capsule's ground, past the slack (user "
-                "11-14: \"their chest go ahead but the legs lag ... especially in slopes ... npcs running down "
-                "slopes\"; PATH-09, a fighter charging down the Balmora hillside: the pelvis rode at the capsule's "
-                "height with the next foothold 40-50 u lower, out of the leg's reach - no foot loaded on 85-95% of "
-                "steps, the root carrying 0.8-0.9 of the weight, the feet trailing the pelvis 15-50 u); most 0 = off",
-                "PATH-09, the slope and stairs cases and the user's play decide" },
-            { "OPENMW_RAGDOLL_K2_DOWN_STILL", SwitchKind::Experiment, SwitchArea::Reaction, "1", 0.0f, 1.0f,
-                "a powered NPC whose body is falling, lying or getting up takes no combat action (attack, spell, "
-                "move) as a knocked-down one does: powered bodies clear Morrowind's knockdown, so a downed NPC "
-                "could cast (bookmark 11-05); 0 = it acts",
-                "phase 3: kept as the reaction path's rule, or removed" },
-            { "OPENMW_RAGDOLL_K2_DRIVE_RESPONSE", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 3.0f,
-                "cap: a one-handed weapon's hand drive takes the weapon's response (K2_WEAPON_PACE) up to this, "
-                "while the wheel's timing keeps all of it (two-handers keep it all: their second hand steadies "
-                "the grip). At the player's 1.5 a light one-hander's grip spring ran at 18 Hz (6 x 1.5 / 0.5), at "
-                "the 60 Hz step's edge, and rang where its centre sat far out: VARIANT-01 11-07, the war axes "
-                "glass/silver/dwarven 150-420 jolts and the steel/daedric daggers ~450 against 22-49 with 1 (and "
-                "K2_HAND_EFFECTIVE_MASS), with the same cut speeds; at 1 for two-handers too the claymore's cuts "
-                "fell to 22 deg/step from 34; 0 = no cap",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_EDGE_BITE", SwitchKind::Experiment, SwitchArea::Weapon, "0.6,0.1", 0.0f, 1.0f,
-                "edge lead, armour stick seconds: a blade's or axe head's contact is a cut when the motion runs "
-                "along the edge at least that share of the speed (the hull's normal said the flat: 25 of 30 axe "
-                "hits on flesh were stops, 11-05 play), and an edge stopped by armour sticks that long instead of "
-                "being thrown back (bookmark 11-05: \"a chopping sharp edge ... should very briefly get stuck\"); "
-                "0,0 = off",
-                "phase 1: the user's play decides" },
+            { "OPENMW_RAGDOLL_K2_CLICK_LEASH", SwitchKind::Tunable, SwitchArea::Weapon, "0.5,1.2,0.4,110", 0.0f, 170.0f,
+                "free, full (blade lengths), floor (share of pace), lead (degrees): K2_ARM_LEASH and "
+                "K2_SWING_FLOW's lead for a click's swing (user 12-21: \"feels too heavy now it's bordering on "
+                "unresponsive\"). AIM-05 first person, steps from a click's start to the blade at the crosshair: "
+                "steel longsword 24 with the strokes' values, 16 with these; iron war axe 16 and 12; the aim as near. "
+                "Held strokes keep K2_ARM_LEASH: with these a level cut missed by 23 degrees (AIM-07); "
+                "0 = a click waits as a stroke does (before)",
+                "the user's play decides; AIM-05, WheelPlannerTest" },
+            { "OPENMW_RAGDOLL_K2_DEATH_CALM", SwitchKind::Tunable, SwitchArea::Lifecycle, "1", 0.0f, 1.0f,
+                "1 = a death adds no push of its own: the body keeps the motion it had, sinks to a knee with the dying clip and "
+                "then topples and goes limp; only a serious head, neck or spine wound drops it at once. 0 = the pushes as before",
+                "" },
+            { "OPENMW_RAGDOLL_K2_EARLY_RUN", SwitchKind::Tunable, SwitchArea::Legs, "1", 0.0f, 1.0f,
+                "1 = a body asked to move before it has stood still once takes its standing height from its own skeleton; "
+                "0 = it waits for a quiet stand, as before (a run begun inside the first second stayed on its toes)",
+                "" },
+            { "OPENMW_RAGDOLL_K2_FAST_RUN", SwitchKind::Tunable, SwitchArea::Legs, "620,760", 0.0f, 3000.0f,
+                "from, full u/s: fades Footfall's high-speed shaping (cadence, push-off duty and hip-relative swing) "
+                "in over this speed band so very fast runs (~750-790 u/s) keep planted feet and centred legs while "
+                "360-600 u/s runs stay untouched; 0 = off (only OPENMW_RAGDOLL_FOOTFALL_HIGH_SPEED or speeds past "
+                "sHipRelativeRunSpeed)",
+                "" },
+            { "OPENMW_RAGDOLL_K2_FAST_SPRINT", SwitchKind::Experiment, SwitchArea::Legs, "1", 0.0f, 1.0f,
+                "1 = grounded sprinter gait above K2_FAST_RUN's band (620..760 u/s up to ~1350 u/s): short "
+                "non-sliding ground stance (<= 90/speed, no pin glide, planted step-hold and sole friction kept), "
+                "2.9-3.5 steps/leg/s cadence rising with speed then longer flights (45-60% both feet off), heel-up "
+                "high-knee paw-back swing, 4-8 u flight bounce and steady 12-22 deg trunk lean; 0 = previous "
+                "K2_FAST_RUN hip-relative glide shaping",
+                "beta fast-run film verification" },
+            { "OPENMW_RAGDOLL_K2_FAST_SPRINT_TOP", SwitchKind::Tunable, SwitchArea::Legs, "1010", 0.0f, 3000.0f,
+                "the fastest asked speed (u/s) K2_FAST_SPRINT's gait takes; above it K2_FAST_RUN's hip-relative glide "
+                "runs as before (the sprint fell round bends at 1,109 u/s on 12-17, never at 745-980)",
+                "a sprint that holds at 1,109 u/s" },
             { "OPENMW_RAGDOLL_K2_FIGHT_NIGHT", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
                 "1 = FIST-05, Fight Night's punch control (user 11-07: \"something like fight night fistfighting\"): "
                 "with bare fists the player's press is a flick - its release throws the punch its direction picks, "
@@ -254,28 +332,12 @@ namespace RagdollCore
                 "drag throws the next straight of the jab-cross alternation. The left fist runs the right's lines "
                 "mirrored (fistcontrol). 0 = K2_FISTS' steered drags",
                 "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_FISTS", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "bare fists: a held drag to the left throws the left fist and the right stays on guard, and the left "
-                "punch goes where the crosshair points, stopping just through it (user 11-05: \"I can only move 1 hand and "
-                "its impossible to aim and it bounces everywhere\"); 0 = the left only jabs on alternate clicks, at the "
-                "foe's head",
-                "the user's play decides (release 0.2)" },
-            { "OPENMW_RAGDOLL_K2_FIST_AIM", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "on: player fist motor targets converge on the live camera ray during the strike, from the "
-                "current shoulder even while moving; retains arm reach and contact-only damage. Both hands and "
-                "all punch kinds; eases out in recovery, never steers a raised palm. 0 = previous aiming",
-                "FistControlTest ray/reach checks; moving FIST proving case and player verdict required" },
-            { "OPENMW_RAGDOLL_K2_FIST_CHARGE", SwitchKind::Experiment, SwitchArea::Weapon, "16,0.7,1", 0.0f, 40.0f,
-                "units, radians, on: a held button's charge shows and counts (user 11-16 on play-2026-11-16-10: \"I "
-                "wasnt able to charge the attacks in hand to hand\" - their session threw 7 charged punches of 59; a "
-                "held straight sat 5 u from its guard and left no faster than a tap). The charged fist draws the "
-                "first value further back along its punch's wind-up at the full charge and the trunk coils the "
-                "second (the punching shoulder back); with the third 1 the charge is Morrowind's attack strength "
-                "for the blow - the hit's quality is at least the share of the charge reached (DMG-04 reads the "
-                "strength from the fist's speed at contact alone, and a charged fist is no faster). 0,0,0 = off",
-                "FIST-09's charge lines (the draw, the shoulder, the fatigue a charged blow costs the dummy against a "
-                "tap's); the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_FIST_DRIVE", SwitchKind::Experiment, SwitchArea::Weapon, "0,24", 0.0f, 60.0f,
+            { "OPENMW_RAGDOLL_K2_FIRM_RISE", SwitchKind::Experiment, SwitchArea::Root, "1", 0.0f, 1.0f,
+                "1 = no hill pelvis allowance during GettingUp/BlendBack/Fallen unless the torso is up, topple clocks "
+                "stay zero while recovery owns the body, and three failed get-ups within 1.5 s with no new blow "
+                "rescue the actor to the last firm standing spot (RAGDOLL_RESCUE); 0 = as before",
+                "beta awning film verification" },
+            { "OPENMW_RAGDOLL_K2_FIST_DRIVE", SwitchKind::Experiment, SwitchArea::Weapon, "9.5,24", 0.0f, 60.0f,
                 "Hz, g: a punching fist's drive - the spring that carries the hand to its commanded place, and "
                 "its acceleration cap - for as long as the punch lasts (the right fist's wind-up and strike on the "
                 "wheel, the left's whole punch, which has no drive and goes on the free arm's motors). The hands' "
@@ -286,7 +348,7 @@ namespace RagdollCore
                 "right 614 / 565. The fists already peak at a real punch's speed; what lands slowly is where on "
                 "its way the fist meets the body. 0 = the hands' drive (off)",
                 "not kept as a default; remove unless a contact-speed measure shows a gain" },
-            { "OPENMW_RAGDOLL_K2_FIST_EASE", SwitchKind::Experiment, SwitchArea::Weapon, "0", 0.0f, 1.0f,
+            { "OPENMW_RAGDOLL_K2_FIST_EASE", SwitchKind::Experiment, SwitchArea::Weapon, "0.16", 0.0f, 1.0f,
                 "seconds: the left fist goes from where its punch left it to where it is held over this long, as "
                 "the right fist's hold eases in on the wheel (0.12 s). The user's 11-17 play (\"after doing the "
                 "attack the arms swing and fly around\"): with the button still down the left fist's command "
@@ -295,12 +357,9 @@ namespace RagdollCore
                 "right. 0 = at once",
                 "FistControlTest (the ease); FIST-12 (the left swings' path after the strike and settle time); the "
                 "user's play decides. Off (0) from 11-17: built after the hub's 15:10 engine, never played; "
-                "0.12 is the value to try" },
-            { "OPENMW_RAGDOLL_K2_FIST_HUD", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "on: separate left/right held charge and selected punch cues; fists use neither the weapon's "
-                "mouse trace nor its stale swing preview. 0 = previous weapon HUD",
-                "FistSteerTest cue checks; HUD play check required" },
-            { "OPENMW_RAGDOLL_K2_FIST_STANCE", SwitchKind::Experiment, SwitchArea::Weapon, "-40,1,1", -90.0f, 90.0f,
+                "on at 0.12 from 11-25 (R3 Fists: FIST-12 at HEAD, the left fist ran 80-121 u after its strike "
+                "against 42-60 u out and settled in 0.6-1.0 s, the right's 0.35-0.45 s)" },
+            { "OPENMW_RAGDOLL_K2_FIST_STANCE", SwitchKind::Experiment, SwitchArea::Weapon, "-24,0.80,0.70", -90.0f, 90.0f,
                 "degrees, share, share: the player's fists keep a fighting stance on the move (user 11-16: \"when "
                 "moving, the whole body moves right and sometimes the chest grabs an angle or the hips fall a bit, "
                 "can we actually make a firmer stance? maybe even keep some sort of southpaw or orthodox\"). The "
@@ -312,10 +371,13 @@ namespace RagdollCore
                 "that line is taken out by the third's. "
                 "Punches turn the chest from there. 0,0,0 = off",
                 "FIST-10 (the shoulders' line still, running and strafing, its spread); the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_FIST_STEER", SwitchKind::Experiment, SwitchArea::Weapon, "4,300,100,0", 0.0f, 2000.0f,
-                "mode, counts, swing counts, release: the bare fists' control. The left button is the right fist, the right button the "
-                "left; both buttons the guard, a tap of both the shove. "
-                "4 = FIST-12, the weapons' charge (user 11-16 on mode 3 and FIST-11's bars: \"make it so fists can "
+            { "OPENMW_RAGDOLL_K2_FIST_STEER", SwitchKind::Experiment, SwitchArea::Weapon, "5,260,90,1", 0.0f, 2000.0f,
+                "mode, counts, swing counts, release: the bare fists' control. "
+                "5 = spammable single-button brawling (default): LMB clicks auto-alternate Left/Right through the active "
+                "unarmed stance's 4-hit combo at vanilla attack speed; hold LMB + drag to wind up heavy directional hooks, "
+                "uppercuts, overhands, or backfists (release or swing back to throw); RMB is Guard / Timed Palm Parry / "
+                "Double-Click Shove (identical to weapons); G cycles unarmed stances (Boxing, Brawler, Monk, Beast Claws). "
+                "4 = FIST-12 (two-button fists: LMB right, RMB left, both guard). "
                 "work with clicks but make the charging the same as the other weapons, but each direction is a "
                 "different hit style\"): a click is mode 3's tap; a held button gives the mouse to that fist and "
                 "winds it up the way the mouse goes - the punch whose wind-up lies that way, `counts` of travel to "
@@ -345,29 +407,18 @@ namespace RagdollCore
                 "the full wind-up, and the view is held; let go, it is thrown from there. "
                 "0 = FIST-05's flicks (K2_FIGHT_NIGHT)",
                 "the user's play decides; FistSteerTest (mode 4: no game case yet), FIST-06 (mode 1), FIST-07 (mode 2)" },
-            { "OPENMW_RAGDOLL_K2_FIST_STEP", SwitchKind::Experiment, SwitchArea::Weapon, "40,42", 0.0f, 100.0f,
+            { "OPENMW_RAGDOLL_K2_FIST_STEP", SwitchKind::Experiment, SwitchArea::Weapon, "28,42", 0.0f, 100.0f,
                 "units, units: with K2_FIST_STEER 3 a punch thrown at a foe out of reach lunges at it - through the "
                 "wind-up and the strike the hips go forward by the gap between the chests' distance and the second "
                 "value, at most the first (either hand; the wheel's own step-in is 14 u and the right hand's only), "
                 "and come back in the recovery; for a foe up to 20 u beyond that and within 35 degrees of the "
                 "crosshair. And the foe assist (the punch's line turned onto a foe within 20-35 degrees of the "
                 "crosshair) takes a foe that far instead of 40 u. The user's 11-16 fist sessions: punches were thrown "
-                "with the foe a median 70-76 u off (a fist reaches about 40), 11-14% landed. 0 = off",
+                "with the foe a median 70-76 u off (a fist reaches about 40), 11-14% landed. 28 from 11-25 (R3 Fists, "
+                "FIST-09 trials 1-6: 4 of 11 lunges of 35 u or more ended in the player's fall within 1 s, none of "
+                "about 35 of 30 u or less; it was 40). 0 = off",
                 "FIST-09's landing lines (taps at 50, 65 and 80 u, the step on and off); the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_FIST_TRUE", SwitchKind::Experiment, SwitchArea::Weapon, "0.96,0.06,0.25,0.75", 0.0f, 1.0f,
-                "reach, hold s, return s, strike time x: the player's fists run true (user 11-16 on FIST-07: \"the fists feel wobbly and "
-                "they are not straight/weighted at all\"; that session's right straights ran 2.7-3.8x their straight "
-                "line, 23-28 u off it, 44-59 u behind their command, and hung 0.35 s at full stretch swinging +-7 u). "
-                "Five things: a fist's commanded place stays within `reach` of the arm's length from its shoulder (the "
-                "lines end past the arm's reach, FIST-01: the locked arm was pulled on at the drive's cap and swung on "
-                "its end); the fist's drive carries the upper arm and forearm with the hand (it pushed the hand alone "
-                "and the arm dragged behind); the left fist is driven as the right is, in its guard and its punches "
-                "(it went on the arm's motors); the left straight goes from where the fist is straight at the crosshair "
-                "and straight back (its mirrored line drew back 20 u to the shoulder and 13 u up, then out round a "
-                "loop); and the right fist's strike takes `strike time` of the short weapons' (its route ends at the "
-                "reach now), holds `hold` s at its end and returns in `return` s (0.35 and 0.5). 0 = off",
-                "FIST-07's path lines (chord, path/chord, off the line, ring, behind its command); the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_FIST_WOUND", SwitchKind::Experiment, SwitchArea::Weapon, "0,0,0", 0.0f, 20.0f,
+            { "OPENMW_RAGDOLL_K2_FIST_WOUND", SwitchKind::Experiment, SwitchArea::Weapon, "0.18,0,0", 0.0f, 20.0f,
                 "strike s, wind share, uppercut raise u: a hook or an uppercut thrown from a held fist (FIST-13; the "
                 "user's 11-17 play: their strikes were commanded at 750-900 u/s over 0.10-0.12 s, the hand peaked at "
                 "200-460 u/s and covered 40-70% of the strike, the right uppercut 9.5-12 u of 24-27). The strike takes "
@@ -376,19 +427,12 @@ namespace RagdollCore
                 "when the fist lines are made; nothing measured asks for it). Straights and body shots keep their "
                 "times. Each value 0 = as it was",
                 "FIST-12's swing lines (ahead, from_rest, path_out, settle) for the own-side and down swings, three "
-                "runs each way; the user's play decides. Off (0,0,0) from 11-17: never run in the game; 0.18,1,0 "
-                "is the value to try" },
-            { "OPENMW_RAGDOLL_K2_FLICK_CHAIN", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "the button held, a finished cut or its return takes a drag away from the blade as the next wind-up at "
-                "once, from where the blade is, by the press's skill rule (user bookmark 11-05: \"chop chop chop hack hack "
-                "slash slash\"), where K2_WEAPON runs the wheel; 0 = the held drag waits for the guard",
-                "the user's play decides (release 0.2)" },
-            { "OPENMW_RAGDOLL_K2_FOREARM_ROLL", SwitchKind::Experiment, SwitchArea::Weapon, "1.3", 0.0f, 1.6f,
-                "radians: while hand control holds a weapon both wrists roll this far each way (the forearm's turn; "
-                "the rig's 0.3 is a corpse's), on HSC's wrist torque (user 11-06, spear and staff: \"a forearm roll "
-                "joint\"; the elbow is a hinge, so a turned haft twisted the upper arm and the forearms crossed in "
-                "9.5% of staff frames); 0 = the rig's",
-                "the user's play decides" },
+                "runs each way; the user's play decides. Off (0,0,0) from 11-17: never run in the game; tried "
+                "on at 0.18,1,0 on 11-25 (R3 Fists trial 2): the left hooks' path out fell from 42-60 u to 7-12 and "
+                "FIST-12 failed (the next wind-up's draw lost), so off again. On at 0.18,0,0 from 11-25 05:05 (R3 "
+                "Fists trials 8-10, with FIST_THROUGH 0.35; Research hooks.md: the cut's clock was shorter than a "
+                "12 g arm covers): the left hook's physical strike path 35 u -> 47-50, the uppercut's 42 -> 43-49; "
+                "FIST-12 passed 2 of 2 (the wind share left at its half)" },
             { "OPENMW_RAGDOLL_K2_GAIT_CAP", SwitchKind::Experiment, SwitchArea::Root, "0,0", 0.0f, 5000.0f,
                 "speed u/s, player: a physical body moves (its capsule and its movement clip) no faster than "
                 "`speed` on foot (user 11-06, fast charges: the level-50 guard's capsule ran ~680 u/s and the "
@@ -398,40 +442,12 @@ namespace RagdollCore
                 "15-16 / 6-13 / 7-19%; player 1 caps the player too, 0 NPCs only; 0 = off. Off from "
                 "play-2026-11-16-4 (user 11-16: \"can we uncap the npcs\"; it was 290,0 from 11-06)",
                 "phase 2: until Stride's sprint gait carries Morrowind's speeds" },
-            { "OPENMW_RAGDOLL_K2_GROUND_FOLLOW", SwitchKind::Experiment, SwitchArea::Legs, "60,10,0.4", 0.0f, 100.0f,
-                "most u, slack u, descent s: the legs' ground lookups reach further down by how far the physical "
-                "pelvis hangs under its target past the slack, plus how far the capsule comes down in `descent` s "
-                "(PATH-09, running or walking down over 25 deg: the foothold a step ahead lay over 40 u under the "
-                "capsule, outside the lookup, so landings were aimed and pinned at the capsule's height - no foot "
-                "loaded on 75-92% of steps, pins 45+ u over their floor, and K2_DESCENT saw no drop to follow) (user 11-13: \"falling A LOT on slopes and uneven terrain ... stuck "
-                "going up a hill\"; the lookup is one ray 30 u over to 40 u under the capsule, and with the body "
-                "hanging 22-38 u under it on a climb the ground under the feet was outside it, so pins, landings and "
-                "the balance rules' support test fell back to the capsule's height: a planted foot 46 u over its "
-                "floor with no load, landings 27-53 u off, then the fall); 0 = the capsule's window only",
-                "the slope, ramp and stairs cases and the user's play decide" },
-            { "OPENMW_RAGDOLL_K2_GUARD_THREAT", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "1 = an NPC's block takes the zone the incoming blade comes from (above the head the high "
-                "hanging block, a side that side, low the low block) instead of the middle zone only the "
-                "player's mouse moves (CLASH-02 11-05: a raised NPC guard let 3 of 3 chops past), where "
-                "K2_WEAPON runs the wheel; 0 = the middle zone",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_HAFT_CHOP", SwitchKind::Experiment, SwitchArea::Weapon, "1,0", 0.0f, 1.0f,
-                "spear, staff: 1 = the haft's chop (K2_HAFT_LINES) is wound up further: the weapon hand behind the "
-                "weapon shoulder at the neck's height with its elbow out and up, the support hand above the brow, "
-                "the shaft over the shoulder with its point down behind the back; it passes through the old "
-                "chamber both ways, and a chain into it (from the point guard, from a cut) is blended in by that "
-                "chamber (AttackLine mChainSpan) (user 11-12: \"dragging up should wind the spear more like the "
-                "spear should go behind the character back\"). CHOP-02 iron spear, off / on: the chamber's shaft "
-                "up and 15 deg back, 10-15 deg off its command / back and 35-45 deg down, 18-25 off after a second; "
-                "the point's way down 129 / 181-185 u, its top speed 2,300 / 2,000-2,450 u/s, the wrist within 3 deg "
-                "of its limit, the end 17-21 deg off either way (5 runs on). Tried on the way: the elbow down (the "
-                "wrist 12 deg out, the shaft sagged 16 -> 54 deg off in a second and the cut came round the side); "
-                "chained from the point guard over the whole wind-up (the short turn went round the side: the "
-                "chest 97 deg round, the wrist 55 out in FLOW-01, the end 61 off). The staff's stays off: wound "
-                "this far it chopped at 1,430-1,455 u/s against 1,830 and one of 3 ended 63 deg off. Open: with "
-                "K2_SPEAR_GRIP the spear is still on its way back when a quick chop is cut (FLOW-01 iron spear, "
-                "deg a step: grip 0 25-28, 12 10-26, 24 9-13; held, the same). 0 = the chamber above the head",
-                "the user's play decides" },
+            { "OPENMW_RAGDOLL_K2_GETUP_REACT", SwitchKind::Experiment, SwitchArea::Ai, "1", 0.0f, 1.0f,
+                "1 = enemy NPCs attacked while in the last part of getting up (feet under them) or up to 1.2 s after "
+                "standing decide once per fall (shared with the get-up shove) to roll away, strike back with one "
+                "ordinary attack, or take the hit, by threat rank (~15% weak, ~45% middle, ~75% strong, ~85% L50) "
+                "and agility/weight/fatigue; 0 = as before",
+                "beta-final: getup reaction tests, bridge edge test, THREAT-01, and user's eye" },
             { "OPENMW_RAGDOLL_K2_HAFT_GRIP", SwitchKind::Experiment, SwitchArea::Weapon, "0,60,8", 0.0f, 400.0f,
                 "share, units/s, minimum units: on a spear or staff under hand control the support hand's point "
                 "slides along the haft that share of the way from the authored grip to the point nearest the "
@@ -443,52 +459,6 @@ namespace RagdollCore
                 "alone) the steel spear still chopped at 53%, the hands tracked worse (spears' hand p50 3.0-4.5 "
                 "against 2.5-3.0) and two variants were flagged; off, none (VARIANT-01, 2 rounds)",
                 "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_HAFT_GUARD", SwitchKind::Experiment, SwitchArea::Weapon, "1,1", 0.0f, 1.0f,
-                "spear, staff: 1 = the haft's own guard (K2_HAFT_LINES): the weapon shoulder 20 deg forward, the "
-                "support hand beside its own hip, the butt running back past it; HSC_HAFT_CLEAR does not turn it "
-                "(user 11-12: \"the left hand stays grabbing the spear but it is behind the back, the right arm "
-                "grabs it normally\", \"usually after a winded up attack or moving a lot/getting hit\"). The "
-                "sword's guard runs a haft's butt back past the weapon hip through the body, so HSC_HAFT_CLEAR "
-                "turned the weapon arm's command ~30 deg to push the butt out to the weapon side while the support "
-                "arm was asked to hold the haft on its own side: the arms fought, the guard sat 6-10 deg off its "
-                "command (the \"10-13 deg off, cause not found\" of 11-12) and could fall over to the weapon "
-                "arm's - the shaft 32-35 deg off, the support hand 7-9 u on the weapon side, through any knock "
-                "(POINT-02 steel spear after a held dragged thrust, 4 runs of 4; a point guard or a redraw ended "
-                "it). On: every guard after every held attack 0-1 deg off, the support hand 20 u on its own side "
-                "(POINT-02 iron and steel, 5 runs). It needs K2_HAFT_THRUST: with the sword's thrust the guard "
-                "still fell over (steel 34-35 deg in 3 runs of 3, iron 58 once). Tried and not kept: letting the "
-                "support hand go and take the weapon again in a wrong guard (it latched where it was; free for "
-                "4 s, the weapon arm alone still held the shaft 27-30 deg off) and the hand's command capped at "
-                "0.97 of the arm (4 of 4 fell over). 0 = the sword's guard",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_HAFT_LINES", SwitchKind::Experiment, SwitchArea::Weapon, "1,1", 0.0f, 1.0f,
-                "spear, staff: 1 = the player's spear / staff swings on its own lines, authored by both hands "
-                "(cutwheel haftLines): the hands stay in front of the trunk about 21 apart, the shaft turns between "
-                "them (a staff's push and pull) and the chest's turn carries most of the arc - level sweeps both "
-                "ways, the chop, the four diagonals; the thrust is the sword's. User 11-12: \"swinging makes the "
-                "arms get in weird positions\". The sword's lines move the weapon hand round the body and leave "
-                "the support hand, 21 behind it on the haft, where nobody chose: haftfit measures it past its "
-                "arm's reach (chop 8 u, backhand 7, low left 10), inside the trunk (forehand 6) or across the "
-                "weapon arm (backhand 9) on every line; the haft's own keep within 2 u on all seven. FLOW-01, off / "
-                "on (1 run each): iron spear wrist past its limit p90 21 / 0 deg, jolts 42 / 13, hand p90 9.6 / "
-                "7.1 u, top speed 33 / 34; wooden staff 10 / 0, 31 / 17, 9.1 / 6.7, 29 / 34 (snaps 5 / 9 and 6 / 14). 0 = the "
-                "sword's lines (a spear: with K2_SPEAR_SWEEP's backhand)",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_HAFT_NPC", SwitchKind::Experiment, SwitchArea::Weapon, "1,1", 0.0f, 1.0f,
-                "spear, staff: 1 = NPCs' spears / staffs are on the haft's lines too (K2_HAFT_LINES, _GUARD, "
-                "_THRUST and _CHOP as the player's; they were the player's only) (user 11-12: \"we need to be "
-                "careful with the enemy hands not mixing up after a swing then returning in a weird position\"). "
-                "DUEL-W02 (two NPCs, 40 s; the support hand in the chest's frame while it holds, the weapon off its "
-                "command), off / on: iron spear out of attacks the support hand on the weapon side 68% / 2% of "
-                "the time, the weapon 45 / 4 deg off (p50; p90 91 / 17), in attacks 57% / 3% and 40 / 12; steel "
-                "spear 87% / 0%, 37 / 3 and 41% / 8%, 19 / 9; wooden staff 68% / 16%, 38 / 5 (p90 51 / 43) and "
-                "43% / 15%, 40 / 15 - its thrust is still the sword's (behind the chest 1-3% / 8-10%). The point's "
-                "speed out of attacks p50 117 / 76 (iron spear), 96 / 77 (staff). Health the spears took off "
-                "their foes in 2 duels each: longsword 2, 3 / 9, 4; staff 7, 11 / 8, 5; warhammer 0, 13 / 7, 14 "
-                "(of 35). Not looked at: the other two-handers - a claymore's, a battle axe's and a warhammer's "
-                "support hand reads on the weapon side 20-34% of the time out of attacks and the weapon 45-55 "
-                "deg off its command (their hands are close; the measure may not fit them). 0 = the sword's",
-                "the user's play decides" },
             { "OPENMW_RAGDOLL_K2_HAFT_PIVOT", SwitchKind::Experiment, SwitchArea::Weapon, "0", 0.0f, 1.0f,
                 "share: a spear or staff held in both hands turns about the point between the hands - the weapon "
                 "hand moves so that point stays where the guard's turn would put it (user 11-06: \"turning around "
@@ -497,58 +467,7 @@ namespace RagdollCore
                 "from its goal (steel spear FLOW-01 hand p50 8.5-9.6 on, 3.2-4.4 off; play 27 u; user: \"can't "
                 "hold it properly\"); the staff gained nothing (2.7 either way)",
                 "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_HAFT_THRUST", SwitchKind::Experiment, SwitchArea::Weapon, "1,0", 0.0f, 1.0f,
-                "spear, staff: 1 = the haft's dragged thrust (K2_HAFT_LINES) is its own: side-on, the weapon "
-                "shoulder forward, the weapon hand left of the middle and the shaft level through it, drawn back "
-                "13 u and driven 20 down its own line as the chest turns on; the support hand stays under its own "
-                "shoulder. The sword's draws the weapon hand back to the weapon hip: the support hand, 21 behind "
-                "it on the haft, is asked 18 u behind the chest on the weapon side (haftfit) and went there (user "
-                "11-12: \"left hand keeps going behind the back\"; POINT-02: 9-11 u behind, 18-19 across), and "
-                "the guard after it fell over (K2_HAFT_GUARD). THRUST-01 iron spear, off / on: the chamber's shaft "
-                "54 / 2-11 deg off its command, the hand 11.4 / 1.1-1.6 u; the point's path 30 / 0-15 deg off the "
-                "facing and 29 down / 5-11 up, ending 14 left / 2-4 off the eye's line; reach past the guard 50 / "
-                "40-48 u; the point's top speed 858 / 433-667 u/s (the old one's was the swing in). FLOW-01 the "
-                "thrust's hold: the hand 3-8 / 1.3-1.9 u off, the wrist 30-57 / 0-4 deg past its limit (the cut's "
-                "16-68 either way). SPEAR-01's thrust band: 5 of 12 thrusts on (8 of 16 before): its bruises are "
-                "contacts moving across the shaft on the foe's upper arm (WOUND_TRACE: 2-26 u/s along it of "
-                "110-190), not looked into. The staff's stays the sword's (no point guard to chain from; not "
-                "tried). 0 = the sword's",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_HAND_ASSIST", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "with K2_HAND_DRIVE: this share of the blade's turn as a torque on the weapon from outside the "
-                "body (the old spring's way, rotation only), measured as a budget (K2-WEAPON-phase1.md)",
-                "phase 1: decided with K2_HAND_DRIVE" },
-            { "OPENMW_RAGDOLL_K2_HAND_DRIVE", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 10.0f,
-                "the weapon carried by the arm's own joints (ragdollcore handdrive: the grip by shoulder and "
-                "elbow torques, the blade by the wrist's motor) instead of the spring on the weapon body, where "
-                "K2_WEAPON runs the wheel: above 0 = on at that x the arm's strength, 0 = the old spring "
-                "(K2-WEAPON-phase1.md order step 4)",
-                "phase 1: on and the weapon spring deleted, or removed" },
-            { "OPENMW_RAGDOLL_K2_HAND_EFFECTIVE_MASS", SwitchKind::Experiment, SwitchArea::Weapon, "1,1", 0.0f, 1.0f,
-                "grip, turn: on a one-handed weapon the hand drive pushes the mass the grip really carries, the hand "
-                "and weapon as one rigid body (handdrive HandChain::mWeaponInertia; lighter there when the "
-                "weapon's centre sits far from the grip), and sizes the blade's turn on their inertia about their "
-                "centre, not the wrist's (turn 1). With K2_DRIVE_RESPONSE the light one-handers stop ringing at "
-                "the 60 Hz step (VARIANT-01 11-07: steel and daedric daggers ~450 jolts, the dwarven war axe ~420, "
-                "the iron dagger 90 -> all 22-49; the arm had flipped +-9.5 rad/s every step in the guard). Not "
-                "two-handers (the iron spear's wrist 25 deg past its limit with it); 0 = the masses whole",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_HAND_POSTURE", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "with K2_HAND_DRIVE: 1 = the arm keeps the game's solved posture on its own motors and the drive "
-                "adds only its gravity support and grip push (no spring on the weapon), 0 = the drive's joint "
-                "torques and wrist motor (K2-WEAPON-phase1.md)",
-                "phase 1: decided with K2_HAND_DRIVE" },
-            { "OPENMW_RAGDOLL_K2_HEAD_DAMP", SwitchKind::Experiment, SwitchArea::Legs, "0.5", 0.0f, 1.0f,
-                "the player's head, the share held to its pose's world orientation instead of following the chest "
-                "(user 11-08: head movement damped to about 50%); 0 = off",
-                "the user's play" },
-            { "OPENMW_RAGDOLL_K2_HELD_NOT_BODY", SwitchKind::Experiment, SwitchArea::Reaction, "1", 0.0f, 1.0f,
-                "1 = a blow that lands on the victim's own held weapon or shield is a meeting of arms, never a hit "
-                "on the victim (RAGDOLL_HELD_NOT_BODY): such a body has no region, and the legacy fallback paid it "
-                "in full (11-07 play: a guard's blow on the player's claymore, body 20, cost 19.6 fatigue at 0 left "
-                "and knocked them out); 0 = paid as before",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_HELD_NOT_GROUND", SwitchKind::Experiment, SwitchArea::Reaction, "0", 0.0f, 1.0f,
+            { "OPENMW_RAGDOLL_K2_HELD_NOT_GROUND", SwitchKind::Experiment, SwitchArea::Reaction, "1", 0.0f, 1.0f,
                 "1 = a contact of the body's own weapon or shield, or with another fighter's, never counts as "
                 "ground: every contact with an upward normal fed the support estimate, so blades pressed together "
                 "at chest height put the \"ground\" above the pelvis, the pelvis height read 0 and a fighter who "
@@ -558,49 +477,12 @@ namespace RagdollCore
                 "RAGDOLL_FALLEN_FROM_FEET logs what the ground was read from; 0 = every contact counts. Off until the "
                 "balance and duel suites have run with it on (contacts feed the support estimate: high risk)",
                 "the suites, then the user's play" },
-            { "OPENMW_RAGDOLL_K2_HELD_RECOVER", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "1 = a held cut that has reached its end recovers after its hold with the button still down "
-                "(unless dragged on along the stroke: the run-on), and the mouse no longer drags a finished "
-                "cut back along its path, where K2_WEAPON runs the wheel; 0 = it waits for the release (B14)",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_HIP_TURN", SwitchKind::Experiment, SwitchArea::Weapon, "0.5", 0.0f, 1.0f,
-                "the hips' share of the wheel's lead chest turn (0.45 rad at most): the root turns over the "
-                "planted legs and the spine is asked only the rest (its joints twist 53 deg at most), where "
-                "K2_WEAPON runs the wheel; 0 = the spine alone (play-6 bookmark, chest rotation)",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_HOLD_AIM", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "an undecided attack press keeps the mouse off the view, and 24 counts of travel make it a drag at once, "
-                "its wind-up from the way the mouse went (user bookmarks 11-05: \"holding down click lets the player start "
-                "the swing from that direction\"; \"if you miss the click the camera moves a lot\"); 0 = the view turns "
-                "for the press's first 0.16 s",
-                "the user's play decides (release 0.2)" },
-            { "OPENMW_RAGDOLL_K2_LEASH_GAIT", SwitchKind::Experiment, SwitchArea::Legs, "1", 0.0f, 1.0f,
-                "the feet leash's own pull on the capsule (it waits for the feet on stairs and slopes) is no "
-                "travel for the gait: the legs keep stepping at the capsule's own speed while it waits (11-07 "
-                "trace, strafing up stairs: the pull read as -130..-214 u/s and 0 for 0.5 s, the gait settled "
-                "with the feet 40-60 u behind the pelvis and the body fell over them); 0 = the pull counts",
-                "the stairs cases and the user's play decide" },
-            { "OPENMW_RAGDOLL_K2_LEFT_ARM_FRAMES", SwitchKind::Experiment, SwitchArea::Lifecycle, "1", 0.0f, 1.0f,
-                "the left arm's joint frames come from the standing pose as the legs' and spine's do, not from "
-                "the pose of the build (user bookmark 11-09: \"left arm still stiff with weapon sheathed\"; a rig "
-                "rebuilt from the weapon's ready stance swung the sheathed left hand 19 u of 28 asked, the right "
-                "31 of 33; built sheathed the left swung 32); 0 = the build pose",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_LEFT_FIST_HITS", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "the left fist's punch is a swing of its own for the strike selection (its own swing identity, the "
-                "contact marked as swinging). Its contacts carried the wheel's swing state - idle between the right "
-                "fist's punches - and a contact outside a swing is dropped: FIST-09's left taps met the head at "
-                "80-170 u/s and none dealt anything; in the user's 11-16 fist sessions 31 of 136 left punches "
-                "touched and about 8 dealt anything. 0 = as before",
-                "FIST-09: the left taps land" },
-            { "OPENMW_RAGDOLL_K2_LEFT_PUNCH", SwitchKind::Experiment, SwitchArea::Weapon, "0.6,1", 0.0f, 1.0f,
-                "turn share, aim: FIST-05's left-hand punches turn the trunk by that share of their line's keyed "
-                "turn (mirrored: the left shoulder goes in), and with aim 1 their line turns to where the crosshair "
-                "points as the fist goes out (user 11-11: hand to hand \"unsatisfying\"; the left punch's keyed turn "
-                "was computed and never applied, so half of all punches were the arm alone, and its line ignored "
-                "the view); 0,0 = the arm alone on its line",
-                "FIST-05 and the user's play decide" },
-            { "OPENMW_RAGDOLL_K2_LOCKOUT", SwitchKind::Experiment, SwitchArea::Weapon, "0", 0.0f, 1.0f,
+            { "OPENMW_RAGDOLL_K2_JUMP_CHARGE", SwitchKind::Experiment, SwitchArea::Root, "1", 0.0f, 2.0f,
+                "1 = normal Jump (E) leaps immediately at full Acrobatics/Jump-spell height while Ctrl+Jump performs "
+                "an immediate controlled low-Acrobatics small hop (ragdollcore jumpcharge, persisting committed hop "
+                "height across >60 fps non-physics frames until handleJump consumes it); 0 = vanilla jump only",
+                "the user's play decides; JumpChargeTest" },
+            { "OPENMW_RAGDOLL_K2_LOCKOUT", SwitchKind::Experiment, SwitchArea::Weapon, "0.35", 0.0f, 1.0f,
                 "share of every attack/guard lockout - a clash's knockaway (0.4 s), broken guard and disarm "
                 "(0.55 s), the bearings after a hit, and K2_CLASH_OPEN's open guard: 1 = as before, 0 = none "
                 "(user 11-05: \"lets get rid of the lockout timers just for a test\"; the struck arm's real "
@@ -618,6 +500,11 @@ namespace RagdollCore
                 "On in the hub from play-2026-11-16-10 at the user's word (\"pls add stab and pin\"), EXPERIMENTAL: the "
                 "pin lets go in 0.05-0.15 s and lodged thrusts pay about half (LODGE-01); no suites run",
                 "LODGE-01, LODGE-02 and the user's play decide" },
+            { "OPENMW_RAGDOLL_K2_LODGE_STEADY", SwitchKind::Tunable, SwitchArea::Weapon, "1", 0.0f, 1.0f,
+                "1 = cap the lodge pin's sideways pull, friction and depth stop by the true effective mass felt at "
+                "the contact point (both bodies: inverse mass plus lever inertia) so a light blade struck off-centre "
+                "does not overshoot and buzz; 0 = linear reduced mass with mArmMass as before",
+                "" },
             { "OPENMW_RAGDOLL_K2_MIDDLE_PARRY", SwitchKind::Experiment, SwitchArea::Weapon, "0", 0.0f, 2.0f,
                 "what the middle mouse button does: 0 = nothing (kept for the left-hand spell, SPELL-01; user "
                 "11-10: \"middle mouse: cast spell\", after a day with the guard on it: \"tapping the middle mouse "
@@ -625,12 +512,7 @@ namespace RagdollCore
                 "(hold = guard, its zone by the mouse; a tap = the timed parry), without the shove; 2 = it kicks. "
                 "The kick is its own action at every value (A_PhysicalKick, X by default, in the controls menu)",
                 "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_MOMENTUM_WIND", SwitchKind::Experiment, SwitchArea::Weapon, "0.6", 0.0f, 2.0f,
-                "share: the wind-up is up to 1 + this as fast with the body moving along the coming cut (full at 300 "
-                "u/s, half credit for moving forward into any cut; user bookmark 11-05: \"the inertia helps it build "
-                "up\"), where K2_WEAPON runs the wheel; 0 = off",
-                "the user's play decides (release 0.2)" },
-            { "OPENMW_RAGDOLL_K2_MOVE_ACCEL", SwitchKind::Experiment, SwitchArea::Root, "0", 0.0f, 20000.0f,
+            { "OPENMW_RAGDOLL_K2_MOVE_ACCEL", SwitchKind::Experiment, SwitchArea::Root, "2800,2800", 0.0f, 20000.0f,
                 "low, high u/s^2: how fast a held body's capsule may change its horizontal velocity, read from the "
                 "actor's Speed (low at 0, high at 100) instead of active-body.cfg's capsule_acceleration (1400 for "
                 "everyone); starts, stops and reversals quicken together (user 11-12: \"a bit less "
@@ -641,36 +523,11 @@ namespace RagdollCore
                 "either way (its horizontal hold sets that, not this bound) and stopped in 0.18-0.20 s (0.22); no "
                 "fall, end lean alike; 0 = off",
                 "the user's play; the body's own start lag is the hold's" },
-            { "OPENMW_RAGDOLL_K2_NPC_COMBO", SwitchKind::Experiment, SwitchArea::Weapon, "0.6,0.4", 0.0f, 1.0f,
-                "second, third: an NPC's attack chains into a second cut at this chance at skill 100 (x skill), "
-                "and a second into a third, each on the NPC's next line with the momentum carried, where "
-                "K2_WEAPON=2 runs NPCs on the wheel; 0 = one cut an attack (play-6 bookmark, attack patterns)",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_NPC_REFALL", SwitchKind::Experiment, SwitchArea::Lifecycle, "2,60", 0.0f, 600.0f,
-                "falls, seconds: an NPC out of combat that falls within 3 s of a get-up that many times inside the "
-                "window goes on the vanilla capsule (as a stuck NPC does) until it has walked 300 u on (user 11-13: "
-                "NPCs \"falling A LOT on slopes\"; one standing on a 42 deg cave slope got up 15 times in 14 "
-                "minutes, down again 1.7 s after each); 0 = it keeps getting up",
-                "a fallback: the steep-ground stand itself is open; the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_NPC_SHOVE", SwitchKind::Experiment, SwitchArea::Reaction, "1,0.35,0.12,4,0.3", 0.0f, 10.0f,
-                "on, guard rate, close rate, cooldown s, least fatigue: SHOVE-02 (user 11-07: \"enemies should be "
-                "able to shove the player as well\"), an NPC fighting the player shoves it with the player's own "
-                "shove (SHOVE-01) - within reach (65 u) and facing it, between its own attacks, at the guard rate "
-                "per second into a raised guard, the close rate closer than 50 u, x 0.6-1.5 by Strength, never "
-                "within the cooldown or below the least fatigue (ragdollcore npcshove; RAGDOLL_NPC_SHOVE); 0 = off",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_NPC_START", SwitchKind::Experiment, SwitchArea::Ai, "350,6", 0.0f, 20000.0f,
-                "u/s^2, rad/s: from a stop an NPC ramps up to its speed, and turns no faster than the second value "
-                "(user 11-08: NPCs turn at once, then a startup stride that looks off; the trace: 0 to 130-174 u/s "
-                "in 0.13 s); each 0 = off",
-                "the user's play" },
-            { "OPENMW_RAGDOLL_K2_PACE_FLOOR", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "share: a weapon is paced (the wheel's times and route, the hand drive's stiffness) at its weight but "
-                "never below this share of the iron weapon of its kind (cutwheel pacedWeaponWeight): every weapon "
-                "body is 1 kg, so a lighter blade's quicker command outran the body and swung slower (user 11-06: "
-                "\"glass claymore control was pretty bad ... couldn't swing like steel claymore\"; FLOW-01: glass "
-                "22-25 deg/step, steel 29-33); 0 = the weapon's own weight",
-                "until real weapon masses (K2-WEAPON step 7)" },
+            { "OPENMW_RAGDOLL_K2_NPC_TURN_EASE", SwitchKind::Tunable, SwitchArea::Ai, "0.08", 0.0f, 5.0f,
+                "seconds: frame-rate-independent exponential ease on melee yaw turning for powered ragdoll NPCs "
+                "(combatTurnStep in AiCombat::rotateActorOnAxis, 0.05 deg dead zone, same angular limit as "
+                "smoothTurn), replacing the 3 deg snap clicks; 0 = smoothTurn as before",
+                "" },
             { "OPENMW_RAGDOLL_K2_PALM_PARRY", SwitchKind::Experiment, SwitchArea::Weapon, "1,0.22,1,12,30,0.9,1", 0.0f, 80.0f,
                 "on, reaction s at no skill, longest palm out s at full skill, cover u, knock u, opening s, the "
                 "reaction's factor in a wrong zone (1.5 as first built; 1 from 11-17, the user: \"its hard to parry... "
@@ -710,13 +567,6 @@ namespace RagdollCore
                 "(FIST-08's tap phase); window 0 = a tap of both shoves as before (mousemanager.cpp; ragdollcore "
                 "palmTapLeft, palmTapShoves)",
                 "FIST-08's tap phase, then the user's play" },
-            { "OPENMW_RAGDOLL_K2_PARRY_STEER", SwitchKind::Experiment, SwitchArea::Weapon, "12", 0.0f, 30.0f,
-                "units: the player's block hand moves up to this far from its zone's place (0.4 of it at no weapon "
-                "control, all at full), across the front, to where the foe's striking part (0.7 of hand to tip, read "
-                "up to 0.25 s ahead on its velocity) will cross the guard, so the blade's strong half meets it (user "
-                "11-12: \"add steering and tolerance zones\"; each zone was one fixed hand place and the blade only "
-                "leaned half toward the foe's weapon as it is now); 0 = the zone's place",
-                "the user's play decides" },
             { "OPENMW_RAGDOLL_K2_POINT_AIM", SwitchKind::Experiment, SwitchArea::Weapon, "0,1800,500", 0.0f, 100000.0f,
                 "cone deg, mouse counts a radian, flick counts in 0.2 s. Off in play from 11-16 (user bookmark: "
                 "\"remove the 'click and aim' from the spear, it is currently making winding up back the spear for a "
@@ -752,48 +602,25 @@ namespace RagdollCore
                 "across the shaft, the paid contact 0.63-0.98 of the way out moving 0.51-0.89 along it); 0 = the "
                 "normal must face the point and the zone starts at 0.85",
                 "SPEAR-01 and the user's play decide" },
-            { "OPENMW_RAGDOLL_K2_POINT_POSE", SwitchKind::Experiment, SwitchArea::Weapon, "-9,18,-6,-35,6,20,21",
-                -60.0f, 60.0f,
-                "right, forward, up, twist deg, draw, reach, grip: K2_POINT_AIM's point guard - the weapon hand's "
-                "place from the chest centre with the point straight ahead (units), the chest's turn (negative: "
-                "the weapon shoulder forward), the thrust's draw back and reach along the shaft (units; the reach "
-                "stops at 0.95 of the arm), and the rear hand's distance behind the weapon hand (the shaft turns "
-                "about the rear hand's place). The body stands side-on with the spear on the support hand's "
-                "side: with the arm 35 u long and the hands 21 apart, a level spear in front of the body put the "
-                "rear hand in the belly (2,24,-12 turned -28: the real point 26 u above its command); side-on "
-                "the hands track within 1-2 u. The thrust moves the hand along the shaft and nothing else (user "
-                "11-12: \"the spear should go straight forward and it goes up forward and diagonally\": the "
-                "first build ran the hand along the aim's line, 10 deg off the shaft, brought it 9 u back across "
-                "the body for reach and let the trim go through the drive). The draw is 6: at 12 the rear hand met "
-                "the hip and the point swung 12 u aside before the drive",
-                "tuned with K2_POINT_AIM" },
-            { "OPENMW_RAGDOLL_K2_PUSH_KICK", SwitchKind::Experiment, SwitchArea::Reaction, "1,0.1,0.25,4,2.5,320,0.2,200", 0.0f, 1000.0f,
-                "on, body share at Hand-to-hand 0, added at 100, Strength cap, carry share, carry cap u/s, recoil "
-                "share, felling carry u/s: the kick lands as the leg plus that share of "
-                "the kicker's mass, at the foot's speed x Strength / 50 (up to the cap) plus the kicker's run-in (user "
-                "bookmark 11-05: \"at very high strength a kick should be able to set them flying, strength + something "
-                "else\"); 0 = KICK-01's push (14 kg, Strength capped at 1.4). The carry (user 11-09: a good heavy "
-                "kick): the struck part's push is capped at a body part's speed, so a kick of "
-                "any strength moved its target 45-50 u; the victim's whole body now takes `share` of the push's "
-                "momentum as speed (the legs less toward the feet), up to the cap, an unguarded victim carried at "
-                "the felling speed or more goes down, and the kicker's body takes `recoil` of it back. KICK-01, the "
-                "target's travel: 45 u standing off; these values (carry 229 u/s, felled) 352-353 u (2 runs); not "
-                "felled, carry 228-240 u/s, 116-119 u standing; felled at 274-289 u/s 413-445 u (3 runs each). "
-                "The kicker's drift stays 6-8 u: its recoil does not show. Carry 0 = off",
-                "the user's play decides (release 0.2)" },
-            { "OPENMW_RAGDOLL_K2_REGRIP", SwitchKind::Experiment, SwitchArea::Weapon, "0.5", 0.0f, 10.0f,
-                "seconds: a weapon whose grip joint broke under load (linear impulse over 10,000 or angular over "
-                "250,000) while it is still the equipped weapon is gripped again that long after it let go - the "
-                "body is rebuilt at the next quiet standing step, as for an equipment change. A released weapon was "
-                "never re-gripped: the rebuild asked for a different weapon id, so sheathing and drawing did "
-                "nothing. 11-16 play, a steel spear: the grip let go in a jam during a stagger (the hand 39 u from "
-                "its goal), the engine fought with fists for 42 s through two sheathe-and-draws, the spear's model "
-                "on the right hand bone, until the spear was taken off and put back on. A weapon dropped, "
-                "unequipped or let go at death stays let go. RAGDOLL_WEAPON_RELEASE logs every release (reason, the "
-                "grip's impulses against its limits), RAGDOLL_WEAPON_REGRIP each re-grip. REGRIP-01 (the dev call breaks a drawn weapon's grip, 1 run each): steel spear, steel staff and iron longsword held "
-                "again 0.52 s after; with 0 none within 2.5 s (spear, staff); a spear let go as dropped stays let go "
-                "both ways. 0 = off",
-                "the user's play; then the break limit itself or a real disarm (the user's call)" },
+            { "OPENMW_RAGDOLL_K2_PUNCH_MASS", SwitchKind::Tunable, SwitchArea::Weapon, "3.2,0.75,0.45", 0.0f, 8.0f,
+                "kg, low-control share, press: the mass a landed punch carries into the struck part - the fist with "
+                "the forearm and shoulder behind it (about 2.9 kg on Olympic boxers, Walilko et al. 2005), that kg "
+                "at full control (Hand-to-hand, Agility, fatigue) and the share of it at none, never less than the "
+                "fist's 1 kg; press 1 = the body riding the punch (a step in) adds to it as K2_BLOW_PRESS does for "
+                "weapons. R3 Fists 11-25 (user 11-24: hand to hand \"a 4/10\"): FIST-09 at HEAD priced every punch "
+                "at 1 kg, 5 of 9 landed punches left the dummy at tier=absorb (body dv 3.7-10 u/s) and a head punch "
+                "moved the head 110 u/s (a straight punch moves a head ~280). Trial 2 (2.6,0.7,1): absorbs 1 of 6, "
+                "flinches 3; the two punches thrown with K2_FIST_STEP's lunge rode the body press to 5.6-7.4 kg, "
+                "moved the head 840-1010 u/s and knocked the dummy down, so press is off. RAGDOLL_PUNCH_MASS per "
+                "landed punch. "
+                "kg 0 = the fist alone, as before (RagdollCore::punchCarriedMass)",
+                "FistControlTest; FIST-09's RXN2_BLOW tiers; the user's play decides" },
+            { "OPENMW_RAGDOLL_K2_REVERSE_CUT", SwitchKind::Tunable, SwitchArea::Weapon, "700,0.28,42", 0.0f, 10000.0f,
+                "speed counts/s, share, degrees: a player weapon stroke straight back through the middle from a "
+                "stance at least 60 counts out starts a snap cut from where the blade is once raw drag back reaches "
+                "max(40, share x min(r0, stanceRadius)) counts at speed or faster within degrees of straight back; "
+                "slower re-aims as before; speed 0 = off (WheelPlanner)",
+                "" },
             { "OPENMW_RAGDOLL_K2_ROOT_FIELD", SwitchKind::Experiment, SwitchArea::Root, "0,0", 0.0f, 5000.0f,
                 "from, full u/s asked: the whole-body drive - at a run the soft root's horizontal pull acts on "
                 "every part but a grounded foot by mass, like a field, instead of on the upper body that towed "
@@ -804,103 +631,21 @@ namespace RagdollCore
                 "set: the root's strength terms (RAGDOLL_K2_ROOT) for the player every 0.5 s; never changes "
                 "behaviour",
                 "" },
-            { "OPENMW_RAGDOLL_K2_SHOVE_ARMS", SwitchKind::Experiment, SwitchArea::Reaction, "1", 0.0f, 1.0f,
-                "1 = a shove throws both arms forward (user 11-12: \"make it so shoving throws the arms forward\"): "
-                "the weapon hand thrusts straight out from the shoulder (0.97 of the arm, the weapon upright before "
-                "it, the chest leaning in as for a thrust; the planner's block with its own key, WheelInput::mShove) where it stayed on the wheel, the arm "
-                "guarding beside the weapon joins (the double click's first click had raised that guard, which kept "
-                "it), and a shove with nobody in reach still throws the arms out (no lunge, no fatigue, the cooldown); "
-                "0 = only an unoccupied hand goes to a shoved chest",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_SIDE_STAIRS", SwitchKind::Experiment, SwitchArea::Legs, "1,0.3,0.05", 0.0f, 2.0f,
-                "on, swing s, pause s: side-stepping stairs - travelling more sideways than forward with a riser "
-                "within 48 u along the leading foot's way (or the feet on two treads), the gait clock stands aside "
-                "and the feet take turns: the leading foot onto the next tread, deep enough for the trailing foot "
-                "beside it, then the trailing foot there, each lifting `pause` after the other lands and swinging "
-                "`swing` (11-07: with the clock every step fix left strafing up the test stairs at ~1 fall in 4); "
-                "0 = off",
-                "the stairs cases and the user's play decide" },
-            { "OPENMW_RAGDOLL_K2_SIDE_TURN", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 3.0f,
-                "a sideways cut turns the chest this much more than its line's keys (x cos^2 of the line's "
-                "angle: a full forehand or backhand all of it, a diagonal half, a chop none), the hips leading "
-                "the same; weapons only, where K2_WEAPON runs the wheel; 0 = the keys' turn (play-6 bookmark)",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_SPEAR_GRIP", SwitchKind::Experiment, SwitchArea::Weapon, "24,80", 0.0f, 140.0f,
-                "units, point: a spear is held `units` nearer its butt than the animation holds it (at the mesh's "
-                "middle: an iron spear's point 55 u ahead of the weapon hand, a steel spear's 67), its point at "
-                "most `point` ahead of the hand and at least 28 u of butt behind it: the weapon body, its grip and "
-                "the drawn spear (getWeaponGripTurns) move through the hand toward the point; the support hand "
-                "stays 21 behind the weapon hand (user 11-12: \"is it possible that we grab the spear from lower? "
-                "like increasing the reach? that would also make it clip less into the player\"). Iron spear 23 u "
-                "(the point 78 ahead, the butt 28 behind, 51 before), steel 12.7 (80 and 58, 70 before). Off / on: "
-                "SPEAR-01's reach 92 / 116 u, THRUST-01's reach past the guard 41 / 50; POINT-01 the guard's point "
-                "73 / 95 u ahead (steel 85 / 98), the thrust's bow 6.5 / 5 (steel 5.4 / 5; uncapped, its point 91 "
-                "ahead, 10: a fail). The price is the lever: the weapon's centre is 23 u from the hand, so it "
-                "turns slower - a quick chop is cut while the spear is still winding (K2_HAFT_CHOP), and the "
-                "dragged thrust's wind-up holds the wrist 30-57 deg past its limit in 10 holds of 12 (grip 0: 2 of "
-                "6; the cut's 45-70 either way). SPEAR-01's thrust band: 8 of 16 thrusts on, 11 of 16 off (it is "
-                "bimodal; not told apart). Built with the body: a held spear takes it at its next draw. Not "
-                "looked at: a spear drawn on the back by a sheathing mod. 0 = the animation's grip",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_SPEAR_SWEEP", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "1 = the player's spear has its own left-to-right sweep: chambered low across the front, rising to "
-                "high on the right (user 11-07, 11-08: the sword's backhand feels flat on a spear); 0 = the sword's",
-                "the user's play" },
-            { "OPENMW_RAGDOLL_K2_SPEAR_THRUST", SwitchKind::Experiment, SwitchArea::Weapon, "1,0", 0.0f, 1.0f,
-                "player, npc: 1 = a spear's thrust points at the aim: the blade is turned about the hand until "
-                "its point lies on the aim's line (wheelaim pointThrust, from the wind-up's second half, at most "
-                "45 deg; the hand's path is the sword's), and with no foe on the ray the crosshair point lies "
-                "at the point's reach, not the blade's sweet spot (aimed from the chest at a point 72 u along a "
-                "ray from the eye, a spear pointed 15 deg above the view). The sword's thrust ends with the "
-                "blade 25 deg up (user 11-09 bookmarks: \"hit at the crosshair ... because my left arm was "
-                "behind my back\"; 11-12: \"way too diagonally forward ... not like a horizontal piercing "
-                "motion\"; that session's 63 thrusts: the commanded point 39 u above the crosshair's line). "
-                "THRUST-01 iron spear, off / on (2 runs each): the point ends 30 u above and 7 left of the eye's "
-                "level line / 4-5 below and 7 left; the shaft 6 / 10-11 deg off its command at the end; reach "
-                "past the guard 34 / 41 u; the point's top speed 660 / 750-780 u/s; SPEAR-01 a thrust 7.9-11 / "
-                "12.6-13.1 in 3 runs, 8.1 and 2.2 (a fail) in 2. Not fixed by it: the point still swings in "
-                "from the high chamber (its path 27 deg sideways either way) - with both hands on, the support "
-                "hand holds the shaft 62-72 deg off its command through the wind-up. Tried and not kept, 11-12 "
-                "(THRUST-01, FLOW-01, SPEAR-01): the thrust's own keys along the left flank (the point 10 u off "
-                "the line on a path 4-9 deg sideways, but the wind-up needs the weapon wrist at a right angle: "
-                "in 2 holds of 4 the hand stood 23 u off, the wrist 16-41 deg past its limit) and on the right "
-                "with the hands 12 u apart (16 u off, the low left cut's wrist 39-45 deg out); a second hand "
-                "drive on the support arm (the left-to-right cut 26 -> 14 deg a step) and its mass on the grip "
-                "spring (nothing); the haft slid through the support hand (21 u off); the support hand off the "
-                "haft through the thrust (the wind-up 4 deg off, the end 21: a thrust took 1.3). The arm is 35 "
-                "u from shoulder to grip, the hands 21 apart. 0 = the sword's thrust",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_SPEAR_THRUST_PACE", SwitchKind::Experiment, SwitchArea::Weapon, "0.1,0.14,0.3", 0.0f, 2.0f,
-                "wind-up s, cut s, return s: the player's spear or staff on the thrust line winds up, strikes and "
-                "returns in these times (/ the weapon's response; never slower than its weight's pace) and a press "
-                "chains from any stage at any skill, as the dagger's thrust does at 0.04, 0.07, 0.16 (K2_DAGGER_THRUST). "
-                "User bookmark 11-16: \"spear thrust windup should be much easier, almost like dagger (but the speed "
-                "should be slower than dagger)\"; the iron spear's weight pace is about 0.43, 0.31, 0.6. Swings on "
-                "the other lines keep the weight's pace; NPCs keep theirs. 0 = the weight's pace and chains from skill 50",
-                "the user's play decides; THRUST-01 iron spear for the point's track" },
-            { "OPENMW_RAGDOLL_K2_STAFF_AS_SPEAR", SwitchKind::Experiment, SwitchArea::Weapon, "1", 0.0f, 1.0f,
-                "1 = a staff (BluntTwoWide) is held and driven as a spear, the player's and NPCs' (user 11-16: \"for "
-                "release sake lets make it exactly the same as the spear only to have well the staff stats\"): the "
-                "spear's lower grip (K2_SPEAR_GRIP), lines, chop wind-up, guard, dragged and standing click thrust, "
-                "sweep and support hand - every `spear, staff` pair of the K2_HAFT_* switches reads its spear value. "
-                "The staff's own stay: its record's damage, speed and reach, its weight's pace and blunt blows (no "
-                "blood on the point, no lodging). Wooden staff, off / on, 1 run each (11-16): held 0 / 22.9 u nearer "
-                "its butt, the guard's tip 66.5 / 84.5 u out; THRUST-01 the dragged thrust reaches 0.4 (it did not "
-                "go in that run; the sword's thrust) / 36.0 u past the guard on its own line (4 up, 7 left), the "
-                "hand 1.0 u and the shaft 1 deg off their command; CHOP-02 the point's way down 90 / 189 u (the "
-                "iron spear's 181-185), top speed 1,924 / 2,056 u/s, the wrist within its limit both ways; FLOW-01 "
-                "passes both ways, the support hand never lost. Not run: VARIANT-01's other staffs, NPC staffs, a "
-                "duel. 0 = the staff's own grip at its middle, the sword's thrust and the old chop chamber",
-                "THRUST-01, CHOP-02 and FLOW-01 wooden staff; VARIANT-01's staffs; the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_STAIR_STRAFE", SwitchKind::Experiment, SwitchArea::Legs, "0.5,8,0.8", 0.0f, 60.0f,
-                "speed share, units, seconds: a powered body strafing (more than half its travel sideways) on "
-                "stairs - both feet planted more than `units` apart in height in the last `seconds` - moves at "
-                "`share` of its speed, the capsule and the movement clip both (11-07: strafing up the test stairs "
-                "at 90 u/s each side step climbed 2-3 treads, 69 u a step, and the body fell over a foot caught "
-                "on a riser about 1 run in 4 with every step fix); 1 or 0 = off. Alone (0.6) it still fell 6 of 24; "
-                "with K2_SIDE_STAIRS's steps (0.5) 3 of 44 against ~1 in 4 (11-07)",
-                "the stairs cases and the user's play decide" },
-            { "OPENMW_RAGDOLL_K2_STRIDE_GRIP", SwitchKind::Experiment, SwitchArea::Legs, "0", 0.0f, 1.0f,
+            { "OPENMW_RAGDOLL_K2_STABLE_CAMERA", SwitchKind::Tunable, SwitchArea::Hud, "0", 0.0f, 1.0f,
+                "1 = the player's camera rides the character, not the moving body: steps, blows, kicks and rolls no longer "
+                "shake or turn the view, real falls are followed slowly; 0 = the eye follows the body",
+                "" },
+            { "OPENMW_RAGDOLL_K2_STANCE_STEADY", SwitchKind::Tunable, SwitchArea::Weapon, "0.35", 0.0f, 5.0f,
+                "seconds: low-pass time constant on horizontal speed for the armed battle stance clip and "
+                "shoulder-turn fades, with eased allowance (0.15 s down, 0.35 s up) across stagger and hit-stun "
+                "for player and NPCs; 0 = instant speed and hard on/off as before (StanceFade)",
+                "" },
+            { "OPENMW_RAGDOLL_K2_STRAY_SHOTS", SwitchKind::Tunable, SwitchArea::Weapon, "1", 0.0f, 1.0f,
+                "1 = an arrow, bolt or thrown weapon rolls Morrowind's hit chance as it leaves: a failed roll flies past "
+                "the one aimed at, and whatever touches a body does damage. 0 = the roll on contact, as before (a failed "
+                "one touched without harm)",
+                "" },
+            { "OPENMW_RAGDOLL_K2_STRIDE_GRIP", SwitchKind::Experiment, SwitchArea::Legs, "1", 0.0f, 1.0f,
                 "the legs-lead stance force's grip cap from the planted feet's contacts only (phase 2, MOVE-01 4.5): "
                 "it took the lowest friction over both feet, so a swinging foot brushing the floor (its 0.05 grip, "
                 "friction ~0.09) capped the planted foot's push as on ice (StrideSim sprint: the push when planted "
@@ -913,170 +658,184 @@ namespace RagdollCore
                 "held by the no-cross guard, and the lead foot's late 89 u step dragged while the pelvis fell to "
                 "31-42); 0 = off",
                 "phase 2: A/B in the game, then the user's play" },
-            { "OPENMW_RAGDOLL_K2_STRIDE_SIDE_RISE", SwitchKind::Experiment, SwitchArea::Legs, "20,0.5,0.3", 0.0f, 100.0f,
-                "units, sideways share, lock: a sideways step climbs or descends a tread at a time - travelling more "
-                "sideways than `share`, a landing more than `units` above or below the other foot's ground comes "
-                "back toward it (the whole foot on its tread), never closer than the feet's gap (11-07 trace, "
-                "strafing up stairs: the lead foot aimed 33-48 u up, its swing goal at the hip's height; the toe "
-                "caught the riser, it landed 25-52 u short and the body fell over it); from `lock` of its phase "
-                "a sideways swing keeps its tread (the last re-aim moved a landing a tread on, 33 u and a riser, "
-                "and it landed 32 u short; 0 = no lock); 0 = off",
-                "the stairs cases and the user's play decide" },
-            { "OPENMW_RAGDOLL_K2_STRIDE_SWING", SwitchKind::Experiment, SwitchArea::Legs, "0", 0.0f, 1.5f,
+            { "OPENMW_RAGDOLL_K2_STRIDE_SWING", SwitchKind::Experiment, SwitchArea::Legs, "0.92", 0.0f, 1.5f,
                 "share of the leg's length: Stride's swing (phase 2, MOVE-01 4.4) - the walking swing spring "
                 "(PGC's, OPENMW_RAGDOLL_PGC third knob) pulls each foot to a landing held inside that share of the "
                 "leg's reach from the hip where the hip will be at touchdown (StrideSim 11-06: pulled past its "
                 "reach a strafing foot hung at full stretch and the stance knee buckled); 0 = the spring unclamped",
                 "phase 2: A/B in the game, then the user's play" },
-            { "OPENMW_RAGDOLL_K2_STRIDE_TURN", SwitchKind::Experiment, SwitchArea::Legs, "10,0.12", 0.0f, 60.0f,
-                "units, seconds: Stride's turn (phase 2, MOVE-01 4.7) - a swing whose landing the no-cross guard "
-                "holds back by more than `units` while the travel runs over 45 deg off the swing's own direction "
-                "(a walk turned into a strafe) lands within `seconds`, so the foot on the side of travel steps next. "
-                "StrideSim 11-06: the forward step in flight when a walk turned into a strafe ran its whole swing "
-                "while the body coasted past the other foot (strafe sags 9 -> 3 of 20). Game, PLAY-01 unarmed "
-                "course strafe x3 each: strafe-left pelvis median 62/51/51 -> 64/62/57, the root's sideways pull "
-                "0.17-0.36 -> 0.07-0.14; the full course's walking measures unchanged; DUEL-W01 passes. 0 = off",
-                "phase 2: the user's play (play-2026-11-06-6)" },
-            { "OPENMW_RAGDOLL_K2_TAP_PARRY_AIM", SwitchKind::Experiment, SwitchArea::Weapon, "1,60", 0.0f, 150.0f,
-                "on, flick counts. 1 = a tapped parry's zone takes the mouse until its window ends (0.35 s from the "
-                "press), not only while the button is down, and the view does not turn meanwhile (user 11-10: \"tap "
-                "ONCE! + direction - parry\"); 0 = the zone follows the mouse only while the button is held. Flick "
-                "counts: in a press's first 0.35 s this much mouse travel picks a zone, where the guard asks 150 "
-                "(user 11-12: \"tolerance zones\"; of 33 single parry taps on 11-11/12, 21 stayed under 150 in the "
-                "window, 12 under 60); a held guard's first 0.35 s reads the same way; 0 or 150 = the guard's 150",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_THRUST_KEEP", SwitchKind::Experiment, SwitchArea::Weapon, "1.05", 0.0f, 1.6f,
-                "radians: the player's spear or staff wound up on the thrust line thrusts for any stroke within this "
-                "of straight ahead (user 11-06: \"a thrust wind-up that stays a thrust\"; a push over 22.5 deg off "
-                "straight became a shaft swing, 2-3 of 13 thrust wind-ups in the 18:19 session), where K2_WEAPON runs "
-                "the wheel; 0 = the stroke's own line",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_THRUST_PLANT", SwitchKind::Experiment, SwitchArea::Legs, "1", 0.0f, 1.0f,
-                "1 = a standing thrust keeps its feet (user bookmark 11-16: \"when I thrust and it moves the player "
-                "slightly forward it tries to do a front step ... thrusting would have the character planted\"): the "
-                "thrust's own shift of the body (HSC_THRUST_LUNGE) is taken out of the body's place and speed before "
-                "Footfall's standing rules (still clock, capture point, spot step) and the standing catch judge a "
-                "step; a shove, a sag or the keys step as before. PLANT-01 (six standing thrusts, feet that left "
-                "their place by 12 u; 2 runs off, 4 on): the longsword (middle button) 6 of 6 thrusts off, 0 of 24 "
-                "on; the spear (a click) 2 of 6 off, 0 of 24 on; step commands logged per six thrusts 10-11 and 6-7 off, 0 on (the "
-                "standing catch went first, a 15-40 u step forward and one back); the pelvis still goes 7-9 u forward "
-                "and the reach is the same (26, 36 u). SPEAR-01 x3 each: all 24 thrusts land on and off, 8 on / 3 off "
-                "of them paid 12-14 instead of 21-26 (six of the eight in one run; not settled); 0 = the lunge reads "
-                "as the body leaving its stance",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_TIP_SIDE", SwitchKind::Experiment, SwitchArea::Weapon, "0.2", 0.0f, 1.0f,
-                "share: a weapon whose mesh centre lies within this share of its half length from the grip (a spear "
-                "or staff held at its middle) points its tip along the hand frame's + long axis, Morrowind's weapon "
-                "convention (weaponalignment weaponTipSign), instead of toward the centre's side: the steel spear "
-                "(centre 1.3 below the grip of a 68.8 half length) held its butt forward (user bookmark 11-06: \"the "
-                "spear is pointing downwards\", the support arm wrecked); 0 = the centre's side",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_TURN_STEP", SwitchKind::Experiment, SwitchArea::Legs, "14,0.3,0.3", 0.0f, 20.0f,
-                "lift units, window s, least swing s: the turn step (user bookmark 11-16 21:11: \"the ragdoll legs "
-                "drag ... they just slide to catch up to the chest\"). For `window` after the command (over 30 u/s) "
-                "points more than 30 deg off where it pointed 0.1 s before, or leaves rest, under 300 u/s: a gait "
-                "swing that starts lifts at least a `lift`-high arc and lasts at least `least`, a swing in its first "
-                "half takes the arc too, and K2_STRIDE_TURN may not cut a swing shorter than `least` in all. The "
-                "11-16 duel (2,144 swings): within 0.6 s of a change a swing lasted 0.39 s and lifted 7.0 of 11.8 u, "
-                "21% stayed under 3 u (sideways 3.3 of 7.9, 47%); steady 0.58 s, 34 of 41 u, 2% - the swing clock "
-                "runs on time alone and the leg follows its goal 0.1 s late. PLAY-01 duel footwork (a key change "
-                "every 0.15-0.35 s) x3 each way at 14,0.3,0.3: change swings under 3 u 34-39% -> 13-17% unarmed, "
-                "19-48% -> 0-4% warhammer, sideways 29-50% -> 0%; crossed feet 0-0.3% -> 0-3.9% of moving steps, the "
-                "unarmed pelvis's low 58-60 -> 50-52 u, one turn_s of 0.72 s in the six runs on; the planted foot's "
-                "creep unchanged. Lift 0 = off",
-                "the user's play decides (in the hub 11-17, EXPERIMENTAL)" },
-            { "OPENMW_RAGDOLL_K2_TWO_HAND_REACH", SwitchKind::Experiment, SwitchArea::Weapon, "0.8", 0.2f, 1.0f,
-                "the arm's share a two-handed grip reaches with when the wheel measures the step-in toward a foe "
-                "past the sweet reach (HSC_LUNGE sizes it), where K2_WEAPON runs the wheel; 1 = the whole arm (B6, "
-                "REACH-01)",
-                "phase 1: the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_TWO_HAND_TURN", SwitchKind::Experiment, SwitchArea::Weapon, "1,0", 0.0f, 2.0f,
-                "wide, close: the share of a two-hander's own inertia across its length that its blade's turn is "
-                "sized on (handdrive mTurnInertia), for a wide grip (spear, staff) and for the others. Without it "
-                "the turn's torque is sized on the weapon's mass at its centre about the wrist: a steel spear is "
-                "gripped 1.3 u from its centre, so almost none was asked (user 11-09: the spear \"feels kinda "
-                "bad\"; that session's spear pointed 65 deg off its plan in the sweep's wind-up, FLOW-01 steel "
-                "spear 30-37 deg p50 against the claymore's 13). FLOW-01 off / on, the blade off its plan p50 and "
-                "p90, deg: steel spear 30-37 and 88-94 / 19-21 and 37-62 (3 runs on), iron spear 35 and 79 / 22 "
-                "and 36, wooden staff 37 and 120 / 19-20 and 58-68; the steel spear's cuts in deg a step, backhand "
-                "11-21 / 29-34, chop 13-14 / 28-32, forehand 21-28 / 36-37 (the claymore's 28-35). THRUST-01 iron "
-                "spear: the tip's peak 850 / 626-647 u/s, travel 89 / 78-82 (the off-line whip gone; to watch). "
-                "Close grips at 1, one run each: claymore 13 / 12, warhammer 20 / 17, battle axe 23 / 14 - left "
-                "at 0 until the user asks. 0 = the estimate",
-                "the user's play decides" },
-            { "OPENMW_RAGDOLL_K2_UNEVEN", SwitchKind::Experiment, SwitchArea::Root, "8,0.5,1,1,15,40", 0.0f, 90.0f,
-                "slope deg, hold s, lift, lead, sag from u, sag full u: ground counts as uneven while the slope under the body is over that "
-                "many degrees, the slope stance is up or the capsule climbs or descends over 25 u/s, and for `hold` "
-                "s after. With lift 1 the root keeps its whole weight support there at a walk (ROOT_WALK_SUPPORT's "
-                "0.6 was measured on the flat course; on a climb in the user's 11-13 session the legs' load fell "
-                "0.81 -> 0.39 body weights, lift and legs together under one, the pelvis 22-38 u under its target); "
-                "there too, as the pelvis hangs from `sag from` to `sag full` under its target the lift gets the held "
-                "strength back (a walk's budgeted strength, 0.3, scales the weight support and the upward cap as "
-                "well), the horizontal hold keeping its budget - the whole strength at once kept the pelvis up (16 u "
-                "under on steep climbs, 39 without) by carrying the body: legs' load 0.48 -> 0.25, no foot loaded on "
-                "61% of steps, the feet trailing over 30 u on 27% of a descent's steps against 13%; "
-                "with lead 1 the legs-lead push stays off there for the hold (its gate had none: 772 of 1228 "
-                "switches came within 0.3 s of the last); slope 0 = off",
-                "the slope, ramp and stairs cases and the user's play decide" },
-            { "OPENMW_RAGDOLL_K2_UPRIGHT_NOT_FALLEN", SwitchKind::Experiment, SwitchArea::Reaction, "1", 0.0f, 1.0f,
-                "1 = an upright pelvis more than the lying height (30 u) over its lower foot is never called Fallen. "
-                "The lying verdict reads the pelvis' height over the support estimate's ground, and contacts above "
-                "the feet (a weapon, another fighter) put that ground at the hips: a slowing, upright fighter went "
-                "Bracing -> Fallen, its motors off, and took 4-6 s to stand again (user bookmarks 11-16 \"why did I "
-                "fall there\", \"lets check that fall too\": both such; RAGDOLL_FALLEN_FROM_FEET 15 times in that 7 "
-                "minute session, the torso 0.97-1.0 upright, the pelvis read 0-29 u high). 0 = as before",
-                "RAGDOLL_FALLEN_FROM_FEET rows in play (none with it on); DUEL and CLASH cases" },
-            { "OPENMW_RAGDOLL_K2_WEAPON_BOX_INERTIA", SwitchKind::Experiment, SwitchArea::Weapon, "1,0.036,1", 0.0f, 1.0f,
-                "on, roll floor, hafts: 1 = a weapon's exact-mesh body (its convex hull) takes the mass properties of a solid box over its "
-                "bounds, keeping its exact collision: the hull's own inertia is lower and tilted off the long axis "
-                "(glass claymore 744/758 and a cross term -36 against 1083/1130/0) and the arm's holding springs are "
-                "sized from it (the hand's 104 Hz against 133). FLOW-01 backhand, 3-5 runs: glass 26-28 and steel "
-                "27-28 deg/step, against 16-24 and 22-26 with the hull's own (user 11-06: the glass claymore's "
-                "\"right to left just doesn't work\"; the iron claymore 17-29 -> 26-31, the longsword 23 -> 26). "
-                "Hafts (spears, staffs) 1 = them too: without the roll floor the iron spear's chop bent the wrist "
-                "21-24 deg past its limit; with it, VARIANT-01 flags 3 of 18 haft variants (borderline) against 11 "
-                "with the hull's own. "
-                "The roll floor holds the inertia about the blade at least that share of the inertia across it: "
-                "a thin blade barely resisted a roll and rang in the solver, never settling (VARIANT-01 11-07: "
-                "the dai-katanas at 30-50% of the iron claymore, the tantos' chop 75% of the dagger's; with "
-                "0.036, the iron claymore's own share, 92-98%); 0 = the hull's own",
-                "until real weapon masses (K2-WEAPON step 7)" },
-            { "OPENMW_RAGDOLL_K2_WEAPON_PACE", SwitchKind::Tunable, SwitchArea::Weapon, "1.5,1", 0.5f, 3.0f,
+            { "OPENMW_RAGDOLL_K2_SWING_FLOW", SwitchKind::Experiment, SwitchArea::Weapon, "0.58,1,92", 0.0f, 170.0f,
+                "place, straight, lead (degrees): how the player's cut hands over to the next and how far its "
+                "route may lead the blade (play 12-20, OpenMW 2026-12-20 12-28-06.mp4). Place: a held stroke "
+                "runs on into the next wind-up, or flicks away to one, once the cut's place has reached this "
+                "(all 33 hand-overs of that session were held run-ons begun 7 to 12 steps into the cut by the "
+                "mouse's travel alone; a click has waited for the place since 12-18), and a finished held cut "
+                "does not return while its route waits for the blade; 0 = by the mouse. Straight: 1 = a chain's "
+                "wind-up goes straight from where the blade is to its chamber, 0 = by the wind-up's half-way "
+                "key. Lead: with K2_ARM_LEASH on, a cut's route stands still while the real blade is more than "
+                "this behind the commanded one and the aim's plane holds until the real blade is through, so "
+                "the blade's nearest way is the route's; 0 = the leash's floor only. AIM-07 12-20 (held strokes "
+                "of 7,000 counts, the play's): with 0,0,0 each cut ended 7 steps in at u 1.35 to 1.6; with "
+                "this, 12 to 15 steps in at u 1.9, all 37 level cuts within 4 degrees of the crosshair at 60 "
+                "and at 120 fps. Place 0.78 -> 0.6 (user 12-21, \"too heavy\"): with strokes 9 steps long, 0.78 "
+                "dropped one of four and held a cut 33 steps; 0.6 cuts all four, still within 5 degrees. A stroke back while the run-on waits starts the hand-over at once; a hand-over "
+                "to the same cut's chamber still goes by the half-way key (straight, its tip went behind the "
+                "eye and 50 units under it)",
+                "the user's play decides; WheelPlannerTest" },
+            { "OPENMW_RAGDOLL_K2_SWING_WIDE", SwitchKind::Experiment, SwitchArea::Weapon, "2", 0.0f, 3.0f,
+                "the player's hand goes this much wider through a swing (play 12-20, \"arms/elbows stuck so close "
+                "to the chest\": in a level cut the hand travelled 0.45 m and the tip 2 m; a forehand's wind-up "
+                "held the hand 9 units from its own shoulder). Sideways from a point a little to the weapon's "
+                "side the hand is taken 0.6 further out on that side and 0.25 across the body at 1, half that "
+                "two-handed; in full on level cuts, none on chops and thrusts; never further from the shoulder than "
+                "the line had it or 0.95 of the arm (AIM-07 third person 12-20, the real hand's sideways travel "
+                "in a level cut, longsword right-to-left / left-to-right: 43 / 25 units at 0, 51 / 32 at 1, "
+                "56 / 38 at 2; claymore 32 / 15, 37 / 19, 41 / 23; the blade within 0.6 degrees of the crosshair "
+                "at each); 0 = the lines as written",
+                "the user's eye decides" },
+            { "OPENMW_RAGDOLL_K2_TARGET_LOCK", SwitchKind::Experiment, SwitchArea::Hud, "1", 0.0f, 1.0f,
+                "1 = A_PhysicalTarget (default V) locks onto a target, turns the view smoothly to its chest with "
+                "free-mouse look-away and flick switching, and curves side-steps around it; 0 = the key does nothing "
+                "and side-steps stay straight",
+                "beta-final: the user's verdict" },
+            { "OPENMW_RAGDOLL_K2_THREAT", SwitchKind::Experiment, SwitchArea::Ai, "1", 0.0f, 1.0f,
+                "1 = high-level skilled melee enemies (threatRank) gate attacks on balance and contact reach with "
+                "aim lead, resist glancing-blow interrupts during wind-up and cut, vary full opening wind-ups vs "
+                "quick cuts, guard repeated sides sooner, answer won parries, and go round raised guards; 0 = as before",
+                "beta-final: DUEL-T01 film and the user's play" },
+            { "OPENMW_RAGDOLL_K2_WEAPON_PACE", SwitchKind::Tunable, SwitchArea::Weapon, "2.8,1.5", 0.5f, 3.0f,
                 "player, NPCs: the weapon's response - x the attack speed (wind-up, cut and return times, the "
                 "route's speed and acceleration) and x the hand drive's spring frequencies (their caps x its "
                 "square), where K2_WEAPON runs the wheel (user 11-04: weapons \"50% more responsive\", drag "
-                "faster); 1 = play-2026-11-04-3",
+                "faster; user 12-04: +25%, 1.5 -> 1.875; user 12-15: ~1.5x faster swings, 1.875,1 -> 2.8,1.5); "
+                "1 = play-2026-11-04-3",
                 "" },
-            { "OPENMW_RAGDOLL_K2_WINDUP_RADIUS", SwitchKind::Experiment, SwitchArea::Weapon, "450", 0.0f, 1200.0f,
-                "mouse counts: the player's stance circle, every weapon (inside it a held click moves the weapon among "
-                "guards to aim; past it the wind-up commits; user 11-08: \"make the windup activation radius ... a bit "
-                "larger\", to aim a spear at a charger); 0 = the wheel's 300",
-                "the user's play" },
-            { "OPENMW_RAGDOLL_K2_WOUND_HEAL", SwitchKind::Experiment, SwitchArea::Reaction, "1,1", 0.0f, 24.0f,
-                "on, full hours: wounds heal (user 11-17: Restore Health and rest heal them, \"maintaining/repairing "
-                "the armor fixes them\", \"do not make this healing system too complicated\"; ragdollcore woundheal). "
-                "A body's wounds - the limb damage that slows an arm, the marks on skin, the stains on clothing - "
-                "follow its health: the share of the missing health that comes back (a spell, a potion, an altar, "
-                "rest) is the share of the remaining wounds that goes, the oldest marks first, none left at full "
-                "health. The marks on worn armour follow that armour's condition the same way (a hammer, a smith). "
-                "While the pool stays full, what is left (bruises from blows that cost fatigue only, a scratch on a "
-                "piece that took no wear) fades over `full hours` of game time; 0 hours = it stays. Not saved. "
-                "0 = wounds never heal (only the hub's reset cleared them). HEAL-01 (2 runs): four cuts and 40 limb "
-                "damage at 20% health, 2 and 20.0 at 60%, none at full health; three marks on a half-worn cuirass "
-                "stay through that and go at full condition",
-                "0.2: the user's play decides" },
+            // Balance V3 stage 3 (docs\ragdoll\RECOVERY-DESIGN.md S3-3), next to OPENMW_RAGDOLL_BALANCE_V3.
+            { "OPENMW_RAGDOLL_KNOCKDOWN_TIP", SwitchKind::Tunable, SwitchArea::Legs, "80", 0.0f, 400.0f,
+                "u/s: at OPENMW_RAGDOLL_BALANCE_V3>=3, a knockdown's slump (and a cannot-capture fall) adds this "
+                "speed to the spine, neck and head along the fall, so an upright body goes over along the blow "
+                "instead of crumpling onto its knees; 0 = no tip",
+                "the knockdown cells (standing-neck-front-kd) and the user's eye" },
+            { "OPENMW_RAGDOLL_MOTION_RECORD", SwitchKind::Debug, SwitchArea::Pipeline, "", 0.0f, 1.0f,
+                "a .csv path, or a folder (1 = the working folder) that gets motion_YYYYMMDD_HHMMSS.csv: every "
+                "physics step, one row per body - pelvis, head, centre of mass, both feet with their contact, "
+                "the shins, the capsule, the speed asked, the reaction state - for the movement scorecard "
+                "(docs\\ragdoll\\MOVEMENT-TARGET.html, tools\\body\\analysis\\motion_metrics.py); never "
+                "changes behaviour",
+                "" },
             { "OPENMW_RAGDOLL_NPC_BODIES", SwitchKind::Tunable, SwitchArea::Lifecycle, "10,2000", 0.0f, 8000.0f,
                 "count, radius: at most this many NPC bodies at once (the player's own not counted), given to "
                 "NPCs within the radius (units) nearest first and released past 1.75x it, the farthest first when "
                 "the count is lowered (ragdollcore npcpopulation; options page slider, live; user 11-04: raise the "
                 "old fixed 10 / 2000); 0 = no NPC bodies",
                 "" },
-            { "OPENMW_RAGDOLL_PLAYER_BLOOD", SwitchKind::Experiment, SwitchArea::Reaction, "1", 0.0f, 1.0f,
-                "a blow that takes the player's health spawns Morrowind's blood effect at the hit, as it does on "
-                "everyone else (user 11-12: \"if they hit the player blood comes out like vs an enemy\"; the "
-                "built-in hit script skips the player unless its own option, off by default, is ticked); read by "
-                "omw/combat/local.lua through openmw.kinetic's playerBleeds(); 0 = only that option decides",
+            { "OPENMW_RAGDOLL_NPC_FISTS", SwitchKind::Tunable, SwitchArea::Weapon, "1,1", 0.0f, 1.0f,
+                "jab, step (each 1 or 0): an unarmed NPC throws FIST-02's jab-cross alternation (a click after 1 s "
+                "with no punch is the left jab, the next the wheel's right punch, and so on) and lunges at a foe "
+                "out of reach as K2_FIST_STEP does for the player (up to its first value, to its chests' distance). "
+                "R3 Fists 11-25 (user 11-24: hand to hand \"a 4/10\"): unarmed NPCs threw every punch with the right "
+                "hand and never stepped in (the jab and the lunge were the player's only). RAGDOLL_FIST_JAB and "
+                "RAGDOLL_FIST_STEP name the actor. 0,0 = the player's only, as before (RagdollCore::takeJabTurn, "
+                "fistJabAllowed, fistStepAllowed)",
+                "FistControlTest; DUEL-A03's RAGDOLL_FIST_JAB lines; the user's play decides" },
+            { "OPENMW_RAGDOLL_NPC_LEG_DRIVE", SwitchKind::Experiment, SwitchArea::Legs, "0,0", 0.0f, 100.0f,
+                "friction share (g), damping (1/s): in full physical mode an NPC's leg push (the force on pelvis "
+                "and trunk toward the asked velocity, stride.cpp) uses these in place of the mode's floors 1.45 "
+                "and 20; 0 = the floors, as before. Council of 18 Dec, with OPENMW_RAGDOLL_PUSH_TAPER",
+                "the user's eye; SHIELD-03 and THREAT-01: catch steps with no blow, falls, closing in" },
+            { "OPENMW_RAGDOLL_PUSH_TAPER", SwitchKind::Experiment, SwitchArea::Legs, "24,44,0.55,0", 0.0f, 100.0f,
+                "start (u), end (u), floor (share), player (0 or 1): in full physical mode an NPC's leg push "
+                "eases off while its weight already leads its planted feet along the push, whole up to `start`, "
+                "down to `floor` of its cap from `end` (stride.cpp, recoverycontrol.cpp); player 1 = the player's "
+                "push tapers too. The default is the behaviour before the switch",
+                "the user's eye; SHIELD-03 and THREAT-01: catch steps with no blow, falls, closing in" },
+            { "OPENMW_RAGDOLL_ROLL_RUN_OUT", SwitchKind::Tunable, SwitchArea::Legs, "1,0,0.85", 0.0f, 1.0f,
+                "on, from (share of the rise), keep (share of the entry speed): a roll that comes up while its "
+                "actor asks to move runs out of it: the asked velocity counts again from `from` of the rise "
+                "(before: zero for the whole rise), the roll's end starts no flinch (before: the body "
+                "carried past its feet began one, whose posture held the asked velocity at zero for 0.7 s: "
+                "142 u/s at the end of the roll, 16 u/s 0.1 s later), and a dodge roll keeps `keep` of its "
+                "entry speed (ACRO_ROLL's keep, 0.28-0.45, for the rest). Without movement asked, as before",
+                "ROLL-01 run out: speed 0.3 s and 0.6 s after the roll's end; ROLL-01 cases: rolls ended on the feet" },
+            { "OPENMW_RAGDOLL_SHIELD_CLIPS", SwitchKind::Tunable, SwitchArea::Reaction, "1", 0.0f, 1.0f,
+                "1: a blow blocked on a shield (flinch or more, or a beaten guard) plays a shield clip on the "
+                "trunk by its line and force: shieldheldhigh/mid/low, shieldbracemid/high/left/right, "
+                "shieldbeaten (RAGDOLL_SHIELD_CLIP); 0 = before (blocked blows played no clip but shieldblockhit "
+                "under a raised guard)",
+                "the user's eye (12-17: 'make animations with kimodo for getting hit in the shield')" },
+            { "OPENMW_RAGDOLL_SHOULDER_STEP_TRACE", SwitchKind::Debug, SwitchArea::Reaction, "", 0.0f, 1.0f,
+                "set: each fixed step, each shoulder's swing at loop start, after the arm layer, before and after "
+                "Jolt's step and as integrated (RAGDOLL_SHOULDER_STEP); a 150-step ring printed when an arm sticks "
+                "at its cone; never changes behaviour",
+                "" },
+            { "OPENMW_RAGDOLL_SOFT_ROOT_ARM_FORCE_TO_CHEST", SwitchKind::Tunable, SwitchArea::Reaction, "1", 0.0f, 1.0f,
+                "1: the arms', weapon's and shield's share of the soft-root (balance) force acts on the chest; "
+                "on the arms it is an upward field that lifts a hanging arm to its cone edge (\"T\" arms); 0 = as today",
+                "round 4 shoulder: stuck arm samples over three Seyda Neen fights each" },
+            // Magic on the body (docs/ragdoll/MAGIC-DESIGN.md, agreed 11-25:
+            // before, a fireball cost health and moved nothing; a bolt left
+            // the chest; a blow never stopped a cast). spellblow.hpp.
+            { "OPENMW_RAGDOLL_SPELL_AI", SwitchKind::Experiment, SwitchArea::Reaction, "1", 0.0f, 1.0f,
+                "1 = powered NPC ranged spellcasters keep casting distance (~260-420 u), backpedal cleanly when "
+                "rushed by a melee foe (escaping laterally when backed into a wall/cliff), and weave smoothly "
+                "between casts instead of standing frozen like turrets; 0 = vanilla ranged combat movement",
+                "the user's play decides; SpellBlowTest" },
+            { "OPENMW_RAGDOLL_SPELL_BLOW", SwitchKind::Tunable, SwitchArea::Reaction, "1200,30000", 0.0f, 50000.0f,
+                "speed per point, most speed: a harmful spell that lands is a blow (kind magic) whose approach speed "
+                "(u/s, 1 kg) is the landed magnitude x its family's share x this; capped by family (fire and frost a "
+                "stagger, shock and harm a flinch); an area burst falls off to its edge (RAGDOLL_SPELL_BLOW); "
+                "0 = a spell moves nothing (before)",
+                "the user's play decides (MAGIC-DESIGN.md section 5, question 1)" },
+            { "OPENMW_RAGDOLL_SPELL_BLOW_GIVE", SwitchKind::Tunable, SwitchArea::Reaction, "220,60", 0.0f, 1000.0f,
+                "shock, frost: the whole-body give a landed spell adds, as a part speed change (u/s) - shock slackens "
+                "the body for a moment, frost a little; 0 = none",
                 "the user's play decides" },
+            { "OPENMW_RAGDOLL_SPELL_BLOW_SHARE", SwitchKind::Tunable, SwitchArea::Reaction, "1,0.5,0.15,0.08", 0.0f,
+                4.0f, "fire, frost, shock, harm (damage/drain/absorb health, poison): each family's share of "
+                "SPELL_BLOW's push",
+                "the user's play decides" },
+            { "OPENMW_RAGDOLL_SPELL_DOWN", SwitchKind::Tunable, SwitchArea::Reaction, "1", 0.0f, 1.0f,
+                "1 = a falling, lying or rising body cannot start a cast (the player too; NPCs already could not); "
+                "0 = as before",
+                "the user's play decides (question 2)" },
+            { "OPENMW_RAGDOLL_SPELL_HAND", SwitchKind::Tunable, SwitchArea::Reaction, "1", 0.0f, 90.0f,
+                "aim gain, arm length u, most throw deg, dead band u: a bolt leaves the casting hand (the one further along the "
+                "aim) toward the point under the view, and the hand's error from its pose beyond the dead band (30 u: "
+                "an unhit hand trails its cast pose by 20-24 u) throws the aim as an arm "
+                "turned at the shoulder (RAGDOLL_SPELL_LAUNCH); 0 = the bolt leaves the chest (before)",
+                "the user's play decides" },
+            { "OPENMW_RAGDOLL_SPELL_SHIELD", SwitchKind::Tunable, SwitchArea::Reaction, "1", 0.0f, 200.0f,
+                "on, shield radius u, look back u: a bolt whose last stretch of flight passed a guarding body's "
+                "shield bursts on it - the push goes into the shield arm, at most a flinch; Morrowind's effects "
+                "still apply in full; 0 = as before",
+                "the user's play decides (question 3)" },
+            { "OPENMW_RAGDOLL_SPELL_SPOIL", SwitchKind::Tunable, SwitchArea::Reaction, "2", 0.0f, 10.0f,
+                "balance severity (1 = one step): a blow at least this hard, or a fall, during a cast's wind-up "
+                "spoils it; the magicka spent at the click is lost (RAGDOLL_SPELL_SPOILED); 0 = a blow never stops a "
+                "cast (before)",
+                "the user's play decides (question 2)" },
+            { "OPENMW_RAGDOLL_SPELL_TOUCH", SwitchKind::Tunable, SwitchArea::Reaction, "36", 0.0f, 100.0f,
+                "reach u: a touch spell lands on an actor only if a palm is within this of its body at the release; "
+                "a miss bursts an area touch spell at the palm (RAGDOLL_SPELL_TOUCH); 0 = Morrowind's reach check "
+                "(before)",
+                "the user's play decides (question 4)" },
+            { "OPENMW_RAGDOLL_TARGET_LOCK_STRENGTH", SwitchKind::Tunable, SwitchArea::Hud, "1.5", 0.5f, 3.0f,
+                "how hard the target lock (OPENMW_RAGDOLL_K2_TARGET_LOCK) holds the view: the view turns to the "
+                "target this much faster (spring 12 and 7 rad/s, caps 400 and 180 deg/s, times it), the mouse "
+                "looks away this much less far (25 and 20 deg, over it) and the view comes back this much sooner "
+                "(0.35 s, over it). 1 = the lock as it was before 12-18",
+                "the user's verdict (12-18: 'make the lockon like 50% stronger')" },
+            { "OPENMW_RAGDOLL_TELEMETRY", SwitchKind::Debug, SwitchArea::Pipeline, "0", 0.0f, 1.0f,
+                "1 = verbose periodic physics telemetry tickers (BAL3 tick/change, CAPSULE4 routine, LEGS6, "
+                "SWING_VOICE non-whoosh, BUILD_WATCH); 0 = Release 1.0 quiet mode keeping all discrete combat, "
+                "fall, and video-review events",
+                "" },
+            { "OPENMW_RAGDOLL_TEST_BAUMGARTE", SwitchKind::Debug, SwitchArea::Reaction, "", 0.0f, 1.0f,
+                "test only (round 4 shoulder): Jolt's position-correction fraction, all constraints; unset = 0.2",
+                "" },
+            { "OPENMW_RAGDOLL_TEST_CLAVICLE_LOCK", SwitchKind::Debug, SwitchArea::Reaction, "0", 0.0f, 1.0f,
+                "test only (round 4 shoulder): 1 = both clavicle joints locked (cone and twist 0); 0 = as today",
+                "" },
         };
 
         bool parseField(std::string_view text, float& value)

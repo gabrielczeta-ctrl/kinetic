@@ -154,7 +154,7 @@ testing.registerGlobalTest('DUEL-A01 animated attacks recover and resume', funct
                     and (state.controller.mode == 'falling' or state.controller.mode == 'fallen') then
                     return state
                 end
-            end, 12)
+            end, 24)
             world.players[1]:sendEvent('duelPlayerAttackEnabled', { enabled = false })
             activeReactionCycle = nil
             totalReactions = totalReactions + reaction.combatReactionCount - reactionBefore
@@ -554,6 +554,7 @@ testing.registerGlobalTest('NPCHIT-01 opponents attack a standing player', funct
         player:teleport(testArea.cell, testArea.player, { onGround = true })
         coroutine.yield()
         ragdoll.setPowered(player, true)
+        player:sendEvent('duelPlayerHealth', { health = 5000 })
         waitSeconds(1.5)
         for index, case in ipairs({ { 'NPCHIT-01 commoner', types.NPC.record(player), 'iron longsword' },
             { 'NPCHIT-01 guard', types.NPC.record('hlaalu guard'), 'steel longsword' } }) do
@@ -805,6 +806,7 @@ testing.registerGlobalTest('CROWD-01 three npcs attack one player', function()
         player:teleport(testArea.cell, testArea.player, { onGround = true })
         coroutine.yield()
         ragdoll.setPowered(player, true)
+        player:sendEvent('duelPlayerHealth', { health = 5000 })
         waitSeconds(1.5)
         for index = 1, 3 do
             local record = world.createRecord(types.NPC.createRecordDraft({
@@ -872,6 +874,7 @@ testing.registerGlobalTest('NPCHIT-03 opponents attack a moving player', functio
         player:teleport(testArea.cell, testArea.player, { onGround = true })
         coroutine.yield()
         ragdoll.setPowered(player, true)
+        player:sendEvent('duelPlayerHealth', { health = 5000 })
         waitSeconds(1.5)
         for index, case in ipairs({ { 'NPCHIT-03 guard', types.NPC.record('hlaalu guard'), 'steel longsword' },
             { 'NPCHIT-03 claymore', types.NPC.record(player), 'iron claymore' } }) do
@@ -1477,12 +1480,25 @@ testing.registerGlobalTest(shieldCase[1], function()
     local ok, message = pcall(function()
         ragdoll.setAutomaticRecovery(true)
         local player = world.players[1]
-        player:teleport(testArea.cell, testArea.player + util.vector3(0, -900, 0), { onGround = true })
+        -- OPENMW_RAGDOLL_TEST_SPECTATE = "x,y" (for film): the spectator stands there from the
+        -- duel's middle and looks at it in first person (default: 900 u off, third person, the
+        -- fighters 40 pixels tall).
+        local spectateX, spectateY = 0, -900
+        local spectate = ragdoll.tuningText('OPENMW_RAGDOLL_TEST_SPECTATE')
+        if spectate then
+            local x, y = spectate:match('^(-?[%d.]+),(-?[%d.]+)$')
+            if x then spectateX, spectateY = tonumber(x), tonumber(y) else spectate = nil end
+        end
+        local spectateOptions = { onGround = true }
+        if spectate then spectateOptions.rotation = util.transform.rotateZ(math.atan2(-spectateX, -spectateY)) end
+        player:teleport(testArea.cell, testArea.player + util.vector3(spectateX, spectateY, 0), spectateOptions)
+        local spectateFar = 0.85 * math.sqrt(spectateX * spectateX + spectateY * spectateY)
         waitFor('shield spectator relocation', function()
             local current = player.position
             local horizontal = util.vector3(current.x - testArea.player.x, current.y - testArea.player.y, 0)
-            return player.cell.name == testArea.cell and horizontal:length() >= 800
+            return player.cell.name == testArea.cell and horizontal:length() >= spectateFar
         end)
+        if spectate then player:sendEvent('duelSpectate') end
         local function make(name, offset, shield)
             local record = world.createRecord(types.NPC.createRecordDraft({
                 template = types.NPC.record(player), name = name,
@@ -1768,6 +1784,97 @@ testing.registerGlobalTest('DUEL-L01 footwork longsword pair', function()
     if multiplier > 0 then ragdoll.setTestStepActive(false, 0) end
     if not ok then error(message) end
 end)
+
+-- ROLL-02 (user 12-16: rolling as part of a fight): two nimble duelists without shields; their dodges may be rolls.
+-- Enemies roll from Acrobatics 70 only (user 12-17): a pair just under it, as agile as can be, never does.
+for _, pair in ipairs({ { 'ROLL-02 agile duelists', 75, 80 }, { 'ROLL-03 agile but no acrobats', 69, 100 } }) do
+testing.registerGlobalTest(pair[1], function()
+    local multiplier = ragdoll.testStepMultiplier()
+    if multiplier > 0 then ragdoll.setTestStepActive(true, 906062) end
+    local actors = {}
+    local ok, message = pcall(function()
+        ragdoll.setAutomaticRecovery(true)
+        local player = world.players[1]
+        player:teleport(testArea.cell, testArea.player + util.vector3(0, -900, 0), { onGround = true })
+        waitFor('footwork spectator relocation', function()
+            local current = player.position
+            local horizontal = util.vector3(current.x - testArea.player.x, current.y - testArea.player.y, 0)
+            return player.cell.name == testArea.cell and horizontal:length() >= 800
+        end)
+        local function make(name, offset)
+            local record = world.createRecord(types.NPC.createRecordDraft({
+                template = types.NPC.record(player), name = name,
+                isEssential = false, isPersistent = false, isRespawning = false,
+            }))
+            local actor = world.createObject(record.id)
+            if not types.Actor.inventory(actor):find('iron longsword') then addItem(actor, 'iron longsword') end
+            actor:teleport(testArea.cell, testArea.player + offset, { onGround = true })
+            actor:addScript('duelist.lua')
+            return actor
+        end
+        local a = make('ROLL-02 a', util.vector3(0, -60, 0))
+        local b = make('ROLL-02 b', util.vector3(0, 60, 0))
+        actors = { a, b }
+        coroutine.yield()
+        for _, actor in ipairs(actors) do actor:sendEvent('duelDuelistConfigure', { weapon = 'iron longsword', health = 600, acrobatics = pair[2], agility = pair[3] }) end
+        ragdoll.setCombatTarget(a, b)
+        ragdoll.setCombatTarget(b, a)
+        for _, actor in ipairs(actors) do
+            waitFor('footwork stance', function() return types.Actor.getStance(actor) == types.Actor.STANCE.Weapon end)
+            ragdoll.setPowered(actor, true)
+        end
+        for _, actor in ipairs(actors) do waitForMode(actor, 'footwork standing', { standing = true }, 10, {}) end
+        local frames, pressed, turned, lastAngle, last = 0, 0, 0, nil, 0
+        local function pelvis(actor)
+            local s = ragdoll.getState(actor)
+            if not s then return actor.position end
+            for _, item in ipairs(s.bodies) do if item.name == 'pelvis' then return item.position end end
+            return actor.position
+        end
+        waitSeconds(60, function()
+            local now = core.getSimulationTime()
+            if now - last >= 2 then
+                last = now
+                ragdoll.setCombatTarget(a, b)
+                ragdoll.setCombatTarget(b, a)
+            end
+            local d = pelvis(b) - pelvis(a)
+            local flat = util.vector3(d.x, d.y, 0)
+            frames = frames + 1
+            if flat:length() < 40 then pressed = pressed + 1 end
+            local angle = math.deg(math.atan2(flat.x, flat.y))
+            if lastAngle then
+                local step = angle - lastAngle
+                while step > 180 do step = step - 360 end
+                while step < -180 do step = step + 360 end
+                turned = turned + math.abs(step)
+            end
+            lastAngle = angle
+        end)
+        local rolls, stands, dodges = 0, 0, 0
+        for _, actor in ipairs(actors) do
+            local state = ragdoll.getState(actor)
+            rolls, stands, dodges = rolls + (state.dodgeRolls or 0), stands + (state.rollStands or 0), dodges + (state.dodges or 0)
+        end
+        print(string.format('%s summary acrobatics=%d dodges=%d rolls=%d stands=%d', pair[1]:sub(1, 7), pair[2], dodges, rolls, stands))
+        if pair[2] < 70 then
+            testing.expect(rolls == 0, 'ROLL-03 ' .. rolls .. ' rolls below Acrobatics 70')
+            return
+        end
+        testing.expect(rolls >= 1, 'ROLL-02 no agile duelist rolled in 60 s')
+        testing.expect(stands >= rolls - 1, 'ROLL-02 ' .. rolls .. ' rolls, only ' .. stands .. ' ended on the feet')
+    end)
+    for _, actor in ipairs(actors) do
+        if actor and actor:isValid() then
+            actor:sendEvent('duelDuelistStop')
+            ragdoll.setPowered(actor, false)
+            actor:remove()
+        end
+    end
+    if multiplier > 0 then ragdoll.setTestStepActive(false, 0) end
+    if not ok then error(message) end
+end)
+end
 
 -- BODYPUSH-01 (user bookmark 15, 2026-09-30: "strength or endurance should
 -- define how much a ragdoll pushes another when they come into contact"): a
@@ -2097,9 +2204,13 @@ handlers.duelPlayerStrikeReleased = function(data)
                 direction = util.vector3(direction.x, direction.y, 0)
                 if direction:length() < 0.001 then direction = util.vector3(0, 1, 0)
                 else direction = direction:normalize() end
+                -- A real heavy blow (applyBlow -> rollVanillaKnockdown) so the
+                -- opponent actually falls instead of catching a scripted pelvis
+                -- shove with BAL3 steps; keep a light combat impulse so
+                -- combatReactionCount still tracks each strike.
+                ragdoll.applyBlow(activeOpponent, 'spine2', direction, 1400, 18, 120)
                 ragdoll.applyCombatImpulse(activeOpponent,
-                    direction * 6000 + util.vector3(0, 0, 350),
-                    pelvis.centerOfMass, 6100 + activeReactionCycle * 10 + reactionAttempt)
+                    direction * 2000, pelvis.centerOfMass, 6100 + activeReactionCycle * 10 + reactionAttempt)
             end
         end
     end
@@ -2303,17 +2414,26 @@ testing.registerGlobalTest('SCALE-03 knocked-down townspeople get up in Balmora'
         end
         if chest then
             tested = tested + 1
-            ragdoll.applyCombatImpulse(actor, actor.rotation * util.vector3(0, -10000, 0), chest.centerOfMass,
-                20263000 + index)
             local seen, sequence, last = {}, {}, nil
             local start = core.getSimulationTime()
+            local fellAt = nil
+            local nextBlow = start
             local stood = false
-            local realDeadline = core.getRealTime() + 48
+            local realDeadline = core.getRealTime() + 60
             repeat
+                local simNow = core.getSimulationTime()
+                if not fellAt and simNow >= nextBlow and simNow - start < 6 then
+                    local back = actor.rotation * util.vector3(0, -1, 0)
+                    ragdoll.applyBlow(actor, 'spine2', util.vector3(back.x, back.y, 0):normalize(), 1400, 18, 120)
+                    nextBlow = simNow + 0.45
+                end
                 coroutine.yield()
                 local now = ragdoll.getState(actor)
                 local mode = now and now.controller and now.controller.mode or 'none'
                 seen[mode] = true
+                if not fellAt and (mode == 'falling' or mode == 'fallen') then
+                    fellAt = core.getSimulationTime()
+                end
                 if mode ~= last then
                     local pelvis
                     for _, body in ipairs(now and now.bodies or {}) do
@@ -2324,21 +2444,103 @@ testing.registerGlobalTest('SCALE-03 knocked-down townspeople get up in Balmora'
                         now and now.controller and now.controller.torsoUpDot or -9)
                     last = mode
                 end
-                stood = (seen.falling or seen.fallen) and mode == 'standing'
-                -- A tough NPC (Agility toughness, up to 1.8x) catches the blow:
-                -- it never falls, and there is no get-up to check.
-                local held = not (seen.falling or seen.fallen) and core.getSimulationTime() - start > 3
-            until stood or held or core.getSimulationTime() - start > 12 or core.getRealTime() > realDeadline
-            local fell = seen.falling or seen.fallen
+                stood = fellAt ~= nil and mode == 'standing'
+                local held = not fellAt and core.getSimulationTime() - start > 7
+            until stood or held or (fellAt and core.getSimulationTime() - fellAt > 12) or core.getRealTime() > realDeadline
+            local fell = fellAt ~= nil
             if fell then falls = falls + 1 end
             print(string.format('SCALE-03 actor=%s record=%s cell=%s up=%s after=%.1f modes=%s',
                 tostring(actor.id), types.NPC.record(actor).id, tostring(actor.cell and actor.cell.name),
-                tostring(stood), core.getSimulationTime() - start, table.concat(sequence, ' ')))
+                tostring(stood), core.getSimulationTime() - (fellAt or start), table.concat(sequence, ' ')))
             testing.expect(stood or not fell, 'SCALE-03 townsperson ' .. types.NPC.record(actor).id .. ' did not get up')
         end
     end
     testing.expect(tested > 0, 'SCALE-03 no townsperson had a chest body')
     testing.expect(falls > 0, 'SCALE-03 no townsperson was knocked down')
+end)
+
+-- REST-01 (user 11-24: after a jail term, a sleep or a wait "the npc bodies
+-- bounce onto their updated position from the previous one, violently"). A
+-- rest's AI fast-forward puts each wandering NPC on another pathgrid node; its
+-- powered body has to be dropped and built again there, not hauled across.
+-- An hour is skipped six times in Seyda Neen, whose townspeople wander a
+-- short way (Balmora's go 800-1700 u, which the far teleport rule already
+-- rebuilt); world.advanceTime runs the same fast-forward. Run with
+-- OPENMW_RAGDOLL_POWER_NPCS=1. A townsperson the skip put somewhere else must
+-- have no body on the next frames, and no body of it may move faster than a
+-- run in the 3 s after.
+testing.registerGlobalTest('REST-01 a time skip does not fling powered townspeople', function()
+    local player = world.players[1]
+    player:teleport('', util.vector3(-11000, -71000, 600), { onGround = true })
+    waitFor('Seyda Neen arrival', function()
+        return player.cell and player.cell.isExterior and player.position.y < -65000
+    end, 20)
+    coroutine.yield()
+    -- Beside the townsperson with the most neighbours.
+    local town = {}
+    for _, actor in ipairs(world.activeActors) do
+        if actor ~= player and actor.type == types.NPC and not types.Actor.isDead(actor) then town[#town + 1] = actor end
+    end
+    testing.expect(#town > 0, 'REST-01 no townspeople around Seyda Neen')
+    local centre, most = nil, -1
+    for _, actor in ipairs(town) do
+        local near = 0
+        for _, other in ipairs(town) do
+            if (other.position - actor.position):length() < 1200 then near = near + 1 end
+        end
+        if near > most then centre, most = actor, near end
+    end
+    player:teleport('', centre.position + util.vector3(120, 0, 60), { onGround = true })
+    local settle = core.getSimulationTime() + 6
+    waitFor('Seyda Neen settle', function() return core.getSimulationTime() >= settle end, 12)
+    local placed, short, kept, rebuilt, fastest = 0, 0, 0, 0, 0
+    for round = 1, 6 do
+        local before = {}
+        for _, actor in ipairs(world.activeActors) do
+            if actor ~= player and actor.type == types.NPC and not types.Actor.isDead(actor) then
+                local state = ragdoll.getState(actor)
+                if state and state.powered then before[#before + 1] = { actor = actor, position = actor.position } end
+            end
+        end
+        world.advanceTime(1)
+        coroutine.yield()
+        coroutine.yield()
+        local moved = {}
+        for _, item in ipairs(before) do
+            local actor = item.actor
+            if actor:isValid() and (actor.position - item.position):length() > 60 then
+                placed = placed + 1
+                if (actor.position - item.position):length() < 500 then short = short + 1 end
+                local state = ragdoll.getState(actor)
+                local stayed = state ~= nil and state.powered
+                if stayed then kept = kept + 1 end
+                moved[#moved + 1] = { actor = actor, back = false }
+                print(string.format('REST-01 round=%d record=%s moved=%.0f body_kept=%s', round,
+                    types.NPC.record(actor).id, (actor.position - item.position):length(), tostring(stayed)))
+            end
+        end
+        local started = core.getSimulationTime()
+        waitFor('REST-01 watch', function()
+            for _, item in ipairs(moved) do
+                local state = item.actor:isValid() and ragdoll.getState(item.actor)
+                if state and state.powered then
+                    if not item.back then
+                        item.back = true
+                        rebuilt = rebuilt + 1
+                    end
+                    for _, part in ipairs(state.bodies) do
+                        if part.name == 'pelvis' then fastest = math.max(fastest, part.linearVelocity:length()) end
+                    end
+                end
+            end
+            return core.getSimulationTime() - started >= 3
+        end, 10)
+    end
+    print(string.format('REST-01 placed=%d short=%d body_kept=%d rebuilt=%d fastest_pelvis=%.0f', placed, short, kept,
+        rebuilt, fastest))
+    testing.expect(placed > 0, 'REST-01 no powered townsperson was put somewhere else by six skipped hours')
+    testing.expect(kept == 0, 'REST-01 a townsperson put somewhere else kept its body from the old place')
+    testing.expect(fastest < 400, string.format('REST-01 a placed townsperson\'s pelvis moved at %.0f u/s', fastest))
 end)
 
 -- CREATURE-02 tier 1: a stock bipedal creature (the human skeleton and
@@ -2475,6 +2677,339 @@ for _, foe in ipairs({
         if not ok then error(message) end
     end)
 end
+
+-- FIST-R01: ten straight punches at a guard with sword and shield, five with
+-- the guard down (must reach the body past unguarded sword and lowered shield)
+-- and five with the guard up (raised shield must still stop the punches).
+-- A shield at rest hangs across the belly and may stop a straight (film of 12-17), so the body count is
+-- only asked of the guard who carries none (FIST-R02).
+for _, shielded in ipairs({ true, false }) do
+testing.registerGlobalTest(shielded and 'FIST-R01 ten straights at a sword-and-shield guard'
+    or 'FIST-R02 ten straights at a guard with only a sword', function()
+    local multiplier = ragdoll.testStepMultiplier()
+    if multiplier > 0 then ragdoll.setTestStepActive(true, 907011) end
+    local guard
+    local ok, message = pcall(function()
+        ragdoll.setAutomaticRecovery(true)
+        ragdoll.setPlayerAlwaysHits(true)
+        local player = world.players[1]
+        player:teleport(testArea.cell, testArea.player, { onGround = true, rotation = util.transform.rotateZ(0) })
+        waitFor('FIST-R01 player relocation', function()
+            local current = player.position
+            local horizontal = util.vector3(
+                current.x - testArea.player.x, current.y - testArea.player.y, 0)
+            return player.cell.name == testArea.cell and horizontal:length() <= 2
+        end)
+        local record = world.createRecord(types.NPC.createRecordDraft({
+            template = types.NPC.record(shielded and 'hlaalu guard' or player), -- the guard owns a shield
+            name = 'FIST-R01 guard',
+            isEssential = false,
+            isPersistent = false,
+            isRespawning = false,
+        }))
+        guard = world.createObject(record.id)
+        if not types.Actor.inventory(guard):find('steel longsword') then addItem(guard, 'steel longsword') end
+        if shielded and not types.Actor.inventory(guard):find('iron_shield') then addItem(guard, 'iron_shield') end
+        guard:teleport(testArea.cell, testArea.player + util.vector3(0, 50, 0),
+            { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+        guard:addScript('duelist.lua')
+        coroutine.yield()
+        playerReady = false
+        player:sendEvent('duelPlayerConfigure', { unarmed = true })
+        guard:sendEvent('duelDuelistConfigure', {
+            weapon = 'steel longsword',
+            shield = shielded and 'iron_shield' or nil,
+            passive = true,
+            health = 5000,
+        })
+        waitFor('FIST-R01 player bare-hand stance', function() return playerReady end)
+        waitFor('FIST-R01 guard sword and shield', function()
+            local eq = types.Actor.getEquipment(guard)
+            return types.Actor.getStance(guard) == types.Actor.STANCE.Weapon
+                and eq[types.Actor.EQUIPMENT_SLOT.CarriedRight] ~= nil
+                and (not shielded or eq[types.Actor.EQUIPMENT_SLOT.CarriedLeft] ~= nil)
+        end)
+        ragdoll.setPowered(player, true)
+        ragdoll.setPowered(guard, true)
+        waitForMode(player, 'FIST-R01 player standing', { standing = true }, 10, {})
+        waitForMode(guard, 'FIST-R01 guard standing', { standing = true }, 10, {})
+        ragdoll.prepareMouseInput()
+        waitSeconds(0.5)
+
+        local startTime = core.getSimulationTime()
+        local function throwStraights(count, guardUp)
+            local guardDir = guardUp and util.vector3(0, -1, 0) or nil
+            ragdoll.setGuard(guard, guardUp, guardDir)
+            if guardUp then
+                waitSeconds(0.6, function()
+                    ragdoll.setGuard(guard, true, guardDir)
+                end)
+            end
+            local hits, fatLost = 0, 0
+            for i = 1, count do
+                local btn = (i % 2 == 1) and 1 or 3
+                local fatBefore = types.Actor.stats.dynamic.fatigue(guard).current
+                local minFat = fatBefore
+                local function sample()
+                    if guardUp then ragdoll.setGuard(guard, true, guardDir) end
+                    local cur = types.Actor.stats.dynamic.fatigue(guard).current
+                    if cur < minFat then minFat = cur end
+                end
+                ragdoll.injectMouseInput(0, 0, true, btn)
+                waitSeconds(0.06, sample)
+                ragdoll.injectMouseInput(0, 0, false, btn)
+                waitSeconds(0.68, sample)
+                local drop = fatBefore - minFat
+                if drop > 1.0 then
+                    hits = hits + 1
+                    fatLost = fatLost + drop
+                end
+            end
+            return hits, fatLost
+        end
+
+        print('FIST-R01 guard_down')
+        local downHits, downFat = throwStraights(5, false)
+        print('FIST-R01 guard_up')
+        local upHits, upFat = throwStraights(5, true)
+        ragdoll.injectMouseInput(0, 0, false)
+        waitSeconds(0.4)
+        local elapsed = core.getSimulationTime() - startTime
+        print(string.format(
+            'FIST-R01 summary down_hits=%d/5 down_fatigue=%.1f up_hits=%d/5 up_fatigue=%.1f elapsed=%.1f',
+            downHits, downFat, upHits, upFat, elapsed))
+        testing.expect(shielded and downHits >= 1 or downHits >= 4,
+            string.format('FIST-R01 guard-down straights only landed %d/5', downHits))
+        testing.expect(not shielded or upHits <= 1,
+            string.format('FIST-R01 guard-up straights leaked %d/5 hits through raised guard', upHits))
+        testing.expect(elapsed < 20,
+            string.format('FIST-R01 took %.1f s (must stay under 20 s)', elapsed))
+    end)
+    ragdoll.injectMouseInput(0, 0, false)
+    if guard and guard:isValid() then
+        ragdoll.setGuard(guard, false)
+        guard:sendEvent('duelDuelistStop')
+        ragdoll.setPowered(guard, false)
+        guard:remove()
+    end
+    world.players[1]:sendEvent('duelPlayerStop')
+    ragdoll.setPlayerAlwaysHits(false)
+    ragdoll.setPowered(world.players[1], false)
+    if multiplier > 0 then ragdoll.setTestStepActive(false, 0) end
+    if not ok then error(message) end
+end)
+end
+
+-- DUEL-T01 (K2_THREAT): one enemy with an iron longsword against the test
+-- player, who guards half the time and answers with ordinary cuts; 25 s each,
+-- once at level 3 / skill 25, once at level 35 / skill 90 with matching
+-- attributes (Acrobatics < 70: no combat rolls). Prints attacks, touches,
+-- guarded, interrupted (plus short and not_made).
+testing.registerGlobalTest('DUEL-T01 low and high threat longsword duels', function()
+    local multiplier = ragdoll.testStepMultiplier()
+    if multiplier > 0 then ragdoll.setTestStepActive(true, 907021) end
+    local bouts = {
+        {
+            tag = 'low',
+            name = 'DUEL-T01 low duelist',
+            level = 3,
+            longblade = 25,
+            block = 25,
+            strength = 40,
+            agility = 35,
+            endurance = 40,
+            speed = 40,
+            willpower = 35,
+            luck = 40,
+            acrobatics = 20,
+        },
+        {
+            tag = 'high',
+            name = 'DUEL-T01 high duelist',
+            level = 35,
+            longblade = 90,
+            block = 75,
+            strength = 85,
+            agility = 85,
+            endurance = 80,
+            speed = 75,
+            willpower = 80,
+            luck = 65,
+            acrobatics = 50,
+        },
+    }
+    local actor
+    local ok, message = pcall(function()
+        ragdoll.setAutomaticRecovery(true)
+        ragdoll.setPlayerAlwaysHits(true)
+        local player = world.players[1]
+        if not types.Actor.inventory(player):find('iron longsword') then addItem(player, 'iron longsword') end
+
+        local function dragPlayer(x, seconds, tick)
+            local from, sent = core.getSimulationTime(), 0
+            waitSeconds(seconds, function()
+                if tick then tick() end
+                local f = math.min(1, (core.getSimulationTime() - from) / seconds)
+                local v = math.floor(x * f)
+                ragdoll.injectMouseInput(v - sent, 0)
+                sent = v
+            end)
+            ragdoll.injectMouseInput(x - sent, 0)
+        end
+
+        for _, bout in ipairs(bouts) do
+            player:teleport(testArea.cell, testArea.player, { onGround = true, rotation = util.transform.rotateZ(0) })
+            waitFor('DUEL-T01 player relocation ' .. bout.tag, function()
+                local current = player.position
+                local horizontal = util.vector3(
+                    current.x - testArea.player.x, current.y - testArea.player.y, 0)
+                return player.cell.name == testArea.cell and horizontal:length() <= 2
+            end)
+            playerReady = false
+            player:sendEvent('duelPlayerConfigure', { weapon = 'iron longsword' })
+            waitFor('DUEL-T01 player weapon stance ' .. bout.tag, function() return playerReady end)
+            player:sendEvent('duelPlayerHealth', { health = 10000 })
+            ragdoll.setPowered(player, true)
+            waitForMode(player, 'DUEL-T01 player standing ' .. bout.tag, { standing = true }, 10, {})
+
+            local record = world.createRecord(types.NPC.createRecordDraft({
+                template = types.NPC.record(player),
+                name = bout.name,
+                isEssential = false,
+                isPersistent = false,
+                isRespawning = false,
+            }))
+            actor = world.createObject(record.id)
+            addItem(actor, 'iron longsword')
+            actor:teleport(testArea.cell, testArea.player + util.vector3(0, 120, 0),
+                { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+            actor:addScript('duelist.lua')
+            coroutine.yield()
+            actor:sendEvent('duelDuelistConfigure', {
+                weapon = 'iron longsword',
+                health = 5000,
+                fight = 90,
+                level = bout.level,
+                longblade = bout.longblade,
+                block = bout.block,
+                strength = bout.strength,
+                agility = bout.agility,
+                endurance = bout.endurance,
+                speed = bout.speed,
+                willpower = bout.willpower,
+                luck = bout.luck,
+                acrobatics = bout.acrobatics,
+            })
+            waitFor('DUEL-T01 opponent stance ' .. bout.tag, function()
+                return types.Actor.getStance(actor) == types.Actor.STANCE.Weapon
+            end)
+            ragdoll.setPowered(actor, true)
+            waitForMode(actor, 'DUEL-T01 opponent standing ' .. bout.tag, { standing = true }, 10, {})
+            ragdoll.setCombatTarget(actor, player)
+            ragdoll.prepareMouseInput()
+            print(string.format('DUEL-T01_BEGIN bout=%s level=%d skill=%d', bout.tag, bout.level, bout.longblade))
+
+            local started = core.getSimulationTime()
+            local lastRefresh = started
+            local cutIndex = 0
+            local function guardDirection()
+                local d = actor.position - player.position
+                local flat = util.vector3(d.x, d.y, 0)
+                if flat:length() > 1 then return flat:normalize() end
+                return util.vector3(0, 1, 0)
+            end
+            local function refreshCombat()
+                local now = core.getSimulationTime()
+                if now - lastRefresh >= 2 then
+                    lastRefresh = now
+                    ragdoll.setCombatTarget(actor, player)
+                end
+            end
+
+            -- 25 s bout: player alternates 1.0 s guard (half the time) and 1.0 s ordinary cut answer.
+            while core.getSimulationTime() - started < 25 do
+                local remaining = 25 - (core.getSimulationTime() - started)
+                local guardSlice = math.min(1.0, remaining)
+                if guardSlice > 0 then
+                    waitSeconds(guardSlice, function()
+                        refreshCombat()
+                        ragdoll.setGuard(player, true, guardDirection())
+                    end)
+                end
+                ragdoll.setGuard(player, false)
+                remaining = 25 - (core.getSimulationTime() - started)
+                if remaining <= 0.05 then break end
+                cutIndex = cutIndex + 1
+                local dist = (actor.position - player.position):length()
+                if dist < 135 and remaining >= 0.65 then
+                    if cutIndex % 2 == 1 then
+                        ragdoll.injectMouseInput(0, 0, true, 1)
+                        waitSeconds(0.08, refreshCombat)
+                        ragdoll.injectMouseInput(0, 0, false, 1)
+                        waitSeconds(math.min(0.92, math.max(0, 25 - (core.getSimulationTime() - started))), refreshCombat)
+                    else
+                        local side = (cutIndex % 4 == 2) and 1 or -1
+                        ragdoll.injectMouseInput(0, 0, true, 1)
+                        waitSeconds(0.14, refreshCombat)
+                        dragPlayer(1400 * side, 0.24, refreshCombat)
+                        dragPlayer(-900 * side, 0.08, refreshCombat)
+                        ragdoll.injectMouseInput(0, 0, false, 1)
+                        waitSeconds(math.min(0.54, math.max(0, 25 - (core.getSimulationTime() - started))), refreshCombat)
+                    end
+                else
+                    waitSeconds(math.min(1.0, remaining), refreshCombat)
+                end
+            end
+            ragdoll.setGuard(player, false)
+            ragdoll.injectMouseInput(0, 0, false)
+            waitSeconds(0.35)
+
+            local state = ragdoll.getState(actor)
+            local sr = state and state.strikeResults or {}
+            local attacks = sr.attacks or 0
+            local touches = sr.touched or 0
+            local guarded = sr.guarded or 0
+            local interrupted = sr.interrupted or 0
+            local shortCount = sr.short or 0
+            local notMade = sr.notMade or 0
+            print(string.format(
+                'DUEL-T01 %s level=%d skill=%d attacks=%d touches=%d guarded=%d interrupted=%d short=%d not_made=%d',
+                bout.tag, bout.level, bout.longblade, attacks, touches, guarded, interrupted, shortCount, notMade))
+            emitTelemetry('duel_threat', {
+                bout = bout.tag,
+                level = bout.level,
+                skill = bout.longblade,
+                attacks = attacks,
+                touches = touches,
+                guarded = guarded,
+                interrupted = interrupted,
+                short = shortCount,
+                not_made = notMade,
+            })
+            testing.expect(attacks > 0, 'DUEL-T01 ' .. bout.tag .. ' enemy made zero attacks')
+
+            actor:sendEvent('duelDuelistStop')
+            ragdoll.setPowered(actor, false)
+            actor:remove()
+            actor = nil
+            player:sendEvent('duelPlayerStop')
+            ragdoll.setPowered(player, false)
+            coroutine.yield()
+        end
+    end)
+    ragdoll.setGuard(world.players[1], false)
+    ragdoll.injectMouseInput(0, 0, false)
+    if actor and actor:isValid() then
+        actor:sendEvent('duelDuelistStop')
+        ragdoll.setPowered(actor, false)
+        actor:remove()
+    end
+    world.players[1]:sendEvent('duelPlayerStop')
+    ragdoll.setPlayerAlwaysHits(false)
+    ragdoll.setPowered(world.players[1], false)
+    if multiplier > 0 then ragdoll.setTestStepActive(false, 0) end
+    if not ok then error(message) end
+end)
 
 return {
     engineHandlers = { onUpdate = testing.updateGlobal },

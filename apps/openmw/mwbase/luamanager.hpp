@@ -98,7 +98,7 @@ namespace MWBase
         virtual void onHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, const MWWorld::Ptr& weapon,
             const MWWorld::Ptr& ammo, int attackType, float attackStrength, float attackWindUp, float damage,
             bool isHealth, const osg::Vec3f& hitPos, bool successful, MWMechanics::DamageSourceType,
-            std::uint64_t physicalHitId = 0)
+            std::uint64_t physicalHitId = 0, bool suppressBlood = false)
             = 0;
         // NET-01 duel: a blow the opponent's game priced, paid by this victim.
         virtual void onNetHit(const MWWorld::Ptr& /*attacker*/, const MWWorld::Ptr& /*victim*/, float /*damage*/,

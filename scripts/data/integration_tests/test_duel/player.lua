@@ -8,6 +8,7 @@ local types = require('openmw.types')
 local util = require('openmw.util')
 
 local enabled = false
+local unarmedMode = false
 local strikeSequence = 0
 local strikePhase = 'idle'
 local phaseDeadline = 0
@@ -30,15 +31,20 @@ end
 
 local function configure(data)
     interfaces.Controls.overrideMovementControls(true)
+    unarmedMode = data and data.unarmed == true or false
     camera.setMode(camera.MODE.ThirdPerson)
-    camera.setPreferredThirdPersonDistance(320)
-    camera.setPitch(0.2)
-    local weapon = (data and data.weapon and types.Actor.inventory(self):find(data.weapon))
-        or types.Actor.inventory(self):find('iron warhammer')
-        or types.Actor.inventory(self):find('iron longsword')
-        or types.Actor.inventory(self):find('basic_dagger1h')
-    testing.expect(weapon ~= nil, 'DUEL-A01 player has no test weapon')
-    types.Actor.setEquipment(self, { [types.Actor.EQUIPMENT_SLOT.CarriedRight] = weapon })
+    camera.setPreferredThirdPersonDistance(unarmedMode and 220 or 320)
+    camera.setPitch(unarmedMode and 0.0 or 0.2)
+    if unarmedMode then
+        types.Actor.setEquipment(self, {})
+    else
+        local weapon = (data and data.weapon and types.Actor.inventory(self):find(data.weapon))
+            or types.Actor.inventory(self):find('iron warhammer')
+            or types.Actor.inventory(self):find('iron longsword')
+            or types.Actor.inventory(self):find('basic_dagger1h')
+        testing.expect(weapon ~= nil, 'DUEL-A01 player has no test weapon')
+        types.Actor.setEquipment(self, { [types.Actor.EQUIPMENT_SLOT.CarriedRight] = weapon })
+    end
     types.Actor.setStance(self, types.Actor.STANCE.Weapon)
     local health = types.Actor.stats.dynamic.health(self)
     health.base = math.max(health.base, 10000)
@@ -49,6 +55,7 @@ end
 
 local function stop()
     enabled = false
+    unarmedMode = false
     ready = false
     continuousAttack = false
     strikePhase = 'idle'
@@ -63,7 +70,14 @@ local function update()
     if not enabled then return end
     if not ready then
         local weapon = types.Actor.getEquipment(self, types.Actor.EQUIPMENT_SLOT.CarriedRight)
-        if weapon and types.Actor.getStance(self) == types.Actor.STANCE.Weapon then
+        if unarmedMode then
+            if not weapon and types.Actor.getStance(self) == types.Actor.STANCE.Weapon then
+                ready = true
+                core.sendGlobalEvent('duelPlayerReady', { weapon = '' })
+            else
+                return
+            end
+        elseif weapon and types.Actor.getStance(self) == types.Actor.STANCE.Weapon then
             ready = true
             core.sendGlobalEvent('duelPlayerReady', { weapon = weapon.recordId })
         else
@@ -80,7 +94,13 @@ local function update()
     end
     self.controls.sideMovement = 0
     self.controls.run = false
-    self.controls.movement = distance > 95 and 0.35 or 0
+    self.controls.movement = distance > (unarmedMode and 52 or 95) and 0.35 or 0
+    -- DUEL-A01 (R3 11-25): the dagger opponent closes to 46-54 u, inside the
+    -- warhammer's head; the aimed cut then goes past it and no blow lands
+    -- (Research: strikes.inl:543-556). Back off to the weapon's own range.
+    if continuousAttack and distance < 75 then
+        self.controls.movement = -0.35
+    end
     if continuousAttack and strikePhase == 'idle' and distance <= 100 then
         strikePhase = 'charge'
         phaseDeadline = core.getSimulationTime() + 0.65
@@ -124,11 +144,24 @@ handlers.duelPlayerAttackEnabled = function(data)
     end
 end
 handlers.duelPlayerStop = stop
+-- NPCHIT-01/-03 count the blows on the player through two 30 s opponents:
+-- the player has to outlive them (R3 11-25: 4 real cuts killed it in 26 s
+-- and the second opponent never started).
+handlers.duelPlayerHealth = function(data)
+    local health = types.Actor.stats.dynamic.health(self)
+    health.base = data.health
+    health.current = data.health
+end
 
 -- NPCHIT-03: the player keeps moving like a fighter - facing the nearest
 -- actor, it strafes left, right, steps back and in at a walk (1 s each).
 local movePattern = false
 local moveClock = 0
+-- OPENMW_RAGDOLL_TEST_SPECTATE (film): the spectator's own eyes, no body in the way.
+handlers.duelSpectate = function()
+    camera.setMode(camera.MODE.FirstPerson)
+    camera.setPitch(0.12)
+end
 handlers.duelPlayerMovePattern = function(data)
     movePattern = data.enabled == true
     moveClock = 0

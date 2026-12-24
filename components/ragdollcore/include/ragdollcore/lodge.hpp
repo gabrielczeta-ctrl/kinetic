@@ -114,6 +114,11 @@ namespace RagdollCore
         // The point's body's velocity at the point minus the line's body's.
         JPH::Vec3 mRelativeVelocity = JPH::Vec3::sZero();
         float mEffectiveMass = 1.0f; // kg, the two bodies' reduced mass at the point
+        // True effective mass felt at the point in the push direction (both
+        // bodies: inverse mass plus lever inertia), across the line and along
+        // mAxis. <= 0 = unset (use mEffectiveMass alone, as before).
+        float mSidewaysPointMass = 0.0f;
+        float mAlongPointMass = 0.0f;
         float mDepthMax = 0.0f;
         float mAge = 0.0f, mHold = 0.0f, mDt = 1.0f / 60.0f;
     };

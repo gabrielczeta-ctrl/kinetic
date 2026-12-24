@@ -16,8 +16,8 @@
 namespace RagdollCore
 {
     // KINETIC-2 phase 4, the lifecycle (PLAN.md "KINETIC-2": "building,
-    // deaths and corpses as one module"; the pipeline's Lifecycle area, owner
-    // of every channel once dead). The rules of a death and a corpse:
+    // deaths and corpses as one module"; a dead body's channels are leased to
+    // BodyOwner::System, bodylease.hpp). The rules of a death and a corpse:
     // - the death carry: the powered body goes limp where it is, keeping its
     //   common velocity (capped) and a share of each part's own;
     // - the death drag: the corpse's common horizontal velocity drained for a
@@ -27,9 +27,8 @@ namespace RagdollCore
     //   on the floor instead of falling again from the standing pose;
     // - the build frames: a body's joint frames from a standing pose of its
     //   skeleton.
-    // Moved from the old integration (physicssystem.cpp) behind
-    // OPENMW_RAGDOLL_K2_LIFECYCLE; the old path stays beside it until the
-    // user's verdict.
+    // Moved from the old integration (physicssystem.cpp). It is the only
+    // path: the old copy and its switch, OPENMW_RAGDOLL_K2_LIFECYCLE, are gone.
     //
     // Pure: no engine types.
 
@@ -59,7 +58,7 @@ namespace RagdollCore
     // From the living parts' linear velocities (unweighted mean, as before).
     DeathCarry deathCarry(std::span<const JPH::Vec3> partVelocities, const DeathCarrySettings& settings);
 
-    // The carry and the drag a death uses. OPENMW_RAGDOLL_K2_DEATH_MOMENTUM =
+    // The carry and the drag a death uses. K2_DEATH_MOMENTUM (settled) =
     // "share, cap u/s, drag rate" (registry): set, the corpse keeps `share` of
     // each part's own motion and spin off the body's mean, the mean capped at
     // `cap` (0 = uncapped), and the drag drains its horizontal mean at `drag`
@@ -75,7 +74,7 @@ namespace RagdollCore
     DeathMotion deathMotion(const DeathMotion& old, std::span<const float, 3> momentum);
 
     // How a corpse carried over from a living body is built.
-    // OPENMW_RAGDOLL_K2_DEATH_JOINTS (registry, 0 = off): the corpse's joints
+    // K2_DEATH_JOINTS (settled, was a switch): the corpse's joints
     // take the living body's frames - its build skeleton, its standing frames
     // and the elbows' and knees' anatomical hinges - so every joint starts
     // inside its limits where the living one was, and nothing is blended from
@@ -92,7 +91,7 @@ namespace RagdollCore
     // body's build skeleton is at hand; `blendSeconds`: the profile's blend.
     CorpseBuild corpseBuild(bool setting, bool carried, bool livingKnown, float blendSeconds);
 
-    // The death limits (OPENMW_RAGDOLL_K2_DEATH_LIMITS = seconds, registry;
+    // The death limits (K2_DEATH_LIMITS (settled) = seconds;
     // 0 = off). A corpse's joints are the authored, narrow ones, and the
     // living body's were opened while it fought (a weapon hand's wrist to
     // 2.0 rad against the authored 0.45/0.35, the shoulders for a swing, the
@@ -182,8 +181,118 @@ namespace RagdollCore
         bool mBusy = false; // swinging, an AI strike, a held attack or a hit stun
         bool mStanding = false; // the controller's mode
         bool mRootKinematic = false;
+        // Not a quiet moment either (rebuildDeferral below):
+        bool mStaggering = false; // a stagger plan, the bearings stumble, a catch or its recovery runs
+        bool mOffBalance = false; // the soft root's strength is down, it toppled, or a fall was decided lately
+        float mSinceCalmLetGo = 1000.0f; // seconds since a calm hold let this body go
+        float mWaited = 0.0f; // seconds this rebuild has been wanted and deferred
     };
     bool rebuildForRig(const RebuildInput& input);
+    // K2_REBUILD_QUIET (item 7, 11-24): a rebuild throws away what the old
+    // body knew - its stagger plan, its reaction and hit stun, the root's
+    // hold and strength, the calm hold, the arm strain. The 11-24 play
+    // (01:08:15) rebuilt a guard 1 s after its calm hold let go and it
+    // toppled stiff 0.7 s later. So a rig rebuild also waits while the body
+    // staggers or is off balance, and for `afterCalm` seconds after a calm
+    // let-go. A real equipment change waits at most `rigCap` seconds (FIX-08:
+    // deferring it left fighters without the weapon's rig; a long exchange
+    // keeps the root's strength down for many seconds); the quality rebuilds
+    // (unready, regrip) wait as long as the body is busy.
+    // OPENMW_RAGDOLL_REBUILD_QUIET = "after-calm s, rig cap s" (1, 1.5;
+    // 0 = off: the old gate).
+    struct RebuildQuietSettings
+    {
+        bool mOn = true;
+        float mAfterCalm = 1.0f;
+        float mRigCap = 1.5f;
+    };
+    RebuildQuietSettings rebuildQuietSettings();
+    // Why the rebuild waits ("stagger", "balance", "calm"), nullptr = it need not.
+    const char* rebuildDeferral(const RebuildInput& input, const RebuildQuietSettings& settings);
+    // rebuildForRig, and not deferred.
+    bool rebuildForRig(const RebuildInput& input, const RebuildQuietSettings& settings);
+    // The wait of one pending rebuild (K2_REBUILD_WAIT_FIX, 11-24 day play,
+    // the player's stuck hand at 3:48): the wait ran only while the rebuild
+    // was deferred and restarted whenever the old gate (a hit stun, a swing)
+    // held it in between, so a swap under back-to-back staggers waited 3.3 s
+    // against the 1.5 s cap and the rebuild logged waited=0. It now runs from
+    // the first deferral until the rig matches again (`pending` false).
+    struct RebuildWaitState
+    {
+        float mWaited = 0.0f;
+        bool mDeferred = false; // this change has been deferred at least once
+    };
+    // `pending`: the body's rig differs from what is wanted (any rebuild
+    // reason); `deferred`: the quiet gate held it this step.
+    void stepRebuildWait(RebuildWaitState& state, bool pending, bool deferred, float dt);
+    // The rebuilt body counts as built from the weapon's ready stance. A rig
+    // change built late (deferred) is built from whatever pose the stagger
+    // left, not from the ready stance, however long the weapon has been
+    // drawn: it takes the ready rebuild after, as a quiet swap does (3:38.9:
+    // the deferred rebuild came 4 s into the draw, counted as ready, and no
+    // READY_REBUILD followed; the hand stayed stuck until a re-wield).
+    // `readyNow`: drawn the ready time; `trusted`: no weapon, the ready
+    // rebuild off, or not under hand control (always ready then).
+    // OPENMW_RAGDOLL_REBUILD_WAIT_FIX (0 = the old rules: wait restarts,
+    // a late rebuild counts as ready).
+    bool rebuildWaitFix();
+    // The rebuilt body keeps the old one's motion (K2_REBUILD_KEEPS_MOTION,
+    // 11-24 round-2 play 1:24.5, 1:28.1, 2:28.5: guards rebuilt while they
+    // ran, capsule 320-600 u/s, had pelvises at 96-178 u/s for the next
+    // 0.25 s, 38-83 u behind the capsule - "the guard planks"). A body is
+    // built with the capsule's queued velocity, which here was near rest. The
+    // new body gets, added to every part, the old body's centre-of-mass
+    // velocity less its own (capped at `cap` u/s); the root's measured
+    // capsule velocity is carried over with it.
+    // OPENMW_RAGDOLL_REBUILD_KEEPS_MOTION = cap u/s (1000; 0 = off).
+    float rebuildKeepsMotionCap();
+    JPH::Vec3 rebuildVelocityChange(JPH::Vec3Arg oldBody, JPH::Vec3Arg newBody, float cap);
+    bool rebuiltReady(bool readyNow, bool trusted, bool rigChanged, bool wasDeferred, bool fix);
+    // Any actor (player or NPC) running hand control whose weapon rig was
+    // created before the ready stance settled needs a ready-stance rebuild
+    // once drawn for READY seconds, so wrist limits center on the ready pose
+    // and two-handed support grip acquisition is unlocked.
+    bool needsReadyRebuild(bool handControl, bool readyNow, bool builtReady, bool hasWeapon);
+    // Two-handed weapons keep two-handed wrist/hand twist thresholds even when
+    // the support constraint momentarily detaches, avoiding false 1H reseat
+    // releases; once the wrist unwinds, the release ends early instead of
+    // holding the support constraint off for the full reseat duration.
+    bool reseatNeedsSupportRelease(bool twoHandWeapon, float wristErrorDegrees, float handErrorUnits);
+    bool reseatTwistCleared(float elapsedSeconds, float wristErrorDegrees, float handErrorUnits);
+    // Two-handed support grip release, re-latch gating, and left-arm outside
+    // routing when a wide-grip shaft (spear/staff) or either arm gets behind
+    // the torso. Without breaking the Jolt support point constraint, both
+    // shoulders + arms + rigid shaft form a closed topological ring behind the
+    // upper back that motors cannot pull straight forward through the ribs.
+    struct SupportBehindTrapInput
+    {
+        bool mTwoHandWeapon = false;
+        bool mWideGrip = false;          // spear / staff wide-haft grip
+        bool mResting = false;           // Guard or Recover (not Wind/Cut)
+        bool mRightArmRouting = false;   // weapon arm actively routing out around right shoulder
+        bool mReseatActive = false;      // HSC reseat currently open
+        bool mSupportAttached = false;
+        float mLeftHandDepth = 0.0f;     // left hand dot chestForward (< 0 = behind torso)
+        float mRightHandDepth = 0.0f;    // right hand dot chestForward (< 0 = behind torso)
+        float mSupportPointDepth = 0.0f; // physical shaft grip point dot chestForward
+    };
+    struct SupportBehindTrapState
+    {
+        float mLeftBehindTime = 0.0f;
+        float mRightBehindTime = 0.0f;
+        float mPointBehindTime = 0.0f;
+        float mBothBehindTime = 0.0f;
+        bool mLeftRouting = false;
+        float mLeftRouteTime = 0.0f;
+    };
+    struct SupportBehindTrapDecision
+    {
+        bool mReleaseGrip = false;       // break mSupportGrip closed loop now
+        bool mBlockAcquire = false;      // do not re-latch mSupportGrip behind torso
+        bool mRouteLeftArm = false;      // guide left arm around outside of left shoulder
+    };
+    SupportBehindTrapDecision stepSupportBehindTrap(
+        const SupportBehindTrapInput& input, SupportBehindTrapState& state, float dt);
     // K2_REGRIP: a weapon whose grip joint broke under load while it is still
     // the equipped weapon is gripped again, through the rig rebuild, `delay`
     // seconds after it let go (0 = never: it stayed released until the weapon
@@ -202,6 +311,78 @@ namespace RagdollCore
     // until then, the legs never stepped - the user's "stuck in a frame",
     // 11-03). OPENMW_RAGDOLL_REBUILD_KEEPS_HEIGHT (0 = the old rule).
     bool rebuildKeepsHeight(bool setting, bool heightLearned);
+
+    // The unheld topple (the 11-24 rigid fall): the topple rule (roothold.hpp
+    // judgeTopple) reads only a body on a kinematic root. A powered body
+    // whose root was let go with no fall decided (the hold's retake not
+    // earned, a hard landing's release) while the controller still drives
+    // it (Standing, Bracing, Stumbling) keeps its motors on its pose: it went
+    // over like a statue and lay stiff, with no fall decided, no catch and no
+    // get-up (play 11-24 01:08:15, a guard rebuilt 0.7 s before). Tipped past
+    // `upDot` for `seconds` on no root, it falls: the engine decides the fall.
+    // OPENMW_RAGDOLL_UNHELD_TOPPLE = "up, seconds" (0.5, 0.2; 0 = off).
+    struct UnheldToppleSettings
+    {
+        float mUpDot = 0.5f;
+        float mSeconds = 0.2f; // 0 = off
+        float mAfterDecided = 1.5f; // a fall decided this recently is already falling
+    };
+    UnheldToppleSettings unheldToppleSettings();
+    struct UnheldToppleInput
+    {
+        bool mPowered = false;
+        bool mRootKinematic = true;
+        std::optional<ActiveControllerMode> mMode;
+        bool mKnown = false; // the torso's up is measured
+        float mTorsoUpDot = 1.0f;
+        float mSinceFallDecided = 1000.0f;
+        bool mRecoveryOwns = false; // getting up or blending back
+        bool mRollOwns = false;
+        bool mDying = false;
+        bool mAirborne = false; // a jump or a drop: not a topple
+    };
+    // One step; true when the fall is decided now. `tippedFor` is the state.
+    bool stepUnheldTopple(
+        const UnheldToppleInput& input, const UnheldToppleSettings& settings, float& tippedFor, float dt);
+
+    // Paralyze as a stiff fall (item 3, user request 11-24): while an actor
+    // has the Paralyze effect its powered body goes stiff in the pose it has
+    // (the motors hold that pose) and the root lets go, so it topples like a
+    // statue: no catch steps, no bracing arms, no fall-protection pose, no
+    // get-up. A body balanced on its feet is given a small push (the whole
+    // body's mass at `push` u/s, carried by the chest and head, along its
+    // own motion or else backward) so it goes over.
+    // When the effect ends the normal fallen and get-up path takes over.
+    // OPENMW_RAGDOLL_PARALYZE_STIFF = "on, push" (1, 20; 0 = off: vanilla's
+    // frozen animation on a held root).
+    struct ParalyzeStiffSettings
+    {
+        bool mOn = true;
+        float mPush = 20.0f;
+    };
+    ParalyzeStiffSettings paralyzeStiffSettings();
+    struct ParalyzeStiffState
+    {
+        bool mStiff = false;
+        float mTime = 0.0f;
+    };
+    struct ParalyzeStiffInput
+    {
+        bool mParalyzed = false;
+        bool mPowered = false;
+        bool mDying = false; // dead or dying: the death owns the body
+    };
+    struct ParalyzeStiffStep
+    {
+        bool mBegan = false; // this step: decide the fall, take the pose, push
+        bool mEnded = false; // this step: let the pose go
+        bool mStiff = false; // hold the pose; no catch, no protection, no get-up
+    };
+    ParalyzeStiffStep stepParalyzeStiff(
+        const ParalyzeStiffInput& input, const ParalyzeStiffSettings& settings, ParalyzeStiffState& state, float dt);
+    // The push's horizontal velocity: along the body's own horizontal motion
+    // when it moves faster than 20 u/s, else against `facing`.
+    JPH::Vec3 paralyzePush(JPH::Vec3Arg facing, JPH::Vec3Arg velocity, float push);
 
     // The physical death (DEATH_PHYSICAL; STEPPING audit 11-01 item 20,
     // "dying on the feet -> collapse -> catch -> limp"): a powered body

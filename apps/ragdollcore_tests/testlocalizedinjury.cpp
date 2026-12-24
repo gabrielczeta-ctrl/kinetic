@@ -287,3 +287,25 @@ TEST(RagdollCoreLocalizedInjuryTest, shieldAndUnknownBodyContactsStaySingleAndUn
     ASSERT_EQ(strikes.size(), 1u);
     EXPECT_EQ(strikes.front().region(), AnatomicalRegion::Unknown);
 }
+
+TEST(RagdollCoreLocalizedInjuryTest, clashOrShieldContactDoesNotBlockFollowThroughBodyStrike)
+{
+    LocalizedStrikeAggregator aggregator;
+    aggregator.setSelectionWindow(2);
+    // Step 4: blade grazes weapon/shield (Unknown).
+    EXPECT_TRUE(aggregator.observe(event(90, 4, 40.0f, target, swing, AnatomicalRegion::Unknown, 20)));
+    const auto clashStrikes = aggregator.consume(6);
+    ASSERT_EQ(clashStrikes.size(), 1u);
+    EXPECT_EQ(clashStrikes.front().contactIdentity(), 90u);
+    EXPECT_EQ(clashStrikes.front().region(), AnatomicalRegion::Unknown);
+
+    // Step 7 (same swing): blade follows through past guard into the defender's head.
+    EXPECT_TRUE(aggregator.observe(event(91, 7, 45.0f, target, swing, AnatomicalRegion::Head, 5)));
+    const auto bodyStrikes = aggregator.consume(9);
+    ASSERT_EQ(bodyStrikes.size(), 1u);
+    EXPECT_EQ(bodyStrikes.front().contactIdentity(), 91u);
+    EXPECT_EQ(bodyStrikes.front().region(), AnatomicalRegion::Head);
+
+    // Step 10 (same swing): second body hit is still blocked once a real anatomical strike committed.
+    EXPECT_FALSE(aggregator.observe(event(92, 10, 50.0f, target, swing, AnatomicalRegion::Chest, 3)));
+}

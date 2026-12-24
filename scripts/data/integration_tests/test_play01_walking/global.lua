@@ -32,10 +32,12 @@ local modes = {
             ['diagonal left'] = true, ['diagonal right'] = true, ['start stop'] = true,
             ['moving turn'] = true, ['reversal'] = true, ['RAMP-01 ship player up'] = true,
             ['rebuild mid-run'] = true, ['run draw'] = true, ['course sprint'] = true,
+            ['early run draw'] = true, ['early run built'] = true,
         } },
     -- The bookmark's weapon (user 11-09: "left arm still stiff with weapon sheathed").
     { name = 'sheathed claymore', powered = true, prepare = 'PLAY-01 prepare ordinary controls with sheathed steel claymore',
-        weapon = 'steel claymore', protocols = { ['course sprint'] = true, ['course sprint drawn'] = true } },
+        weapon = 'steel claymore', protocols = { ['course sprint'] = true, ['course sprint drawn'] = true,
+            ['early run draw'] = true, ['early run built'] = true } },
     -- Test course loadouts (fists raised, dagger, claymore; longsword and
     -- warhammer are above).
     { name = 'fists', powered = true, prepare = 'PLAY-01 prepare ordinary controls with fists raised',
@@ -52,6 +54,11 @@ local modes = {
         weapon = 'iron longsword', protocols = {
             ['look walk'] = true, ['look run'] = true, ['look stand'] = true, ['look attack'] = true,
             ['look strafe'] = true, ['course'] = true, ['course run'] = true,
+            ['SWING-01 left to right'] = true,
+            ['ROLL-01 every way'] = true, ['ROLL-01 counter'] = true, ['ROLL-01 out of a swing'] = true,
+            ['ROLL-01 counter opponent'] = true, ['ROLL-01 acro 90 counter'] = true, ['ROLL-01 duck and cut'] = true,
+            ['ROLL-01 run out'] = true,
+            ['MOVES-01 duel footwork'] = true,
         } },
     -- TORCH-01: a torch in the left hand, longsword sheathed / drawn.
     { name = 'torch', powered = true, prepare = 'PLAY-01 prepare ordinary controls with torch',
@@ -70,6 +77,14 @@ local modes = {
     { name = 'torch drawn', powered = true, prepare = 'PLAY-01 prepare ordinary controls with drawn torch',
         weapon = 'iron longsword', left = 'torch',
         protocols = { ['no input'] = true, ['forward'] = true, ['start stop'] = true } },
+    -- MOVES-01 (12-13): a drawn longsword and an iron shield; its shove is the shield bash.
+    { name = 'shield', powered = true, prepare = 'PLAY-01 prepare ordinary controls with shield',
+        weapon = 'iron longsword', left = 'iron_shield',
+        protocols = { ['SWING-01 left to right'] = true,
+            ['MOVES-01 shove opponent'] = true, ['MOVES-01 strong shove opponent'] = true,
+            ['ROLL-01 every way'] = true, ['ROLL-01 counter'] = true, ['ROLL-01 out of a swing'] = true,
+            ['ROLL-01 counter opponent'] = true, ['ROLL-01 acro 90 counter'] = true, ['ROLL-01 duck and cut'] = true,
+            ['MOVES-01 duel footwork'] = true, } },
 }
 
 local function addItem(actor, recordId)
@@ -145,13 +160,27 @@ for modeIndex, mode in ipairs(modes) do
             -- case; every other case gets the character's own back.
             player:sendEvent('play01Acrobatics', protocol.acrobatics or false)
             player:sendEvent('play01Sprint', protocol.sprint or false)
+            player:sendEvent('play01Strength', protocol.strength or false)
             waitFor(animationMode .. ' idle input acknowledgement', function()
                 return input and input.segment == 'setup'
                     and input.right_equipped == (mode.weapon ~= nil) and input.left_equipped == (mode.left ~= nil)
             end, 5)
             if mode.weapon then
-                testing.expect(ragdoll.prepareEquippedWeapon(player),
-                    'PLAY-01 could not select equipped ' .. mode.weapon)
+                -- (12-13: a mode's first case can ask a step before the newly
+                -- equipped weapon is there to select - the shield mode did.)
+                local selected = false
+                for _ = 1, 60 do
+                    selected = ragdoll.prepareEquippedWeapon(player)
+                    -- The play settings power the player by themselves: a body built a step before
+                    -- this cannot be prepared any more, and has its weapon already.
+                    if not selected then
+                        local built = ragdoll.getState(player)
+                        selected = built ~= nil and built.weapon ~= nil and built.weapon.attached == true
+                    end
+                    if selected then break end
+                    coroutine.yield()
+                end
+                testing.expect(selected, 'PLAY-01 could not select equipped ' .. mode.weapon)
             end
             -- Match the existing ordinary player's one-second animated spawn
             -- settling period. Subsequent powered startup is included in the
@@ -458,12 +487,34 @@ for modeIndex, mode in ipairs(modes) do
                     local segmentStarted = core.getSimulationTime()
                     local deadline = core.getRealTime() + segment.duration * 5 + 10
                     local impactApplied, disturbanceApplied, staggerApplied, blowApplied = false, false, false, false
+                    local actApplied = false
                     local grabStart
-                    local segmentTicks = math.floor(segment.duration * 60 + 0.5)
                     local shotIndex = 1
                     local repowered = false
-                    for segmentTick = 1, segmentTicks do
+                    -- segment.mouse: the attack held from `press` to `release` (seconds
+                    -- in) while `strokes` { from, to, right, up } move the mouse (counts).
+                    local mouse = segment.mouse
+                    local mouseHeld, sentRight, sentUp = false, 0, 0
+                    local segmentTick = 0
+                    while core.getSimulationTime() - segmentStarted < segment.duration - 1e-4 do
+                        segmentTick = segmentTick + 1
                         coroutine.yield()
+                        if mouse then
+                            local at = core.getSimulationTime() - segmentStarted
+                            local right, up = 0, 0
+                            for _, stroke in ipairs(mouse.strokes) do
+                                local share = math.max(0, math.min(1, (at - stroke[1]) / (stroke[2] - stroke[1])))
+                                right, up = right + stroke[3] * share, up + stroke[4] * share
+                            end
+                            right, up = math.floor(right + 0.5), math.floor(up + 0.5)
+                            local held = at >= mouse.press and at < mouse.release
+                            local change = nil
+                            if held ~= mouseHeld then change = held end
+                            if change ~= nil or right ~= sentRight or up ~= sentUp then
+                                ragdoll.injectMouseInput(right - sentRight, sentUp - up, change)
+                            end
+                            mouseHeld, sentRight, sentUp = held, right, up
+                        end
                         -- segment.repowerAt: the body rebuilt this many seconds
                         -- in (BUILD_FRAMES; a door's rebuild mid-stride).
                         if segment.repowerAt and not repowered and mode.powered
@@ -533,6 +584,14 @@ for modeIndex, mode in ipairs(modes) do
                             diagnostic.write({ kind = 'stagger', test = name, stagger = segment.stagger })
                             staggerApplied = true
                         end
+                        -- segment.act / actAt (12-13, MOVES-01): the player's kick or shove
+                        -- (ragdoll.kick / ragdoll.shove, as the buttons) this far into the segment.
+                        if segment.act and not actApplied
+                            and core.getSimulationTime() - segmentStarted >= (segment.actAt or 0) then
+                            ragdoll[segment.act](player)
+                            diagnostic.write({ kind = 'act', test = name, act = segment.act })
+                            actApplied = true
+                        end
                         if segment.disturbanceAt and not disturbanceApplied
                             and core.getSimulationTime() - segmentStarted >= segment.disturbanceAt then
                             local disturbanceState = ragdoll.getState(player)
@@ -568,12 +627,9 @@ for modeIndex, mode in ipairs(modes) do
                                 diagnostic.write({ kind = 'impact', test = name, body = segment.grabBody or 'spine2',
                                     grab = true })
                             end
-                            local share = math.min(1, segmentTick / (0.6 * segmentTicks))
+                            local share = math.min(1, (core.getSimulationTime() - segmentStarted) / (0.6 * segment.duration))
                             ragdoll.updateGrab(player, grabStart
                                 + player.rotation * util.vector3(segment.grab[1], segment.grab[2], 0) * share)
-                            if segmentTick == segmentTicks then
-                                ragdoll.releaseGrab(player)
-                            end
                         end
                         local observedStep = observe(segment.segment)
                         if segmentTick == 1 then
@@ -584,7 +640,28 @@ for modeIndex, mode in ipairs(modes) do
                         if firstFailure and core.getSimulationTime() - started >= firstFailure.elapsed + 1 then break end
                         if core.getRealTime() >= deadline then error('PLAY-01 segment realtime timeout: ' .. segment.segment) end
                     end
+                    if segment.grab then ragdoll.releaseGrab(player) end
                     if firstFailure then break end
+                end
+                if (protocol.failOnFall or protocol.expectRolls) and mode.powered and firstFailure then
+                    testing.expect(false, string.format('%s failed physically at %.2f s (mode=%s)',
+                        name, firstFailure.elapsed or 0, tostring(firstFailure.controller_mode or firstFailure.mode or 'fall')))
+                end
+                if protocol.expectKickHit and mode.powered and not firstFailure then
+                    local endState = ragdoll.getState(player)
+                    local hits = endState and endState.kickHits or 0
+                    testing.expect(hits >= 1,
+                        name .. ' expected kickHits >= 1, got ' .. tostring(hits))
+                end
+                -- ROLL-01: every roll asked for came out, and ended on the feet.
+                if protocol.expectRolls and mode.powered and not firstFailure then
+                    local endState = ragdoll.getState(player)
+                    local rolls = endState and endState.dodgeRolls or 0
+                    local stands = endState and endState.rollStands or 0
+                    diagnostic.write({ kind = 'rolls', test = name, rolls = rolls, stands = stands })
+                    testing.expect(rolls >= protocol.expectRolls and stands >= protocol.expectRolls,
+                        name .. ' expected ' .. protocol.expectRolls .. ' rolls ending on the feet, got ' .. tostring(rolls)
+                            .. ' rolls, ' .. tostring(stands) .. ' on the feet')
                 end
             end)
             if ragdoll.testStepMultiplier() > 0 then ragdoll.setTestStepActive(false, 0) end
@@ -601,6 +678,9 @@ for modeIndex, mode in ipairs(modes) do
                 first_failure = firstFailure, capture_error = not ok and tostring(err) or nil,
                 termination = not ok and 'capture error' or (firstFailure and 'first physical failure' or 'protocol complete'),
             })
+            print(string.format('PLAY01_SUMMARY test=%s elapsed=%.2f segments=%d/%d first_failure=%s',
+                name, core.getSimulationTime() - started, segmentsStarted, #protocol.segments,
+                firstFailure and string.format('%s@%.2f(%s)', tostring(firstFailure.observed_mode), firstFailure.elapsed or 0, tostring(firstFailure.segment)) or 'none'))
             player:sendEvent('play01Travel', { enabled = false })
             if mode.powered then ragdoll.setPowered(player, false) end
             if opponent and opponent:isValid() then

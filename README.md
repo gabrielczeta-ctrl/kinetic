@@ -59,21 +59,30 @@ Features
 - **Every melee weapon type.** One-handers, two-handers with both hands on
   the grip, daggers and fists. Spears and staffs come point-forward when you
   hold the button, thrust on a click with your feet planted, and sweep and
-  chop with the haft. Shields have their own physical body.
+  chop with the haft. Shields have their own physical body: they block
+  blades, bolts and arrows, and bash.
+- **Legs that carry the body.** The feet drive the body and the capsule
+  follows: slopes, stairs and kerbs are walked, a blow is caught by steps,
+  Left Alt dodges and rolls.
+- **Magic with weight.** A spell that lands is a blow; a bolt leaves the
+  casting hand; a touch spell lands when the glowing palm touches.
+- **An arena.** A sparring Duel Arena one click from your own game (Options >
+  Scripts > KINETIC), and `KINETIC-Arena.cmd`, which sets up any fight from
+  a menu (F8) on a flat floor or on real ground.
 - **Smooth at any frame rate.** Physics steps at 60 Hz and the bodies are drawn
   smoothly between steps at 120 fps or uncapped.
 
 Play
 ----
 
-Download the release zip from
-[Releases](https://github.com/gabrielczeta-ctrl/kinetic/releases) or from
-[Nexus Mods](https://www.nexusmods.com/morrowind/mods/60974), unpack it anywhere and
-run `KINETIC.cmd`. You need
+Download the zip from
+[Releases](https://github.com/gabrielczeta-ctrl/kinetic/releases) (or
+Nexus Mods), unpack it anywhere and run `KINETIC.cmd`. You need
 your own Morrowind (the "Data Files" folder; GOTY recommended). You don't need
 an OpenMW install, and KINETIC doesn't touch an existing one. The package
 README explains the controls, the options page (Options > Scripts > KINETIC),
-loading your other mods (`mods.cfg`) and the known limits.
+and the known limits. Mods load exactly as in OpenMW, from the same
+`Documents\My Games\OpenMW\openmw.cfg`.
 
 | Input | Action |
 |---|---|
@@ -82,10 +91,14 @@ loading your other mods (`mods.cfg`) and the known limits.
 | Hold left with a spear or staff | Point forward; click to thrust, drag to sweep or chop |
 | Right button | Hold to guard, tap to parry |
 | Two quick right clicks | Shove |
-| Bare fists | Left button = right fist, right button = left fist |
+| Bare fists | Left button = left fist, right button = right fist. Both together: hold to guard, tap to parry, tap twice to shove (C does the same) |
+| Hold X | Left button kicks with the left leg, right button with the right |
+| Attack or parry with a direction held | A short step that way goes with it |
+| Left Alt | With A, D or S: side-step. Twice, or running forward: roll |
+| E, Ctrl + E | Jump at full height; with Ctrl a small hop |
+| V | Lock on to the foe nearest your aim; again to let go. Side-steps then circle them |
 
-This is a tech demo (TECH-DEMO RELEASE 0.2): the bodies and the combat work,
-and plenty is still rough.
+This is BETA 1.0: the bodies and the combat work, and some of it is still rough.
 
 Known limits
 ------------
@@ -93,7 +106,9 @@ Known limits
 - Weapon handling is about 90% complete.
 - Bare fists need more work; stab and pin and the staff handled as a spear
   are new and still being tuned.
-- Rolls are not ready: their animations are unfinished.
+- The physical controller (legs that carry the body), the balance steps,
+  rolls, magic on the physical body and shields are new in 0.3 and still
+  being tuned.
 - Movement can still go wrong now and then, most of all walking up or down
   stairs diagonally.
 - Skeletons, dremora, golden saints and liches get the KINETIC body
@@ -109,7 +124,7 @@ We are looking for a way to support dismemberment, and for ways to bring
 more of the game under the same physics: the other creatures, rolls, better
 fists. If you make mods, animations, models or engine code and want to
 work on any of it together, you are welcome: open an issue here or write
-on the [Nexus Mods page](https://www.nexusmods.com/morrowind/mods/60974).
+on the mod's page.
 
 How it works
 ------------
@@ -135,16 +150,20 @@ OpenMW release and is not endorsed by the OpenMW project.
 Build
 -----
 
-Windows, Visual Studio 2022, OpenMW's dependency bundle (vcpkg); CMake fetches
-Jolt, RecastNavigation and yaml-cpp.
+Windows, Visual Studio 2022 and CMake. Everything stays in this folder: put
+OpenMW's compiled dependency bundle (a vcpkg tree) in `deps/vcpkg-x64-windows`;
+CMake fetches Jolt, RecastNavigation, yaml-cpp, SQLite and GoogleTest.
 
-    cmake -S . -B build-release -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake ^
-        -DBUILD_OPENCS=OFF -DBUILD_LAUNCHER=OFF ^
-        -DOPENMW_RAGDOLL_DEV_API=ON -DOPENMW_RAGDOLL_TEST_LUA=OFF
-    cmake --build build-release --config Release --target openmw
-    powershell -File tools/package-kinetic.ps1 -Release -Zip
+    powershell -File tools/build-kinetic.ps1 -Target all
+    powershell -File tools/package-kinetic.ps1 -Zip
 
-The physics core is a library with its own tests (`ragdollcore-tests`).
+The first builds the tests and the engine into `build/` and runs the tests;
+the second writes the playable package to `dist/`.
+
+The physics core is a library with its own tests (`ragdollcore-tests`). The
+legs' per-step order (who takes a step, Footfall, what the legs push with) is
+one function there, `stepLegs` (`components/ragdollcore/include/ragdollcore/legstep.hpp`),
+shared by the game's walking legs, its braced legs and the offline simulator.
 
 Documentation
 -------------
@@ -152,7 +171,7 @@ Documentation
 - [docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md) - what the release contains.
 
 Licence: GPL-3.0, like OpenMW (see LICENSE). The release package adds the
-third-party notices and the source link. Made with AI assistance (Claude).
+third-party notices and the source link. Made with AI assistance (Claude, Antigravity, ChatGPT, Kimi, and DeepSeek).
 
 ---
 

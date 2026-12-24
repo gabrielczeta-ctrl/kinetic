@@ -3,13 +3,18 @@
 
 #include <optional>
 #include <utility>
+#include <ragdollcore/aithreat.hpp>
 #include <ragdollcore/combatstate.hpp>
 #include <ragdollcore/dueltactics.hpp>
 #include <ragdollcore/physicaldefense.hpp>
+#include <ragdollcore/spellblow.hpp>
+
+#include <components/esm/refid.hpp>
 
 namespace osg
 {
     class Vec3f;
+    class Quat;
 }
 
 namespace MWWorld
@@ -68,9 +73,32 @@ namespace MWMechanics
     void requestRagdollAiGuard(const MWWorld::Ptr& actor, float seconds);
     // AI-02 item 5: the AI answers its won parry now (the wheel winds up short).
     void requestRagdollAiRiposte(const MWWorld::Ptr& actor);
+    // Magic on the body (MAGIC-DESIGN.md, spellblow.hpp). A harmful effect
+    // landed on `target` with this magnitude (after resistance): a blow at
+    // the next physics step, merged with the spell's other effects.
+    void queueRagdollSpellBlow(const MWWorld::Ptr& target, const MWWorld::Ptr& caster, const ESM::RefId& effectId,
+        float magnitude);
+    // An area burst reached `target`.
+    void noteRagdollSpellBurst(const MWWorld::Ptr& target, const osg::Vec3f& centre, float radius);
+    // SPELL_SPOIL: how many blows or falls have spoiled a cast of the actor
+    // (unset: no powered body). Compared at the release with the click's.
+    std::optional<std::uint32_t> getRagdollCastSpoils(const MWWorld::Ptr& actor);
+    // R3 order 3 (STRIKE_OPENER): the AI's strike starting now opens an
+    // exchange or follows one; `key` fixes an opener's line (fighter and
+    // weapon), `minWind` its least wind-up.
+    void requestRagdollAiStrike(const MWWorld::Ptr& actor, bool opener, std::uint32_t key, float minWind,
+        float awayLine = -1.0f, float targetGap = -1.0f, RagdollCore::ThreatStrikePlan strikePlan = {});
+    bool isRagdollAiStrikeBlocked(const MWWorld::Ptr& actor);
     // K2_AI_STAGGER_CUT: the AI swings through a stagger; for 0.5 s the
     // reaction's hold on its weapon arm does not stop a new attack.
     void requestRagdollAiFightThrough(const MWWorld::Ptr& actor);
+    // K2_GETUP_REACT: enemy NPC get-up roll / strike-back / decline helpers.
+    bool canRagdollGetUpRoll(const MWWorld::Ptr& actor, const osg::Vec3f& direction, bool allowAfterBlow);
+    bool beginRagdollGetUpRoll(const MWWorld::Ptr& actor, const osg::Vec3f& direction, bool allowAfterBlow);
+    bool beginRagdollGetUpStrikeBack(const MWWorld::Ptr& actor);
+    void clearRagdollGetUpStrikePending(const MWWorld::Ptr& actor);
+    void markRagdollGetUpDeclined(const MWWorld::Ptr& actor);
+    std::pair<float, float> drawRagdollGetUpReactRolls(const MWWorld::Ptr& actor);
 
     bool applyOnStrikeEnchantment(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, const MWWorld::Ptr& object,
         const osg::Vec3f& hitPosition, const bool fromProjectile = false);
@@ -78,6 +106,16 @@ namespace MWMechanics
     /// @return can we block the attack?
     bool blockMeleeAttack(const MWWorld::Ptr& attacker, const MWWorld::Ptr& blocker, const MWWorld::Ptr& weapon,
         float damage, float attackStrength);
+
+    struct PhysicalCreatureBlockResult final
+    {
+        bool mHandled = false;
+        bool mBlocked = false;
+        bool mParried = false;
+        float mDamageMultiplier = 1.0f;
+    };
+    PhysicalCreatureBlockResult evaluatePhysicalCreatureBlock(
+        const MWWorld::Ptr& attacker, const MWWorld::Ptr& defender, float attackStrength, float rawDamage);
 
     /// @return does normal weapon resistance and weakness apply to the weapon?
     bool isNormalWeapon(const MWWorld::Ptr& weapon);
@@ -89,6 +127,12 @@ namespace MWMechanics
 
     /// @note for a thrown weapon, \a weapon == \a projectile, for bows/crossbows, \a projectile is the arrow/bolt
     /// @note \a victim may be empty (e.g. for a hit on terrain), a non-actor (environment objects) or an actor
+    // OPENMW_RAGDOLL_K2_STRAY_SHOTS: the hit roll is made as the shot leaves, and a failed one flies past its target.
+    bool strayShotsEnabled();
+    // The way a shot leaves: `aim`, or off it by enough to pass the one aimed at when Morrowind's roll fails.
+    osg::Quat aimedOrStray(const MWWorld::Ptr& attacker, const MWWorld::Ptr& weapon, const osg::Vec3f& from,
+        const osg::Quat& aim);
+
     void projectileHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, MWWorld::Ptr weapon,
         const MWWorld::Ptr& projectile, const osg::Vec3f& hitPosition, float attackStrength, float attackWindUp);
 
@@ -109,6 +153,9 @@ namespace MWMechanics
 
     void getHandToHandDamage(
         const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, float& damage, bool& healthdmg, float attackStrength);
+    bool applyHandToHandBrawlerMod(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, float& damage,
+        bool healthdmg, float attackStrength);
+    bool hasPassiveRagdollTarget(const MWWorld::Ptr& target);
 
     /// Apply the fatigue loss incurred by attacking with the given weapon (weapon may be empty = hand-to-hand)
     void applyFatigueLoss(const MWWorld::Ptr& attacker, const MWWorld::Ptr& weapon, float attackStrength);
@@ -193,14 +240,15 @@ namespace MWMechanics
         const MWWorld::Ptr& victim, MWWorld::Ptr weapon, const osg::Vec3f& hitPosition, float approachSpeed,
         float damageScale, RagdollCore::PhysicalDefenseOutcome defenseOutcome, float regionScale = 1.0f,
         std::uint64_t physicalHitId = 0, int physicalAttackType = -1, PhysicalBlowShare share = {},
-        std::optional<float> nativeAttackStrength = std::nullopt);
+        std::optional<float> nativeAttackStrength = std::nullopt, bool suppressBlood = false);
 
     /// The same physical strike pipeline for an unarmed blow: the fist's
     /// approach speed is the hand-to-hand attack strength.
     std::optional<PhysicalWeaponDamageResult> applyPhysicalHandStrike(const MWWorld::Ptr& attacker,
         const MWWorld::Ptr& victim, const osg::Vec3f& hitPosition, float approachSpeed, float damageScale,
         RagdollCore::PhysicalDefenseOutcome defenseOutcome, float regionScale = 1.0f,
-        std::uint64_t physicalHitId = 0, PhysicalBlowShare share = {}, float strengthFloor = 0.0f);
+        std::uint64_t physicalHitId = 0, PhysicalBlowShare share = {}, float strengthFloor = 0.0f,
+        float strengthCap = 1.0f, bool suppressBlood = false);
 
     // Pure relationship query used before a physical contact is promoted to
     // combat. Unlike friendlyHit, this does not increment forgiveness state,

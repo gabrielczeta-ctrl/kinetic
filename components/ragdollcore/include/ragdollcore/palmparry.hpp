@@ -207,6 +207,65 @@ namespace RagdollCore
 
     std::string_view palmContactOutcomeName(PalmContactOutcome outcome);
     std::string_view palmPhaseName(PalmPhase phase);
+
+    // Unified bare-hand defense resolver (shared by both player and unarmed NPCs).
+    // Replaces the overlapping PalmParry + evaluateH2hGuardDefense forcefield
+    // with one coherent system:
+    //   - Timed RMB deflect (<= ~0.28 s or live physical palm reach): slaps incoming
+    //     punches or weapons aside, disrupts the attacker, and opens a counter window.
+    //   - Held RMB forearm shell: blocks upper/head/chest punches cleanly while
+    //     building arm strain (heavy hooks/overhands can guard-break!), leaves low
+    //     body shots partially open (BodyBypass), and only softens sharp weapons
+    //     (SoftenedBlade) so players/NPCs must time palm parries against steel.
+    enum class BareHandDefenseOutcome : std::uint8_t
+    {
+        None = 0,
+        TimedDeflect,
+        ShellBlock,
+        GuardBreak,
+        BodyBypass,
+        SoftenedBlade,
+    };
+
+    struct BareHandDefenseInput
+    {
+        bool mGuardActive = false;
+        bool mTimedWindow = false; // within timed parry window from guard raise
+        PalmContactOutcome mPalmOutcome = PalmContactOutcome::None;
+        float mPalmDamageScale = 1.0f;
+        float mPalmKnock = 0.0f;
+        float mPalmOpen = 0.0f;
+        float mFacingDot = 1.0f; // defender forward dot direction to attacker
+        bool mIncomingUnarmed = false;
+        bool mIncomingBodyShot = false; // abdomen/pelvis/leg hit or PunchKind::Body
+        bool mIncomingHeavy = false; // charged power punch, combo finisher, or 2H cleave
+        float mIncomingSpeed = 300.0f; // u/s
+        float mH2hSkill01 = 0.35f; // 0..1 (HandToHand / 100)
+        float mStancePalmBonus = 0.0f; // e.g. Monk +0.25, Boxing +0.12
+        float mFatigueRatio = 1.0f; // 0..1
+        float mCurrentStrain = 0.0f; // 0..1 current arm strain before this hit
+        float mWeaponWeight = 0.0f;
+        bool mTwoHanded = false;
+    };
+
+    struct BareHandDefenseResult
+    {
+        BareHandDefenseOutcome mOutcome = BareHandDefenseOutcome::None;
+        bool mHandled = false; // true whenever bare-hand guard interacted with this blow
+        bool mBlockedCleanly = false; // zero-flinch deflect or solid shell block
+        bool mBreaksGuard = false; // pops guard down + lockout
+        float mDamageScale = 1.0f;
+        float mImpulseScale = 1.0f;
+        float mStrainCost = 0.0f; // arm strain ratio added on this blow
+        float mCounterWindow = 0.0f; // seconds of counter-punch bonus granted (> 0 on deflect)
+        float mAttackerLockout = 0.0f; // seconds attacker cannot swing again
+        float mAttackerPushImpulse = 0.0f; // body reaction shove on attacker
+        float mWeaponKnock = 0.0f; // world hand knock offset on deflected attacker
+        bool mAwardH2hXp = false;
+    };
+
+    BareHandDefenseResult resolveBareHandDefense(const BareHandDefenseInput& input) noexcept;
+    std::string_view bareHandDefenseOutcomeName(BareHandDefenseOutcome outcome) noexcept;
 }
 
 #endif

@@ -1,13 +1,18 @@
 #include <ragdollcore/stridesim.hpp>
+#include <ragdollcore/rootstrength.hpp>
 #include <ragdollcore/tuning.hpp>
 #include <limits>
 
 #include <ragdollcore/activebody.hpp>
 #include <ragdollcore/contact.hpp>
-#include <ragdollcore/gaitcontroller.hpp>
+#include <ragdollcore/twoboneik.hpp>
+#include <ragdollcore/legstep.hpp>
 #include <ragdollcore/runtimeprofile.hpp>
 #include <ragdollcore/scenario.hpp>
+#include <ragdollcore/rootstrength.hpp>
 #include <ragdollcore/roottarget.hpp>
+#include <ragdollcore/stride.hpp>
+#include <ragdollcore/unitmodel.hpp>
 #include <ragdollcore/uprightholder.hpp>
 
 // clang-format off
@@ -646,6 +651,12 @@ namespace RagdollCore
     {
         if (!mValid)
             return;
+        if (mSettings.mCapsuleAcceleration > 0.0f)
+        {
+            const JPH::Vec3 change = mRequestGoal - mRequest;
+            const float most = mSettings.mCapsuleAcceleration * sStep;
+            mRequest = change.Length() > most ? mRequest + change.Normalized() * most : mRequestGoal;
+        }
         JPH::PhysicsSystem& physics = mWorld->mPhysics;
         if (mLimp)
         {
@@ -708,39 +719,6 @@ namespace RagdollCore
         for (std::size_t side = 0; side < 2; ++side)
             if (const auto low = mRagdoll->getPoseBodyFloorHeight(mPhysicsPose, mLegs[side].mFoot))
                 grounded[side] = *low < 2.0f;
-        std::array<bool, 2> routed = grounded;
-        if (mSettings.mGameRootSupport)
-        {
-            for (std::size_t side = 0; side < 2; ++side)
-            {
-                routed[side] = false;
-                for (const auto& contact : mWorld->mContacts)
-                    if (contact.mBodyIndex == mLegs[side].mFoot && contact.hasSupport())
-                        routed[side] = true;
-            }
-            if (mFootfallController && mRequest.Length() < 15.0f && routed[0] && routed[1])
-            {
-                const auto& feet = mFootfallController->feet();
-                if (feet[0].mSwinging && !feet[1].mSwinging)
-                    routed[0] = false;
-                else if (feet[1].mSwinging && !feet[0].mSwinging)
-                    routed[1] = false;
-            }
-        }
-        for (std::size_t side = 0; side < 2; ++side)
-            mRagdoll->setSoftRootGrounded(mLegs[side].mFoot, routed[side]);
-        // The walking share, eased over 0.3 s as the game's (11-06 parity: the
-        // sim switched it in one step, and a run slowing to a walk lost 0.6 of
-        // its support at once).
-        {
-            const float asked = mRequest.Length();
-            const bool walking = asked >= 15.0f && asked <= 150.0f && (grounded[0] || grounded[1]);
-            const float want = walking ? mSettings.mWalkSupport : 1.0f;
-            mRootWalkSupport += std::clamp(want - mRootWalkSupport, -sStep / 0.3f, sStep / 0.3f);
-        }
-        mRagdoll->setSoftRootSupport(
-            (mSettings.mGameRootSupport || grounded[0] || grounded[1] ? 1.0f : 0.0f) * mRootWalkSupport);
-
         // The PGC budget: whole strength while fast (only the horizontal hold
         // budgeted), the standing or moving share otherwise.
         const float bodySpeed = JPH::Vec3(bodyVelocity(mPelvis).GetX(), bodyVelocity(mPelvis).GetY(), 0.0f).Length();
@@ -761,7 +739,10 @@ namespace RagdollCore
         else if (speed > mSettings.mMoveVertical)
         {
             mRagdoll->setSoftRootStrength(1.0f);
-            mRagdoll->setSoftRootHorizontalScale(mSettings.mMovingStrength);
+            JPH::Vec3 trail(bodyPosition(mPelvis) - mCapsule);
+            trail.SetZ(0.0f);
+            mRagdoll->setSoftRootHorizontalScale(
+                rootCatchUpShare(mSettings.mMovingStrength, trail.Length(), mSettings.mCatchUp));
         }
         else
         {
@@ -808,77 +789,197 @@ namespace RagdollCore
         input.mFootSlip = slip;
         if (mSettings.mTrace)
             input.mTrace = [this](const std::string& line) { mSettings.mTrace(line + " actor=\"sim\""); };
-        if (mSettings.mPlanner)
-            plan(yaw);
-        const bool legsLeading = legsLeadNow();
-        FootfallCommand command;
-        bool commanded = false;
-        if (mSettings.mTransfer && legsLeading && !mSettings.mPlanner)
-        {
-            command.mHoldClock = true;
-            commanded = true;
-            const auto& feet = mFootfallController->feet();
-            if (feet[0].mSwinging || feet[1].mSwinging)
+        // The legs' step, in the game's order (legstep.hpp). The sim has no
+        // balance catches, swing spring or legs' health, and its planner,
+        // weight transfer and swing aim are its own experiments: they command
+        // Footfall where the game's other areas do, ahead of the step.
+        const auto commandAhead = [&] {
+            if (mSettings.mPlanner)
+                plan(yaw);
+            const bool legsLeading = legsLeadNow();
+            FootfallCommand command;
+            bool commanded = false;
+            if (mSettings.mTransfer && legsLeading && !mSettings.mPlanner)
             {
-                mNextSwing.reset();
-                mTransferElapsed = 0.0f;
+                command.mHoldClock = true;
+                commanded = true;
+                const auto& feet = mFootfallController->feet();
+                if (feet[0].mSwinging || feet[1].mSwinging)
+                {
+                    mNextSwing.reset();
+                    mTransferElapsed = 0.0f;
+                }
+                else
+                {
+                    if (!mNextSwing)
+                    {
+                        const JPH::RVec3 left = bodyPosition(mLegs[0].mFoot), right = bodyPosition(mLegs[1].mFoot);
+                        mNextSwing = strideFirstFootIsLeft({ static_cast<float>(left.GetX()), static_cast<float>(left.GetY()) },
+                                         { static_cast<float>(right.GetX()), static_cast<float>(right.GetY()) },
+                                         { mRequest.GetX(), mRequest.GetY() }, false)
+                            ? 0
+                            : 1;
+                    }
+                    mTransferElapsed += sStep;
+                    const auto measuredFootLoadFraction = [&]() -> std::optional<float> {
+                        const float denom = mSettings.mTotalMass * UnitModel::GravityUnitsPerSecondSquared * sStep;
+                        if (!std::isfinite(denom) || denom <= 0.0f)
+                            return std::nullopt;
+                        float impulse = 0.0f;
+                        for (const auto& contact : mWorld->mContacts)
+                        {
+                            if (contact.mBodyIndex != mLegs[*mNextSwing].mFoot || !contact.hasSupport()
+                                || !contact.mNormalImpulse)
+                                continue;
+                            if (!std::isfinite(*contact.mNormalImpulse) || *contact.mNormalImpulse < 0.0f)
+                                return std::nullopt;
+                            impulse += *contact.mNormalImpulse;
+                        }
+                        const float fraction = impulse / denom;
+                        return std::isfinite(fraction) ? std::optional<float>(fraction) : std::nullopt;
+                    };
+                    const float load = measuredFootLoadFraction().value_or(1.0f);
+                    const bool unloaded = load < mSettings.mTransferLoad;
+                    if (unloaded || mTransferElapsed >= mSettings.mTransferTime)
+                    {
+                        command.mSwingNow = *mNextSwing;
+                        command.mSwingTime = mSettings.mTransferSwingTime;
+                        (unloaded ? mTransferLifts : mTransferTimeouts) += 1;
+                    }
+                }
             }
-            else
+            if (mSettings.mLegsLeadAimSwing && mSettings.mLegsLeadLeash > 0.0f && !mSettings.mPlanner)
             {
-                if (!mNextSwing)
+                const JPH::RVec3 pelvis = bodyPosition(mPelvis);
+                const JPH::RVec3 lead(mCapsule.GetX() - pelvis.GetX(), mCapsule.GetY() - pelvis.GetY(), 0.0);
+                for (std::size_t side = 0; side < 2; ++side)
                 {
-                    const JPH::RVec3 left = bodyPosition(mLegs[0].mFoot), right = bodyPosition(mLegs[1].mFoot);
-                    mNextSwing = strideFirstFootIsLeft({ static_cast<float>(left.GetX()), static_cast<float>(left.GetY()) },
-                                     { static_cast<float>(right.GetX()), static_cast<float>(right.GetY()) },
-                                     { mRequest.GetX(), mRequest.GetY() }, false)
-                        ? 0
-                        : 1;
-                }
-                mTransferElapsed += sStep;
-                const float load = calculateMeasuredFootNormalLoadFraction(mWorld->mContacts, mLegs[*mNextSwing].mFoot,
-                    mSettings.mTotalMass, UnitModel::GravityUnitsPerSecondSquared, sStep)
-                                       .value_or(1.0f);
-                const bool unloaded = load < mSettings.mTransferLoad;
-                if (unloaded || mTransferElapsed >= mSettings.mTransferTime)
-                {
-                    command.mSwingNow = *mNextSwing;
-                    command.mSwingTime = mSettings.mTransferSwingTime;
-                    (unloaded ? mTransferLifts : mTransferTimeouts) += 1;
+                    const auto& foot = mFootfallController->feet()[side];
+                    if (!foot.mSwinging)
+                        mSwingAimed[side] = false;
+                    else if (!mSwingAimed[side])
+                    {
+                        command.mLanding[side] = foot.mTarget + lead;
+                        mSwingAimed[side] = commanded = true;
+                    }
                 }
             }
-        }
-        if (mSettings.mLegsLeadAimSwing && mSettings.mLegsLeadLeash > 0.0f && !mSettings.mPlanner)
-        {
-            const JPH::RVec3 pelvis = bodyPosition(mPelvis);
-            const JPH::RVec3 lead(mCapsule.GetX() - pelvis.GetX(), mCapsule.GetY() - pelvis.GetY(), 0.0);
+            if (commanded)
+                mFootfallController->command(command);
+        };
+        // The leg springs Footfall asks for (as applyFootfallLibrarySprings):
+        // Footfall only fills output.mSprings[side] when mSpringsChanged[side]
+        // is true; applying it unconditionally overwrote active swing springs
+        // back to {1, 1, 1} on every steady frame of the swing.
+        const auto applyLegSprings = [&](const FootfallOutput& output) {
             for (std::size_t side = 0; side < 2; ++side)
             {
-                const auto& foot = mFootfallController->feet()[side];
-                if (!foot.mSwinging)
-                    mSwingAimed[side] = false;
-                else if (!mSwingAimed[side])
+                if (!output.mSpringsChanged[side])
+                    continue;
+                const auto& springs = output.mSprings[side];
+                for (const std::size_t body : { mLegs[side].mHip, mLegs[side].mKnee })
                 {
-                    command.mLanding[side] = foot.mTarget + lead;
-                    mSwingAimed[side] = commanded = true;
+                    const float give = body == mLegs[side].mKnee ? springs.mKneeGive : 1.0f;
+                    mRagdoll->setMotorSpring(body, mProfileSprings[body].first * springs.mStiffness * give,
+                        mProfileSprings[body].second * springs.mDamping);
                 }
             }
-        }
-        if (commanded)
-            mFootfallController->command(command);
-        mDrivePose = mBasePose;
-        mFootfallOutput = {};
-        mFootfallController->step(input, mDrivePose, mFootfallOutput);
-
-        // The leg springs Footfall asks for (as applyFootfallLibrarySprings).
-        for (std::size_t side = 0; side < 2; ++side)
+        };
+        struct Port final : LegStepPort
         {
-            const auto& springs = mFootfallOutput.mSprings[side];
-            for (const std::size_t body : { mLegs[side].mHip, mLegs[side].mKnee })
+            std::function<void()> mAhead;
+            std::function<void(const FootfallOutput&)> mStepped;
+            std::optional<StepSource> stepAhead(const FootfallInput&) override
             {
-                const float give = body == mLegs[side].mKnee ? springs.mKneeGive : 1.0f;
-                mRagdoll->setMotorSpring(body, mProfileSprings[body].first * springs.mStiffness * give,
-                    mProfileSprings[body].second * springs.mDamping);
+                mAhead();
+                return std::nullopt;
             }
+            void footfallStepped(const FootfallOutput& output, bool) override { mStepped(output); }
+        } port;
+        port.mAhead = commandAhead;
+        port.mStepped = applyLegSprings;
+        mDrivePose = mBasePose;
+        stepLegs(port, *mFootfallController, LegStepSettings{}, LegStepMode::Walking, input, mDrivePose,
+            mFootfallOutput);
+        // Open forward hip flexion asymmetrically while grounded fast sprint is
+        // active: authored rear stop stays intact behind vertical, while forward
+        // flexion opens to 1.45 rad once the exact hip->knee thigh vector swings forward.
+        {
+            const float sb = std::clamp(mFootfallOutput.mFastSprintBlend, 0.0f, 1.0f);
+            if (sb > 0.0f || mFastSprintLimitsModified)
+            {
+                for (std::size_t side = 0; side < 2; ++side)
+                {
+                    const std::size_t hip = mLegs[side].mHip;
+                    if (hip < mProfile.mBodies.size() && mProfile.mBodies[hip].mConstraint)
+                    {
+                        const auto& c = *mProfile.mBodies[hip].mConstraint;
+                        const float planeCone
+                            = fastSprintHipPlaneCone(c.mPlaneHalfConeAngle, mFootfallOutput.mThighForwardRad[side], sb);
+                        mRagdoll->setSwingTwistJointLimits(
+                            hip, c.mNormalHalfConeAngle, planeCone, c.mTwistMinAngle, c.mTwistMaxAngle);
+                    }
+                    const float torqueScale = sb > 0.0f ? mFootfallOutput.mFastSprintTorqueScale[side] : 1.0f;
+                    for (const std::size_t body : { mLegs[side].mHip, mLegs[side].mKnee })
+                    {
+                        if (body >= mProfile.mBodies.size() || !mProfile.mBodies[body].mConstraint)
+                            continue;
+                        const auto& c = *mProfile.mBodies[body].mConstraint;
+                        const float limit = c.mMotor.mMaximumTorque * torqueScale;
+                        if (c.mType == ConstraintType::Hinge)
+                            mRagdoll->setMotorTorqueLimits(
+                                body, JPH::Vec3(-limit, 0.0f, 0.0f), JPH::Vec3(limit, 0.0f, 0.0f));
+                        else
+                            mRagdoll->setMotorTorqueLimits(
+                                body, JPH::Vec3(-limit, -limit, -limit), JPH::Vec3(limit, limit, limit));
+                    }
+                }
+                mFastSprintLimitsModified = sb > 0.0f;
+            }
+        }
+
+        // The weight the root carries and the feet it goes down through, by
+        // the game's rules in the game's place: after the legs step, the
+        // support then the routing (rootstep.hpp stepRootTarget, stage 4).
+        // The sim ran its own copies before its legs step, so the standing
+        // unroute read last step's swings. The game's settings the sim uses:
+        // no air fade, limp or swing/lift unroute; the walking share eased
+        // over 0.3 s (11-06 parity); the Footfall standing unroute with the
+        // game's routing (a foot with a supporting contact routes the weight).
+        // Off, a foot within 2 units of the floor routes it and the support
+        // follows any grounded foot, as before.
+        {
+            RootSupportSettings supportSettings;
+            supportSettings.mWalkSupport = mSettings.mWalkSupport;
+            RootSupportInput supportInput;
+            supportInput.mGroundContact = grounded[0] || grounded[1];
+            supportInput.mFootfall = true;
+            supportInput.mRequestSpeed = mRequest.Length();
+            RootSupportState supportState{ 1.0f, 1.0f, mRootWalkSupport };
+            const float support = updateRootSupport(supportInput, supportSettings, supportState, sStep);
+            mRootWalkSupport = supportState.mWalk;
+            mRagdoll->setSoftRootSupport(
+                (mSettings.mGameRootSupport || grounded[0] || grounded[1] ? 1.0f : 0.0f) * support);
+
+            std::array<bool, 2> routed = grounded;
+            if (mSettings.mGameRootSupport)
+            {
+                FootRouteInput routeInput;
+                for (std::size_t side = 0; side < 2; ++side)
+                    for (const auto& contact : mWorld->mContacts)
+                        if (contact.mBodyIndex == mLegs[side].mFoot && contact.hasSupport())
+                            routeInput.mTouching[side] = true;
+                routeInput.mRequestSpeed = mRequest.Length();
+                routeInput.mFootfall = mFootfallController != nullptr;
+                if (mFootfallController)
+                    for (std::size_t side = 0; side < 2; ++side)
+                        routeInput.mSwinging[side] = mFootfallController->feet()[side].mSwinging;
+                FootRouteSettings routeSettings;
+                FootRouteState routeState;
+                routed = routeRootFeet(routeInput, routeSettings, routeState, sStep);
+            }
+            for (std::size_t side = 0; side < 2; ++side)
+                mRagdoll->setSoftRootGrounded(mLegs[side].mFoot, routed[side]);
         }
 
         // The root target: the drive pose's pelvis, lowered by the gait's drop.
@@ -898,6 +999,30 @@ namespace RagdollCore
             }
             at.SetZ(at.GetZ() - mFootfallController->pelvisDrop() - mSettings.mRootLower);
             const auto rotation = mRagdoll->getWorldBodyRotation(mDrivePose, mPelvis);
+            mRagdoll->setSoftRootMoveTeleportSpeed(std::max(2000.0f, speed * 2.5f));
+            mRagdoll->ensureMaxLinearVelocity(speed > 2200.0f ? (speed * 1.5f + 500.0f) : 0.0f);
+            mRagdoll->setLinearDampingScale(1.0f - std::clamp((speed - 360.0f) / 340.0f, 0.0f, 1.0f));
+            if (speed > 360.0f)
+                mRagdoll->setSoftRootFieldShare(std::clamp((speed - 360.0f) / 240.0f, 0.0f, 1.0f));
+            // Mirror root.inl's high-speed uniform inertial momentum assist when
+            // testing boosted speeds (> 450 u/s) with fast capsule acceleration.
+            if (speed > 450.0f && mSettings.mCapsuleAcceleration > 1400.0f)
+            {
+                const float superBlend = std::clamp((speed - 450.0f) / 150.0f, 0.0f, 1.0f);
+                const JPH::Vec3 pelvisVel = bodyVelocity(mPelvis);
+                const JPH::Vec3 desired(mRequest.GetX(), mRequest.GetY(), 0.0f);
+                const JPH::Vec3 actual(pelvisVel.GetX(), pelvisVel.GetY(), 0.0f);
+                const JPH::Vec3 posErr(static_cast<float>(mCapsule.GetX() - bodyPosition(mPelvis).GetX()),
+                    static_cast<float>(mCapsule.GetY() - bodyPosition(mPelvis).GetY()), 0.0f);
+                JPH::Vec3 accel = (desired - actual) * 6.5f + posErr * 12.0f;
+                const float maxAccel = std::max(1600.0f, speed * 6.0f);
+                if (accel.Length() > maxAccel && accel.Length() > 1e-4f)
+                    accel *= maxAccel / accel.Length();
+                const auto& masses = mRagdoll->getBodyMasses();
+                for (std::size_t i = 0; i < masses.size(); ++i)
+                    if (masses[i] > 0.0f)
+                        mRagdoll->applyExternalBodyWrench(i, accel * (masses[i] * superBlend), JPH::Vec3::sZero());
+            }
             mRagdoll->moveRootKinematic(at, rotation ? *rotation : facing, sStep);
         }
         if (mSettings.mGameFootGrip)
@@ -906,10 +1031,31 @@ namespace RagdollCore
                 const char* text = tuningText("OPENMW_RAGDOLL_PINNED_FOOT_FRICTION");
                 return text ? static_cast<float>(std::atof(text)) : 2.0f;
             });
+            // As the game (root.cpp, gripDecided): full pinned sole grip up to 80 u/s
+            // below sHipRelativeRunSpeed, so real floor friction assists stepHoldFoot,
+            // then eased to 0.55 at +130. Unlike the game, no 2.6 floor below the start.
+            constexpr float frictionStart = sHipRelativeRunSpeed - 80.0f;
+            float frictionCap = 10.0f;
+            if (!mFootfallOutput.mGroundedFastSprint && speed > frictionStart)
+            {
+                if (speed <= sHipRelativeRunSpeed + 130.0f)
+                {
+                    const float u = std::clamp((speed - frictionStart) / 210.0f, 0.0f, 1.0f);
+                    frictionCap = 2.6f + (0.55f - 2.6f) * (u * u * (3.0f - 2.0f * u));
+                }
+                else
+                {
+                    const float glideShare = std::clamp((speed - (sHipRelativeRunSpeed + 130.0f)) / 900.0f, 0.0f, 1.0f);
+                    const float remain = 1.0f - glideShare;
+                    frictionCap = std::max(0.005f, 0.55f * remain * remain);
+                }
+            }
+            const float pinnedScale = std::min(pinnedGrip_tuned.get(), frictionCap);
+            const float swingScale = std::min(0.05f, pinnedScale);
             for (std::size_t side = 0; side < 2; ++side)
                 mRagdoll->setBodyFrictionScale(mLegs[side].mFoot,
-                    mFootfallOutput.mPinned[side]         ? pinnedGrip_tuned.get()
-                        : mFootfallOutput.mSwinging[side] ? 0.05f
+                    mFootfallOutput.mPinned[side]         ? pinnedScale
+                        : mFootfallOutput.mSwinging[side] ? swingScale
                                                           : 1.0f);
         }
         mRagdoll->driveToPoseUsingMotors(mDrivePose);
@@ -929,10 +1075,11 @@ namespace RagdollCore
                 const auto found = velocities.find(body);
                 return found == velocities.end() ? JPH::Vec3::sZero() : found->second * feed_tuned.get();
             };
+            const float feedMaxSpeed = std::clamp(12.0f + (speed - 310.0f) * 0.048f, 12.0f, 34.0f);
             const auto feed = [&](std::size_t body, JPH::Vec3 relative) {
                 relative *= gain_tuned.get();
-                if (relative.Length() > 12.0f)
-                    relative *= 12.0f / relative.Length();
+                if (relative.Length() > feedMaxSpeed)
+                    relative *= feedMaxSpeed / relative.Length();
                 if (const auto world = mRagdoll->getWorldVector(relative))
                     mRagdoll->setMotorTargetAngularVelocity(body, *world);
             };
@@ -1071,6 +1218,98 @@ namespace RagdollCore
                 if (out->mFootForce[0] || out->mFootForce[1])
                     mRagdoll->applyExternalBodyWrench(mPelvis,
                         JPH::Vec3(out->mPelvisForce.mX, out->mPelvisForce.mY, out->mPelvisLift), JPH::Vec3::sZero());
+            }
+        }
+        // The game's production PGC swing spring (stepStrideSwingSpring).
+        if (mSettings.mGameSwingSpringFrequency > 0.0f && !mLimp)
+        {
+            const auto& masses = mRagdoll->getBodyMasses();
+            const auto& feet = mFootfallController->feet();
+            StrideSpringInput spring;
+            spring.mFrequency = mSettings.mGameSwingSpringFrequency;
+            spring.mSpringOverride = mSettings.mGameSwingSpringOverride;
+            spring.mRunSpeed = speed;
+            spring.mScoped = false;
+            spring.mScopedDt = sStep;
+            spring.mHighSpeedRelativeBlend = mFootfallOutput.mHighSpeedRelativeBlend;
+            spring.mFastSprintBlend = mFootfallOutput.mFastSprintBlend;
+            spring.mTurnSpringBlend = mFootfallOutput.mTurnSpringBlend;
+            const JPH::Vec3 rawPelvisVel = bodyVelocity(mPelvis);
+            const JPH::Vec3 pelvisHorizVel(rawPelvisVel.GetX(), rawPelvisVel.GetY(), 0.0f);
+            if (mPelvis < masses.size())
+                spring.mPelvisMass = masses[mPelvis];
+            for (std::size_t side = 0; side < 2; ++side)
+            {
+                const FootfallLeg& leg = mLegs[side];
+                StrideSpringFoot& f = spring.mFeet[side];
+                f.mSwinging = feet[side].mSwinging;
+                f.mValid = leg.mFoot < masses.size() && leg.mKnee < masses.size() && leg.mHip < masses.size();
+                if (!f.mValid)
+                    continue;
+                const JPH::RVec3 at = bodyPosition(leg.mFoot);
+                const JPH::Vec3 vel = bodyVelocity(leg.mFoot);
+                f.mFoot = { static_cast<float>(at.GetX()), static_cast<float>(at.GetY()) };
+                f.mFootVelocity = { vel.GetX(), vel.GetY() };
+                f.mLiftOff = { static_cast<float>(feet[side].mPin.GetX()), static_cast<float>(feet[side].mPin.GetY()) };
+                const JPH::RVec3& landing
+                    = (!feet[side].mTargetHeld
+                          && (mFootfallOutput.mHighSpeedRelativeBlend > 0.0f || mFootfallOutput.mFastSprintBlend > 0.0f))
+                    ? feet[side].mWorldTarget
+                    : feet[side].mTarget;
+                f.mLanding = { static_cast<float>(landing.GetX()), static_cast<float>(landing.GetY()) };
+                f.mPhase = feet[side].mPhase;
+                f.mDuration = feet[side].mDuration;
+                f.mLegMass = masses[leg.mHip] + masses[leg.mKnee] + masses[leg.mFoot];
+                f.mFootMass = masses[leg.mFoot];
+                f.mSwingStarted = mFootfallOutput.mSwingStarted[side];
+                f.mTargetHeld = feet[side].mTargetHeld;
+                f.mHighSpeedGoal = mFootfallOutput.mHighSpeedSwingGoal[side];
+                f.mHighSpeedGoalVelocity = pelvisHorizVel + mFootfallOutput.mHighSpeedSwingRelativeVelocity[side];
+                f.mTurnGoal = mFootfallOutput.mTurnSwingGoal[side];
+                f.mTurnGoalVelocity = mFootfallOutput.mTurnSwingVelocity[side];
+                f.mPawFinish = mFootfallOutput.mSwingPawFinish[side];
+            }
+            const auto springs = stepStrideSwingSpring(spring, mGameSwingGoalVelocity);
+            for (std::size_t side = 0; side < 2; ++side)
+                if (springs[side])
+                {
+                    mRagdoll->applyExternalBodyWrench(mLegs[side].mFoot,
+                        JPH::Vec3(springs[side]->mFootForce.mX, springs[side]->mFootForce.mY, 0.0f),
+                        JPH::Vec3::sZero());
+                    mRagdoll->applyExternalBodyWrench(mPelvis,
+                        JPH::Vec3(springs[side]->mPelvisForce.mX, springs[side]->mPelvisForce.mY, 0.0f),
+                        JPH::Vec3::sZero());
+                }
+        }
+        // The game's planted-foot hold (stepHoldFoot) with the same high-speed release.
+        if (mSettings.mGameStepHold && !mLimp)
+        {
+            const JPH::Vec3 pelvisVel = bodyVelocity(mPelvis);
+            const float sprintHoldSpeed
+                = std::max(speed, std::hypot(pelvisVel.GetX(), pelvisVel.GetY()));
+            const bool highSpeedSprintHold = !mFootfallOutput.mGroundedFastSprint
+                && (sprintHoldSpeed > sHipRelativeRunSpeed || mFootfallOutput.mHighSpeedRelativeBlend > 0.05f);
+            if (highSpeedSprintHold)
+                mGameStepHoldPlant = {};
+            else
+            {
+                const auto& masses = mRagdoll->getBodyMasses();
+                const auto& feet = mFootfallController->feet();
+                for (std::size_t side = 0; side < 2; ++side)
+                {
+                    StepHoldFoot holdFoot;
+                    holdFoot.mHeld = grounded[side] && mFootfallOutput.mPinned[side] && !feet[side].mSwinging;
+                    if (holdFoot.mHeld)
+                    {
+                        holdFoot.mAt = bodyPosition(mLegs[side].mFoot);
+                        holdFoot.mVelocity = bodyVelocity(mLegs[side].mFoot);
+                        holdFoot.mMass = masses[mLegs[side].mFoot];
+                    }
+                    const StepHoldStep hold
+                        = stepHoldFoot(mGameStepHoldPlant[side], holdFoot, mSettings.mTotalMass, 1.0f, sStep);
+                    if (holdFoot.mHeld)
+                        mRagdoll->applyExternalBodyWrench(mLegs[side].mFoot, hold.mForce, JPH::Vec3::sZero());
+                }
             }
         }
         // The game's upright spine torque (mUprightSpine): under the held root

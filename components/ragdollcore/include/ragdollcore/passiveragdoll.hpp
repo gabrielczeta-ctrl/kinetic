@@ -308,9 +308,12 @@ namespace RagdollCore
         void setSoftRootHorizontalScale(float scale) { mSoftRootHorizontalScale = std::clamp(scale, 0.0f, 1.0f); }
         // The whole-body drive's share (ActiveBodyInput::mFieldShare).
         void setSoftRootFieldShare(float share) { mSoftRootFieldShare = std::clamp(share, 0.0f, 1.0f); }
+        float getSoftRootFieldShare() const { return mSoftRootFieldShare; }
         // Caps the pelvis anchor's spring frequency (0 = no cap): getting up,
         // a stiff anchor snapped the lying pelvis to the clip and flipped it.
         void setSoftAnchorFrequencyCap(float cap) { mSoftAnchorFrequencyCap = cap; }
+        // RXN2_PELVIS_HOLD: a factor on the pelvis anchor's torque cap (1 = as set).
+        void setSoftAnchorTorqueScale(float scale) { mSoftAnchorTorqueScale = scale; }
         // 0..1: fraction of weight the feet can pass to the ground (0 in the
         // air, so a held body still falls when nothing supports it).
         void setSoftRootSupport(float support);
@@ -325,6 +328,26 @@ namespace RagdollCore
             mSoftRootJumpCap = upCapScale;
             mSoftRootJumpTeleportSpeed = teleportSpeed;
         }
+        // Raises the non-jump teleport cutoff when locomotion itself moves
+        // faster than the default 2000 u/s (e.g. Fortify Speed / console speed).
+        void setSoftRootMoveTeleportSpeed(float teleportSpeed)
+        {
+            mSoftRootMoveTeleportSpeed = std::isfinite(teleportSpeed) ? std::max(2000.0f, teleportSpeed) : 2000.0f;
+        }
+        // Ensures every dynamic ragdoll body has at least `minimumSpeed` u/s
+        // linear velocity headroom in Jolt (default builder cap is 45 m/s =
+        // ~3150 u/s; high Fortify Speed or launch speeds need higher headroom).
+        bool ensureMaxLinearVelocity(float minimumSpeed);
+        // Scales every dynamic body's Jolt linear damping relative to its
+        // authored profile value (0..1). Faded toward 0 during high-speed
+        // active running (> 360 u/s) so world-space viscous drag does not
+        // pull swinging legs and arms backward like wind resistance.
+        bool setLinearDampingScale(float scale);
+        // COMBAT_GROUNDING (activebody.hpp CombatGroundingSettings): while
+        // > 0 the air catch waits this many seconds more before it gives an
+        // upper body with no grounded foot its support back (0 = as before).
+        // The entry sets it while a fighting NPC's capsule stands on the ground.
+        void setSoftRootAirCatchHold(float seconds) { mSoftRootAirCatchHold = std::max(0.0f, seconds); }
         // Part of the target's velocity that is not locomotion (the capsule
         // following the body). It is left out of the velocity feed-forward;
         // feeding it forward made body and capsule chase each other.
@@ -332,6 +355,9 @@ namespace RagdollCore
         // Bodies that carry the soft-root correction: upper (translation and
         // weight) and torso (rotation), indexed like the ragdoll bodies.
         void setSoftRootBodies(std::vector<bool> upper, std::vector<bool> torso, std::vector<bool> feet);
+        // Per body: index of the body that takes this body's soft-root force
+        // instead (-1 = its own); empty = every body its own.
+        void setSoftRootForceTargets(std::vector<int> targets) { mSoftRootForceTargets = std::move(targets); }
         // Per body: a foot currently in ground contact (for ground routing).
         void setSoftRootGrounded(std::size_t bodyIndex, bool grounded);
         // Object layer for the soft-root anchor body (must collide with nothing).
@@ -384,7 +410,9 @@ namespace RagdollCore
         // Jolt local frames as driveToPoseUsingMotors; not an unsigned bend.
         // Does not activate bodies, replace motor scratch or set any target.
         std::optional<float> getPoseHingeAngle(const RagdollPose& pose, std::size_t bodyIndex) const;
-        bool captureTelemetry(RagdollTelemetry& out) const;
+        // noLock=true uses GetBodyLockInterfaceNoLock() and is ONLY valid on the
+        // simulation thread outside PhysicsSystem::Update() (never from Lua/render threads).
+        bool captureTelemetry(RagdollTelemetry& out, bool noLock = false) const;
         // Instantaneous momentum about the whole-ragdoll COM, using actual
         // Jolt mass/inertia and both body spin and orbital momentum. Unlike
         // impulse reconstruction, this observation also supports CCD states.
@@ -483,6 +511,14 @@ namespace RagdollCore
         {
             float mMaximumTorque = 0, mFrequency = 0, mDamping = 0, mTargetError = 0;
             int mState = -1;
+            // Swing-twist only (ARMABS_TRACE): the joint's current and target
+            // rotation in constraint space, the last step's motor impulse
+            // (child constraint axes x=twist, y, z), the limit impulses, and
+            // whether the motor damps against the world rate.
+            JPH::Quat mCurrentCS = JPH::Quat::sIdentity(), mTargetCS = JPH::Quat::sIdentity();
+            JPH::Vec3 mMotorLambda = JPH::Vec3::sZero();
+            float mTwistLambda = 0, mSwingYLambda = 0, mSwingZLambda = 0;
+            bool mWorldReference = false;
         };
         std::optional<MotorDebug> getMotorDebug(std::size_t bodyIndex) const;
         // Exact reversible limits in the MotorDriveTelemetry axis convention:
@@ -647,6 +683,7 @@ namespace RagdollCore
         bool applySoftRootWrench(JPH::RVec3Arg position, JPH::QuatArg rotation, float duration);
         SoftRootSettings mSoftRoot;
         float mSoftAnchorFrequencyCap = 0.0f;
+        float mSoftAnchorTorqueScale = 1.0f;
         float mSoftRootStrength = 1.0f;
         float mSoftRootHorizontalScale = 1.0f;
         float mSoftRootFieldShare = 0.0f;
@@ -658,11 +695,16 @@ namespace RagdollCore
         std::vector<bool> mSoftRootUpper;
         std::vector<bool> mSoftRootTorso;
         std::vector<bool> mSoftRootFeet;
+        std::vector<int> mSoftRootForceTargets;
         std::vector<bool> mSoftRootGrounded;
         float mSoftRootAirborneTime = 0.0f;
+        float mSoftRootAirCatchHold = 0.0f;
         bool mSoftRootJumping = false;
         float mSoftRootJumpCap = 1.0f;
         float mSoftRootJumpTeleportSpeed = 2000.0f;
+        float mSoftRootMoveTeleportSpeed = 2000.0f;
+        float mCurrentMaxLinearVelocity = 0.0f;
+        float mLinearDampingScale = 1.0f;
         void destroySoftAnchor();
         bool driveSoftAnchor(JPH::RVec3Arg position, JPH::QuatArg rotation, float duration, float torqueLimit);
         std::optional<JPH::ObjectLayer> mSoftAnchorLayer;
@@ -673,6 +715,7 @@ namespace RagdollCore
         JPH::Quat mInverseReferenceRotation;
         float mInverseUniformScale;
         std::vector<float> mBodyMasses;
+        std::vector<std::pair<std::size_t, std::size_t>> mConstraintBodyIndices;
         std::optional<KillingImpulse> mPendingKillingImpulse;
         std::vector<JPH::Mat44> mPoseScratch;
         std::unique_ptr<JPH::SkeletonPose> mMotorPose;

@@ -52,7 +52,10 @@ namespace RagdollCore
         if (input.mKind == BlowKind::Point)
             result.mCutEnergy *= s.mPointShare;
 
-        const bool shallow = vn < s.mShallowRatio * vt;
+        const float shallowRatio = (std::isfinite(input.mShallowRatioOverride) && input.mShallowRatioOverride > 0.0f)
+            ? input.mShallowRatioOverride
+            : s.mShallowRatio;
+        const bool shallow = vn < shallowRatio * vt;
         // Blunt weapons and fists never cut: square, they stop; shallow,
         // they glance off.
         if (input.mKind == BlowKind::Blunt || input.mKind == BlowKind::Fist || input.mKind == BlowKind::Scripted)
@@ -65,12 +68,16 @@ namespace RagdollCore
         // An edge sliding along flesh is a draw cut, the best cut there is,
         // not a glance (FIX-08 10-07: sweeping claymore cuts paid 30%); it
         // glances off a hard slot when shallow or with the flat. A point
-        // skids off anything when shallow. A touch under the cut energy is a
-        // nick, judged against flesh (on mail a weak cut is still a blunt
-        // blow, a stop).
+        // skids off hard armor when shallow (and off soft targets unless
+        // mAllowObliquePointOnSoft is set for dedicated spear thrusts).
         const bool flat = input.mKind == BlowKind::Edge && alignment < s.mMisalignedEdge;
-        const bool skids = shallow && (input.mKind == BlowKind::Point || hardness >= 0.5f);
-        if (skids || (flat && hardness >= 0.5f) || result.mEnergy < 0.3f * s.mCutEnergySoft)
+        const bool pointSkids
+            = input.mKind == BlowKind::Point && (!input.mAllowObliquePointOnSoft || hardness >= 0.45f);
+        const bool skids = shallow && (pointSkids || hardness >= 0.5f);
+        const float minNickEnergy = (input.mKind == BlowKind::Point && input.mAllowObliquePointOnSoft)
+            ? (0.15f * s.mCutEnergySoft)
+            : (0.3f * s.mCutEnergySoft);
+        if (skids || (flat && hardness >= 0.5f) || result.mEnergy < minNickEnergy)
         {
             result.mOutcome = BodyContactOutcome::Glance;
             result.mSpeedAfter = vt;
@@ -101,6 +108,36 @@ namespace RagdollCore
         const float share = std::clamp(over / std::max(1e-3f, s.mCleaveEnergy), 0.0f, 1.0f);
         result.mHoldTime = s.mBiteHoldMin + (s.mBiteHoldMax - s.mBiteHoldMin) * share;
         return result;
+    }
+
+    BodyContactResult makeMissedRollGlance(float glanceShare, float tangentSpeed) noexcept
+    {
+        BodyContactResult result;
+        result.mOutcome = BodyContactOutcome::Glance;
+        result.mEnergy = 0.0f;
+        result.mCutEnergy = 0.0f;
+        result.mHoldTime = 0.0f;
+        result.mSpeedAfter = std::max(0.0f, finiteOr(tangentSpeed, 0.0f));
+        result.mDamageScale = std::clamp(finiteOr(glanceShare, 0.30f), 0.0f, 1.0f);
+        return result;
+    }
+
+    float resolveBodyContactDamageScale(float baseScale, float glanceShare, bool rollMissed,
+        std::optional<BodyContactOutcome> outcome, float outcomeDamageScale, float contactGlancePay,
+        float partialFloor, bool applyFloor) noexcept
+    {
+        const float base = std::max(0.0f, finiteOr(baseScale, 0.0f));
+        if (!(base > 0.0f))
+            return 0.0f;
+        if (rollMissed)
+            return base * std::clamp(finiteOr(glanceShare, 0.30f), 0.0f, 1.0f);
+        const float contactScale = !outcome ? 1.0f
+            : *outcome == BodyContactOutcome::Glance ? std::max(0.0f, finiteOr(contactGlancePay, 1.0f))
+                                                     : std::max(0.0f, finiteOr(outcomeDamageScale, 1.0f));
+        float scale = base * contactScale;
+        if (applyFloor && scale > 0.0f)
+            scale = std::max(scale, std::max(0.0f, finiteOr(partialFloor, 0.0f)));
+        return scale;
     }
 
     ClashResult classifyClash(const ClashInput& input, const ClashSettings& s)
@@ -200,8 +237,13 @@ namespace RagdollCore
             out.mCarry = std::min(carryCap, carryShare * out.mSpeed * out.mMass / victim);
             out.mRecoil = std::clamp(finiteOr(s.mRecoil, 0.0f), 0.0f, 1.0f) * out.mCarry * victim
                 / std::max(20.0f, finiteOr(in.mKickerMass, 75.0f));
+            // KICK-02: a steady victim is shoved, not thrown, and stays up.
+            const float steadyCap = std::max(0.0f, finiteOr(s.mSteadyCarryCap, 0.0f));
+            const bool steady = steadyCap > 0.0f && !in.mVictimOffBalance;
+            if (steady)
+                out.mCarry = std::min(out.mCarry, steadyCap);
             const float fell = finiteOr(s.mFell, 0.0f);
-            out.mFells = fell > 0.0f && !in.mGuarded && out.mCarry >= fell;
+            out.mFells = fell > 0.0f && !in.mGuarded && !steady && out.mCarry >= fell;
         }
         return out;
     }

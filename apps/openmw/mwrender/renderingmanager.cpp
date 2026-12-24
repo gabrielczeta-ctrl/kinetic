@@ -368,7 +368,12 @@ namespace MWRender
         sceneRoot->getOrCreateStateSet()->addUniform(new osg::Uniform("alpha", 1.f));
         sceneRoot->getOrCreateStateSet()->addUniform(new osg::Uniform("actorFade", 1.f));
         sceneRoot->getOrCreateStateSet()->addUniform(new osg::Uniform("anatomicalDamageTint", 0.f));
+        sceneRoot->getOrCreateStateSet()->addUniform(new osg::Uniform("spellHandTint", osg::Vec4f()));
         sceneRoot->getOrCreateStateSet()->addUniform(new osg::Uniform("nearDissolve", osg::Vec3f()));
+        sceneRoot->getOrCreateStateSet()->addUniform(new osg::Uniform("armFade", osg::Vec4f()));
+        sceneRoot->getOrCreateStateSet()->addUniform(new osg::Uniform("armFadeWrist", osg::Vec3f()));
+        sceneRoot->getOrCreateStateSet()->addUniform(new osg::Uniform("armFadeElbow", osg::Vec3f()));
+        sceneRoot->getOrCreateStateSet()->addUniform(new osg::Uniform("armFadeShoulder", osg::Vec3f()));
 
         resourceSystem->getSceneManager()->setUpNormalsRTForStateSet(sceneRoot->getOrCreateStateSet(), true);
 
@@ -1098,18 +1103,18 @@ namespace MWRender
         mEffectManager->addEffect(model, texture, worldPosition, scale, isMagicVFX, useAmbientLight, effectId, loop);
     }
 
-    void RenderingManager::spawnSparks(const osg::Vec3f& worldPosition, const osg::Vec3f& normal, float strength)
+    void RenderingManager::spawnSparks(
+        const osg::Vec3f& worldPosition, const osg::Vec3f& normal, float strength, const osg::Vec3f* tint)
     {
-        mEffectManager->addSparks(worldPosition, normal, strength);
+        mEffectManager->addSparks(worldPosition, normal, strength, tint);
     }
 
-    void RenderingManager::setWeaponBlades(
-        const std::vector<std::pair<const void*, std::pair<osg::Vec3f, osg::Vec3f>>>& blades)
+    void RenderingManager::setWeaponBlades(const std::vector<WeaponBladeInput>& blades)
     {
         std::vector<EffectManager::WeaponBlade> out;
         out.reserve(blades.size());
-        for (const auto& [key, blade] : blades)
-            out.push_back({ key, blade.first, blade.second });
+        for (const auto& blade : blades)
+            out.push_back({ blade.mKey, blade.mBase, blade.mTip, blade.mEnchanted, blade.mEnchantColor });
         mEffectManager->setWeaponBlades(out);
     }
 

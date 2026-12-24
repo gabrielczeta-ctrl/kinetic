@@ -30,10 +30,10 @@ namespace MWPhysics
     }
 
     template <class Vec3>
-    static bool isWalkableSlope(const Vec3& normal)
+    static bool isWalkableSlope(const Vec3& normal, float maxSlopeDeg = Constants::sMaxSlope)
     {
-        static const float sMaxSlopeCos = std::cos(osg::DegreesToRadians(Constants::sMaxSlope));
-        return (normal.z() > sMaxSlopeCos);
+        const float maxSlopeCos = std::cos(osg::DegreesToRadians(maxSlopeDeg));
+        return (normal.z() > maxSlopeCos);
     }
 
     class Actor;

@@ -668,7 +668,7 @@ namespace MWLua
     void LuaManager::onHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, const MWWorld::Ptr& weapon,
         const MWWorld::Ptr& ammo, int attackType, float attackStrength, float attackWindUp, float damage, bool isHealth,
         const osg::Vec3f& hitPos, bool successful, MWMechanics::DamageSourceType sourceType,
-        std::uint64_t physicalHitId)
+        std::uint64_t physicalHitId, bool suppressBlood)
     {
         // NET-01 duel: the puppet stands for the remote player, whose own game
         // pays the blow (through that player's armour).
@@ -704,7 +704,10 @@ namespace MWLua
             data["strength"] = attackStrength;
             data["windUp"] = attackWindUp;
             data["damage"] = damageTable;
-            data["hitPos"] = hitPos;
+            if (!suppressBlood)
+                data["hitPos"] = hitPos;
+            else
+                data["glancingMiss"] = true;
             data["successful"] = successful;
             if (physicalHitId != 0)
             {

@@ -50,7 +50,7 @@ local function applyArmor(attack)
     end
 end
 
--- KINETIC (OPENMW_RAGDOLL_PLAYER_BLOOD): the player bleeds like everyone else.
+-- KINETIC (PLAYER_BLOOD (settled)): the player bleeds like everyone else.
 local kineticFound, kinetic = pcall(require, 'openmw.kinetic')
 local function kineticPlayerBleeds()
     return kineticFound and kinetic.playerBleeds ~= nil and kinetic.playerBleeds()

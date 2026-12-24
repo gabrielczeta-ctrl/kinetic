@@ -26,6 +26,7 @@
 #include <ragdollcore/anatomy.hpp>
 #include <ragdollcore/blow.hpp>
 #include <ragdollcore/bodylease.hpp>
+#include <ragdollcore/impulsereaction.hpp>
 
 #include <array>
 #include <cstdint>
@@ -52,9 +53,17 @@ namespace RagdollCore
         JPH::Vec3 mComVelocityChange = JPH::Vec3::sZero(); // u/s
         JPH::Vec3 mAngularMomentumChange = JPH::Vec3::sZero(); // about the COM, kg u^2/s
         float mPartVelocityChange = 0.0f; // the struck body's dv, u/s
+        float mBodyMass = 0.0f; // kg, the whole body's
         // Unit vectors in world space: the body's facing and up.
         JPH::Vec3 mBodyForward = JPH::Vec3::sAxisY();
         JPH::Vec3 mBodyUp = JPH::Vec3::sAxisZ();
+        // Balance V3 stage 5 (impulsereaction.hpp): the tier, reflex, give and
+        // recovery follow one continuous severity read from this disturbance
+        // and the body's state; no guard tier cap or raise. mKneeGive (0-1):
+        // the blow's downward part, a short bend of both knees.
+        bool mContinuous = false;
+        float mKneeGive = 0.0f;
+        float mPriorSpeed = 0.0f; // horizontal body speed before the blow, u/s
     };
 
     // The disturbance of an impulse J at point p on a body of total mass M
@@ -79,20 +88,20 @@ namespace RagdollCore
 
         // Impact: the struck chain's torque scale falls to between these
         // floors by local severity, holds, then ramps back.
-        float mGiveFloorLight = 0.6f;
-        float mGiveFloorHeavy = 0.15f;
-        float mGiveHold = 0.12f; // s, at heavy (scaled down for lighter)
-        float mGiveRamp = 0.35f; // s
-        float mNeckGiveFloor = 0.3f; // head blows
+        float mGiveFloorLight = 0.65f;
+        float mGiveFloorHeavy = 0.28f;
+        float mGiveHold = 0.10f; // s, at heavy (scaled down for lighter)
+        float mGiveRamp = 0.30f; // s
+        float mNeckGiveFloor = 0.38f; // head blows
         float mLegFloor = 0.8f; // legs never below this on non-leg blows
         // Snap: an angular velocity change on the trunk and the head along
-        // the blow (rad/s at a heavy blow), a reverse snap of this ratio
-        // after the interval on heavy blows.
-        float mSnapTrunk = 4.0f;
-        float mSnapHead = 22.0f;
-        float mUnsnapRatio = 0.7f;
+        // the blow (rad/s at a heavy blow), a gentler reverse snap after the
+        // interval so hits read as weighted flinches without oscillating/shaking.
+        float mSnapTrunk = 2.6f;
+        float mSnapHead = 13.0f;
+        float mUnsnapRatio = 0.28f;
         float mUnsnapInterval = 0.08f;
-        float mHeadSpinCap = 30.0f; // rad/s, never Jolt's 47
+        float mHeadSpinCap = 24.0f; // rad/s, never Jolt's 47
 
         // Reflex timing (s from contact) and sizes (rad at a heavy blow;
         // REACT-02 10-07: the human-sized first guesses read as stoic).
@@ -106,6 +115,14 @@ namespace RagdollCore
         float mTrunkTurn = 0.4f;
         float mArmFling = 1.4f;
         float mArmFlingHold = 0.35f;
+        // Round 4, OPENMW_RAGDOLL_RXN2_GUARD_FLING: the share of the arm fling
+        // a blocked blow (Blow::mBlocked) takes away (guardFlingScale); 0 = as
+        // a body hit's, 1 = no fling.
+        float mGuardFlingCut = 0.0f;
+        // Round 4, OPENMW_RAGDOLL_RXN2_GUARD_TIER first value: a beaten guard
+        // (bearings on): 1 = its measured tier raised by one, 2 = its measured
+        // tier (beatenGuardTier); 0 = always a Stagger.
+        int mGuardTierBeaten = 0;
         float mArmsUpHold = 0.35f; // covering the face holds longer than a flinch
         float mKneeBend = 0.6f;
         float mLegWeaknessDelay = 0.25f;
@@ -164,7 +181,71 @@ namespace RagdollCore
         // Output smoothing: the share of the new value per step (DReCon's
         // 0.2 filter, at 60 Hz).
         float mFilter = 0.35f;
+
+        // Round 4 B1 (arms by tier): the least tier whose head blow covers
+        // the face with both hands. Flinch = as before; the engine's
+        // OPENMW_RAGDOLL_RXN2_ARMS_TIER=1 sets Stagger (a light head blow
+        // lifted the free arm 68 deg on the bench).
+        ReactionTier mArmsUpTier = ReactionTier::Flinch;
+
+        // Round 4 B2: the trunk's reflex (fold, chest driven back, turn)
+        // released over this many seconds instead of mReflexRelease (0 = the
+        // same). A fast release swung the trunk past upright (bench chest
+        // front solid: without the fold the rebound fell from 16.6 to 10.9
+        // deg). The engine's OPENMW_RAGDOLL_RXN2_SETTLE second value.
+        float mTrunkRelease = 0.0f;
+
+        // When true, a beaten/broken guard restores full 1.0x arm fling and
+        // trunk recoil instead of cutting the fling by mGuardFlingCut.
+        bool mBeatenGuardFullFling = false;
     };
+
+    // Round 4 B1 (arms by tier): the share of the stagger plan's arms-out
+    // posture each arm gets ([0] left, [1] right). `plannedSteps`: the
+    // plan's steps (taken + left); `push`: the plan's direction; `facing`:
+    // the body's forward. One step: only the arm on the side away from the
+    // fall (the left on a push straight along the facing), more out the
+    // more the push is sideways. Two or more (a stumble): both arms, the one
+    // away from the fall full and the other half.
+    std::array<float, 2> staggerArmShares(int plannedSteps, JPH::Vec3Arg push, JPH::Vec3Arg facing);
+
+    // Round 4, blocked hits (build\overnight\round4\blocked-hit.md).
+    // RXN2_GUARD_FLING = cut: a blocked blow's arm fling is (1 - cut) of a
+    // body hit's (cut clamped 0-1); 0 = unchanged, 1 = no fling. Not blocked: 1.
+    float guardFlingScale(bool blocked, float cut);
+    // RXN2_GUARD_PUSH = "held share, side share" (each 0-1; 0 = as today).
+    struct GuardPushSettings
+    {
+        // A held block sends this share of the momentum to the trunk (0 = all).
+        float mHeldShare = 0.0f;
+        // A beaten guard's push turns from the blade's travel toward the
+        // defender's own right by this share of the angle (1 = straight right).
+        float mSideShare = 0.0f;
+        bool on() const { return mHeldShare > 0.0f || mSideShare > 0.0f; }
+    };
+    GuardPushSettings parseGuardPush(const char* text);
+    // RXN2_GUARD_TIER = "beaten, held" (unset or 0,0 = as today).
+    struct GuardTierSettings
+    {
+        // A beaten guard's tier, not a forced Stagger: 1 = the measured tier
+        // raised by one, 2 = the measured tier (each at least a Flinch).
+        int mBeaten = 0;
+        // A held block (blocked, not beaten) plans at most one step: never a
+        // hard flinch (StaggerStart::mHeldBlock).
+        bool mHeld = false;
+        bool on() const { return mBeaten > 0 || mHeld; }
+    };
+    GuardTierSettings parseGuardTier(const char* text);
+    // A beaten guard's tier: mode 1 = the measured tier one up, 2 = the
+    // measured tier, each at least a Flinch and at most a Stagger; 0 = a
+    // Stagger whatever was measured.
+    ReactionTier beatenGuardTier(ReactionTier measured, int mode);
+    // The momentum the guard blow pushes with.
+    float guardPushMomentum(float momentum, bool beaten, const GuardPushSettings& settings);
+    // The push's direction: `travel` (the blade's, any length) on a held
+    // block; on a beaten guard its horizontal heading turned toward `right`
+    // (the defender's, horizontal) by the side share, the vertical part kept.
+    JPH::Vec3 guardPushDirection(JPH::Vec3Arg travel, JPH::Vec3Arg right, bool beaten, const GuardPushSettings& settings);
 
     // What the victim was doing this step (refreshed every step).
     struct ReactionVictim
@@ -177,6 +258,7 @@ namespace RagdollCore
         bool mStaggering = false; // balance says a stagger is running
         float mFatigue = 1.0f; // current over base, 0-1
         float mHealth = 1.0f;
+        float mThreatRank = 0.0f; // K2_THREAT: 0..1 AI skill rank (0 = legacy interrupt rule)
     };
 
     // Additive pose offsets for this step, rotation vectors (rad) in the
@@ -217,12 +299,15 @@ namespace RagdollCore
     {
         std::uint64_t mBlowId = 0;
         ReactionTier mTier = ReactionTier::Absorb;
+        // The tier the push measured, before a guard's cap or a beaten guard's raise.
+        ReactionTier mMeasuredTier = ReactionTier::Absorb;
         float mScale = 1.0f; // leakage applied to its reflex and interrupt
         bool mReflex = false; // started a reflex (not debounced)
         bool mInterrupt = false;
         float mBalanceSeverity = 0.0f; // COM dv over the step threshold
         float mLocalSeverity = 0.0f; // struck part dv over its reference
         float mInjury = 0.0f; // leg blows: damage over mLegInjuryDamage, 0-1
+        float mSeverity = -1.0f; // stage 5: the one severity, 0-1 (-1 = not continuous)
     };
 
     class ReactionController
@@ -257,6 +342,10 @@ namespace RagdollCore
             float mScale = 1.0f; // leakage
             float mInjury = 0.0f; // leg give-out, 0-1 (never scaled by leakage)
             bool mReflex = false;
+            bool mBlocked = false; // struck the guard (Blow::mBlocked)
+            bool mGuardBeaten = false; // guard broke under the blow (Blow::mGuardBeaten)
+            bool mContinuous = false; // stage 5: mLocal is the one severity
+            float mKnee = 0.0f; // stage 5: knee give, 0-1
             bool mUnsnapped = false;
             bool mSnapped = false;
             JPH::Vec3 mDirection = JPH::Vec3::sZero(); // world, into the victim
@@ -264,7 +353,7 @@ namespace RagdollCore
             JPH::Vec3 mSpin = JPH::Vec3::sZero(); // body frame, sign of dL
             JPH::Vec3 mWorldSpin = JPH::Vec3::sZero();
         };
-        float envelope(float age, float onset, float hold) const;
+        float envelope(float age, float onset, float hold, float release = 0.0f) const;
         // A struck leg's weakness window: its weakness and how far into it.
         float legWeaknessTime(const Track& track) const;
         float lifetime(const Track& track) const;

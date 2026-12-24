@@ -84,6 +84,24 @@ namespace
         EXPECT_EQ(controller.onBlow(blow, disturbance(1.5f, 6.0f), {}).mTier, ReactionTier::Flinch);
     }
 
+    // Magic (spellblow.hpp): a blow may carry a tier it cannot pass; the
+    // measured tier and the balance severity stay what the push did.
+    TEST(RagdollCoreReactionController, aTierCapHoldsTheTierDown)
+    {
+        ReactionController controller;
+        Blow blow = blowAt(AnatomicalRegion::Chest, 1);
+        blow.mKind = BlowKind::Magic;
+        blow.mTierCap = static_cast<std::int8_t>(ReactionTier::Flinch);
+        const auto capped = controller.onBlow(blow, disturbance(1.5f, 6.0f), {});
+        EXPECT_EQ(capped.mTier, ReactionTier::Flinch);
+        EXPECT_EQ(capped.mMeasuredTier, ReactionTier::Stagger);
+        controller.reset();
+        Blow open = blowAt(AnatomicalRegion::Chest, 2);
+        EXPECT_EQ(open.mTierCap, -1);
+        EXPECT_EQ(controller.onBlow(open, disturbance(1.5f, 6.0f), {}).mTier, ReactionTier::Stagger);
+        EXPECT_STREQ(blowKindName(BlowKind::Magic), "magic");
+    }
+
     TEST(RagdollCoreReactionController, balanceSeverityIsHarderBackwardThanSideways)
     {
         ReactionController controller;
@@ -180,6 +198,172 @@ namespace
         run(controller, 1.5f);
         EXPECT_EQ(controller.activeTracks(), 0u);
         EXPECT_LT(controller.step(sDt, {}).mReflex.mHead.Length(), 0.01f);
+    }
+
+    // Round 4 B1: with the cover raised to Stagger a flinching head blow
+    // covers nothing; a staggering one still does.
+    TEST(RagdollCoreReactionController, armsUpTierKeepsAFlinchesHandsDown)
+    {
+        const auto peakArmsUp = [](ReactionTier least, float comDv) {
+            ReactionSettings settings;
+            settings.mArmsUpTier = least;
+            ReactionController controller(settings);
+            const auto event = controller.onBlow(blowAt(AnatomicalRegion::Head), disturbance(comDv, 5.0f), {});
+            float peak = 0.0f;
+            for (int i = 0; i < 60; ++i)
+                peak = std::max(peak, controller.step(sDt, {}).mReflex.mArmsUp);
+            return std::make_pair(event.mTier, peak);
+        };
+        const auto [flinch, before] = peakArmsUp(ReactionTier::Flinch, 0.5f);
+        ASSERT_EQ(flinch, ReactionTier::Flinch);
+        EXPECT_GT(before, 0.5f);
+        EXPECT_LT(peakArmsUp(ReactionTier::Stagger, 0.5f).second, 1e-4f);
+        const auto [stagger, after] = peakArmsUp(ReactionTier::Stagger, 1.0f);
+        ASSERT_EQ(stagger, ReactionTier::Stagger);
+        EXPECT_GT(after, 0.5f);
+    }
+
+    // Round 4 B2: a slower trunk release keeps the chest's reflex longer and
+    // still lets it go; the head's does not change.
+    TEST(RagdollCoreReactionController, trunkReleaseSlowsOnlyTheTrunk)
+    {
+        const auto at = [](float release, float seconds) {
+            ReactionSettings settings;
+            settings.mTrunkRelease = release;
+            ReactionController controller(settings);
+            controller.onBlow(blowAt(AnatomicalRegion::Chest), disturbance(1.0f, 4.0f), {});
+            ReactionStepOutput out;
+            for (float t = 0.0f; t < seconds; t += sDt)
+                out = controller.step(sDt, {});
+            return out.mReflex.mTrunk.Length();
+        };
+        EXPECT_GT(at(1.0f, 0.55f), 1.5f * at(0.0f, 0.55f) + 1e-3f);
+        EXPECT_LT(at(1.0f, 2.5f), 0.01f);
+    }
+
+    // Round 4, RXN2_GUARD_FLING: a blocked blow's arm fling loses the cut;
+    // a body hit's arm fling never does.
+    TEST(RagdollCoreReactionController, guardFlingCutsOnlyABlockedBlowsFling)
+    {
+        EXPECT_EQ(guardFlingScale(false, 1.0f), 1.0f);
+        EXPECT_EQ(guardFlingScale(true, 0.0f), 1.0f);
+        EXPECT_NEAR(guardFlingScale(true, 0.7f), 0.3f, 1e-6f);
+        EXPECT_EQ(guardFlingScale(true, 2.0f), 0.0f);
+        EXPECT_EQ(guardFlingScale(true, -1.0f), 1.0f);
+        const auto peakLeftArm = [](bool blocked, float cut) {
+            ReactionSettings settings;
+            settings.mGuardFlingCut = cut;
+            ReactionController controller(settings);
+            Blow blow = blowAt(AnatomicalRegion::LeftForearm);
+            blow.mBlocked = blocked;
+            blow.mGuardBeaten = true;
+            controller.onBlow(blow, disturbance(1.0f, 6.0f), {});
+            float peak = 0.0f;
+            for (int i = 0; i < 60; ++i)
+                peak = std::max(peak, controller.step(sDt, {}).mReflex.mArm[0].Length());
+            return peak;
+        };
+        const float full = peakLeftArm(true, 0.0f);
+        EXPECT_GT(full, 0.1f);
+        EXPECT_NEAR(peakLeftArm(true, 0.75f), 0.25f * full, 0.02f * full);
+        EXPECT_LT(peakLeftArm(true, 1.0f), 1e-4f);
+        EXPECT_NEAR(peakLeftArm(false, 1.0f), full, 1e-4f);
+    }
+
+    // Round 4, RXN2_GUARD_TIER: a beaten guard's tier follows its push; off,
+    // a beaten guard is always a stagger.
+    TEST(RagdollCoreReactionController, guardTierFollowsTheBeatenGuardsPush)
+    {
+        EXPECT_FALSE(parseGuardTier(nullptr).on());
+        EXPECT_FALSE(parseGuardTier("0,0").on());
+        EXPECT_EQ(parseGuardTier("1,1").mBeaten, 1);
+        EXPECT_TRUE(parseGuardTier("1,1").mHeld);
+        EXPECT_EQ(parseGuardTier("2").mBeaten, 2);
+        EXPECT_FALSE(parseGuardTier("2").mHeld);
+        EXPECT_FALSE(parseGuardTier("0,1").mBeaten > 0);
+
+        EXPECT_EQ(beatenGuardTier(ReactionTier::Absorb, 0), ReactionTier::Stagger);
+        EXPECT_EQ(beatenGuardTier(ReactionTier::Absorb, 1), ReactionTier::Flinch);
+        EXPECT_EQ(beatenGuardTier(ReactionTier::Flinch, 1), ReactionTier::Stagger);
+        EXPECT_EQ(beatenGuardTier(ReactionTier::Stagger, 1), ReactionTier::Stagger);
+        EXPECT_EQ(beatenGuardTier(ReactionTier::Absorb, 2), ReactionTier::Flinch);
+        EXPECT_EQ(beatenGuardTier(ReactionTier::Flinch, 2), ReactionTier::Flinch);
+
+        const auto tierOf = [](int mode, float comDv, bool beaten) {
+            ReactionSettings settings;
+            settings.mBearingsBase = 0.5f;
+            settings.mGuardTierBeaten = mode;
+            ReactionController controller(settings);
+            Blow blow = blowAt(AnatomicalRegion::RightForearm);
+            blow.mBlocked = true;
+            blow.mGuardBeaten = beaten;
+            return controller.onBlow(blow, disturbance(comDv, 0.5f), {});
+        };
+        // A light beaten blow (0.1 m/s, 7 u/s): measured absorb.
+        EXPECT_EQ(tierOf(0, 0.1f, true).mTier, ReactionTier::Stagger);
+        EXPECT_EQ(tierOf(1, 0.1f, true).mTier, ReactionTier::Flinch);
+        EXPECT_EQ(tierOf(1, 0.1f, true).mMeasuredTier, ReactionTier::Absorb);
+        EXPECT_EQ(tierOf(1, 0.5f, true).mTier, ReactionTier::Stagger);
+        EXPECT_EQ(tierOf(2, 0.5f, true).mTier, ReactionTier::Flinch);
+        EXPECT_EQ(tierOf(1, 1.2f, true).mTier, ReactionTier::Stagger);
+        // A held block is still capped at a flinch; the measure is kept.
+        EXPECT_EQ(tierOf(1, 1.2f, false).mTier, ReactionTier::Flinch);
+        EXPECT_EQ(tierOf(1, 1.2f, false).mMeasuredTier, ReactionTier::Stagger);
+    }
+
+    // Round 4, RXN2_GUARD_PUSH: a held block pushes with its share; a beaten
+    // guard's push turns toward the defender's right. Facing +Y: right is +X.
+    TEST(RagdollCoreReactionController, guardPushSharesAndTurnsRight)
+    {
+        EXPECT_FALSE(parseGuardPush(nullptr).on());
+        EXPECT_FALSE(parseGuardPush("0").on());
+        auto s = parseGuardPush("0.5,0.5");
+        EXPECT_NEAR(s.mHeldShare, 0.5f, 1e-6f);
+        EXPECT_NEAR(s.mSideShare, 0.5f, 1e-6f);
+        EXPECT_NEAR(parseGuardPush("3,-1").mHeldShare, 1.0f, 1e-6f);
+        EXPECT_EQ(parseGuardPush("3,-1").mSideShare, 0.0f);
+
+        EXPECT_EQ(guardPushMomentum(1000.0f, false, {}), 1000.0f);
+        EXPECT_NEAR(guardPushMomentum(1000.0f, false, s), 500.0f, 1e-3f);
+        EXPECT_EQ(guardPushMomentum(1000.0f, true, s), 1000.0f);
+
+        const JPH::Vec3 right(1.0f, 0.0f, 0.0f);
+        const JPH::Vec3 back(0.0f, -2.0f, 0.3f); // the blade's travel, from the front
+        // Held, or off: unchanged.
+        EXPECT_NEAR((guardPushDirection(back, right, false, s) - back).Length(), 0.0f, 1e-5f);
+        EXPECT_NEAR((guardPushDirection(back, right, true, {}) - back).Length(), 0.0f, 1e-5f);
+        // Beaten, half: 45 deg toward the right, same length on the ground, same rise.
+        const JPH::Vec3 half = guardPushDirection(back, right, true, s);
+        EXPECT_NEAR(half.GetX(), std::sqrt(2.0f), 1e-4f);
+        EXPECT_NEAR(half.GetY(), -std::sqrt(2.0f), 1e-4f);
+        EXPECT_NEAR(half.GetZ(), 0.3f, 1e-6f);
+        // Full: straight to the right.
+        GuardPushSettings full;
+        full.mSideShare = 1.0f;
+        const JPH::Vec3 turned = guardPushDirection(back, right, true, full);
+        EXPECT_NEAR(turned.GetX(), 2.0f, 1e-4f);
+        EXPECT_NEAR(turned.GetY(), 0.0f, 1e-4f);
+    }
+
+    // Round 4 B1: one step raises only the arm away from the fall; a stumble
+    // both, unequal. Facing +Y, so +X is the right.
+    TEST(RagdollCoreReactionController, staggerArmsByStepsAndSide)
+    {
+        const JPH::Vec3 facing(0, 1, 0);
+        auto s = staggerArmShares(1, JPH::Vec3(1, 0, 0), facing); // falls right: left arm out
+        EXPECT_NEAR(s[0], 1.0f, 1e-4f);
+        EXPECT_EQ(s[1], 0.0f);
+        s = staggerArmShares(1, JPH::Vec3(-1, 0.2f, 0), facing); // falls left: right arm out
+        EXPECT_EQ(s[0], 0.0f);
+        EXPECT_GT(s[1], 0.9f);
+        s = staggerArmShares(1, JPH::Vec3(0, -1, 0), facing); // straight back: the left, part way
+        EXPECT_NEAR(s[0], 0.6f, 1e-4f);
+        EXPECT_EQ(s[1], 0.0f);
+        s = staggerArmShares(3, JPH::Vec3(0, -1, 0), facing);
+        EXPECT_EQ(s[0], 1.0f);
+        EXPECT_EQ(s[1], 0.5f);
+        s = staggerArmShares(0, JPH::Vec3(1, 0, 0), facing);
+        EXPECT_EQ(s[0] + s[1], 0.0f);
     }
 
     TEST(RagdollCoreReactionController, theHeadIsPushedTheWayOfTheBlow)
@@ -413,5 +597,172 @@ namespace
         const auto out = controller.step(std::nanf(""), {});
         EXPECT_TRUE(std::isfinite(out.mHeadSnap.Length()));
         EXPECT_TRUE(std::isfinite(out.mReflex.mTrunk.Length()));
+    }
+
+    // Balance V3 stage 5: the tier is the severity's label, a blocked blow is
+    // not capped, and a chop's knee give bends both knees.
+    TEST(RagdollCoreReactionController, continuousSeverityLabelsTheTier)
+    {
+        ReactionController controller;
+        auto d = disturbance(1.0f, 4.0f);
+        d.mContinuous = true;
+        d.mBodyMass = sMass;
+        Blow blocked = blowAt(AnatomicalRegion::LeftForearm, 1);
+        blocked.mBlocked = true;
+        const auto event = controller.onBlow(blocked, d, {});
+        EXPECT_EQ(event.mTier, ReactionTier::Stagger);
+        EXPECT_GE(event.mSeverity, 0.6f);
+        controller.reset();
+        auto light = disturbance(0.35f, 0.5f);
+        light.mContinuous = true;
+        light.mBodyMass = sMass;
+        const auto flinch = controller.onBlow(blowAt(AnatomicalRegion::Chest, 2), light, {});
+        EXPECT_EQ(flinch.mTier, ReactionTier::Flinch);
+        EXPECT_LT(flinch.mSeverity, 0.6f);
+        controller.reset();
+        auto chop = disturbance(0.1f, 0.5f);
+        chop.mContinuous = true;
+        chop.mBodyMass = sMass;
+        chop.mKneeGive = 1.0f;
+        controller.onBlow(blowAt(AnatomicalRegion::Chest, 3), chop, {});
+        const auto out = run(controller, 0.25f);
+        EXPECT_GT(out.mReflex.mKneeBend[0], 0.1f);
+        EXPECT_GT(out.mReflex.mKneeBend[1], 0.1f);
+    }
+
+    // BM1 (30.2 s broken guard) & leg-injury limp persistence across knockdown:
+    TEST(RagdollCoreReactionController, beatenGuardFullFlingAndDownedLegInjuryHold)
+    {
+        ReactionSettings settings;
+        settings.mGuardFlingCut = 0.8f;
+        settings.mBeatenGuardFullFling = true;
+        settings.mLegInjuryDamage = 25.0f;
+
+        const auto runArmPeak = [&](bool beaten) {
+            ReactionController controller(settings);
+            Blow blow = blowAt(AnatomicalRegion::RightForearm);
+            blow.mBlocked = true;
+            blow.mGuardBeaten = beaten;
+            controller.onBlow(blow, disturbance(1.1f, 6.0f), {});
+            float peak = 0.0f;
+            for (int i = 0; i < 45; ++i)
+                peak = std::max(peak, controller.step(sDt, {}).mReflex.mArm[1].Length());
+            return peak;
+        };
+        const float heldPeak = runArmPeak(false);
+        const float beatenPeak = runArmPeak(true);
+        EXPECT_GT(beatenPeak, 3.5f * heldPeak);
+
+        // A deep leg cut suffered right before falling preserves its give-out limp for when the fighter rises.
+        ReactionController legCtrl(settings);
+        Blow legBlow = blowAt(AnatomicalRegion::RightThigh);
+        legBlow.mDamage = 25.0f;
+        ReactionVictim down;
+        down.mDown = true;
+        legCtrl.onBlow(legBlow, disturbance(0.5f, 4.0f), down);
+        for (int i = 0; i < 72; ++i) // 1.2 s on the floor
+            legCtrl.step(sDt, down);
+        float standingGiveOut = 0.0f;
+        for (int i = 0; i < 30; ++i)
+            standingGiveOut = std::max(standingGiveOut, legCtrl.step(sDt, {}).mLegGiveOut[1]);
+        EXPECT_GT(standingGiveOut, 0.5f);
+    }
+
+    // Balance V3 stage 5 continuous severity must carry blunt concussion for bare-hand
+    // fist strikes (especially headshots) just as blunt weapons do.
+    TEST(RagdollCoreReactionController, continuousFistBlowsCarryConcussiveStagger)
+    {
+        auto measure = [](AnatomicalRegion region, BlowKind kind) {
+            ReactionController controller;
+            auto d = disturbance(0.32f, 2.2f);
+            d.mContinuous = true;
+            d.mBodyMass = sMass;
+            Blow blow = blowAt(region, 1);
+            blow.mKind = kind;
+            return controller.onBlow(blow, d, {});
+        };
+
+        const auto fistHead = measure(AnatomicalRegion::Head, BlowKind::Fist);
+        const auto edgeHead = measure(AnatomicalRegion::Head, BlowKind::Edge);
+        const auto fistChest = measure(AnatomicalRegion::Chest, BlowKind::Fist);
+        const auto edgeChest = measure(AnatomicalRegion::Chest, BlowKind::Edge);
+
+        EXPECT_GT(fistHead.mSeverity, edgeHead.mSeverity);
+        EXPECT_GT(fistChest.mSeverity, edgeChest.mSeverity);
+        EXPECT_GT(fistHead.mSeverity, fistChest.mSeverity);
+    }
+
+    // Bare-hand staggers use brief bearings windows that decay on rapid chains
+    // instead of permanently stunlocking armed opponents out of swinging back.
+    TEST(RagdollCoreReactionController, fistStaggersUseBriefDiminishingBearingsInsteadOfStunlocking)
+    {
+        ReactionSettings settings;
+        settings.mBearingsBase = 0.20f;
+        settings.mBearingsPerSeverity = 0.35f;
+        settings.mBearingsTired = 0.18f;
+        settings.mBluntConcussion = 1.15f;
+
+        ReactionController bluntCtrl(settings);
+        Blow bluntBlow = blowAt(AnatomicalRegion::Chest, 1);
+        bluntBlow.mKind = BlowKind::Blunt;
+        bluntCtrl.onBlow(bluntBlow, disturbance(1.0f, 4.0f), {});
+        const float bluntWindow = bluntCtrl.step(sDt, {}).mBearings;
+
+        ReactionController fistCtrl(settings);
+        Blow jab1 = blowAt(AnatomicalRegion::Chest, 2);
+        jab1.mKind = BlowKind::Fist;
+        fistCtrl.onBlow(jab1, disturbance(1.0f, 4.0f), {});
+        const float firstFistWindow = fistCtrl.step(sDt, {}).mBearings;
+
+        EXPECT_GT(firstFistWindow, 0.10f);
+        EXPECT_LT(firstFistWindow, bluntWindow * 0.50f);
+
+        // Drain the first brief lockout, then fire rapid follow-ups while poise
+        // leakage is depressed: the lockout shrinks rather than staying pinned high.
+        for (int i = 0; i < 16; ++i)
+            fistCtrl.step(sDt, {});
+        Blow jab2 = blowAt(AnatomicalRegion::Chest, 3);
+        jab2.mKind = BlowKind::Fist;
+        fistCtrl.onBlow(jab2, disturbance(1.0f, 4.0f), {});
+        const float secondFistWindow = fistCtrl.step(sDt, {}).mBearings;
+        EXPECT_LT(secondFistWindow, firstFistWindow);
+    }
+
+    // Light jabs flinch fresh fighters without canceling committed sword swings,
+    // while charged power punches (and blows against winded foes) cross into Stagger.
+    TEST(RagdollCoreReactionController, lightJabFlinchesWithoutCancelingCommittedSwingWhilePowerPunchStaggers)
+    {
+        ReactionController jabCtrl;
+        auto jabDist = disturbance(0.46f, 2.0f); // ~32 u/s COM dv (no spin): fresh Flinch, winded Stagger
+        jabDist.mContinuous = true;
+        jabDist.mBodyMass = sMass;
+        Blow jab = blowAt(AnatomicalRegion::Head, 1);
+        jab.mKind = BlowKind::Fist;
+        ReactionVictim swingingFresh;
+        swingingFresh.mAttacking = true;
+        swingingFresh.mCutting = true;
+        swingingFresh.mFatigue = 1.0f;
+        swingingFresh.mHealth = 1.0f;
+        const auto jabEvent = jabCtrl.onBlow(jab, jabDist, swingingFresh);
+        EXPECT_EQ(jabEvent.mTier, ReactionTier::Flinch);
+        EXPECT_FALSE(jabEvent.mInterrupt);
+
+        // Same jab against a winded opponent rocks them into Stagger.
+        ReactionController windedCtrl;
+        ReactionVictim swingingWinded = swingingFresh;
+        swingingWinded.mFatigue = 0.0f;
+        const auto windedEvent = windedCtrl.onBlow(jab, jabDist, swingingWinded);
+        EXPECT_EQ(windedEvent.mTier, ReactionTier::Stagger);
+
+        // Charged power hook/cross staggers and interrupts even a fresh committed swing.
+        ReactionController powerCtrl;
+        auto powerDist = disturbance(0.85f, 4.5f); // ~60 u/s COM dv (power hook / counter)
+        powerDist.mContinuous = true;
+        powerDist.mBodyMass = sMass;
+        Blow power = blowAt(AnatomicalRegion::Head, 2);
+        power.mKind = BlowKind::Fist;
+        const auto powerEvent = powerCtrl.onBlow(power, powerDist, swingingFresh);
+        EXPECT_EQ(powerEvent.mTier, ReactionTier::Stagger);
+        EXPECT_TRUE(powerEvent.mInterrupt);
     }
 }

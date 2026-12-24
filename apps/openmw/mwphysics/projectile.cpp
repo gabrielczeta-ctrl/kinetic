@@ -114,6 +114,19 @@ namespace MWPhysics
                     return false;
                 break;
             }
+            case Layers::RAGDOLL:
+            {
+                if (const PtrHolder* holder = Misc::Convert::toPointerFromUserData<PtrHolder>(withBody.GetUserData());
+                    holder != nullptr && holder != this)
+                {
+                    if (const Actor* actor = mPhysics->getActor(holder->getPtr()))
+                    {
+                        if (!isValidTarget(actor->getPhysicsBody()))
+                            return false;
+                    }
+                }
+                break;
+            }
         }
 
         // Allow the collisions and gather contacts
@@ -144,6 +157,17 @@ namespace MWPhysics
             case Layers::WATER:
             {
                 setHitWater();
+                break;
+            }
+            case Layers::RAGDOLL:
+            case Layers::CORPSE_RAGDOLL:
+            case Layers::DEBRIS:
+            {
+                // Projectiles carry 10,000 kg synthetic mass so they aren't
+                // deflected mid-flight; make ragdoll/corpse hits sensor-only so
+                // Jolt never imparts a giant collision impulse directly to limbs
+                // (combat/magic applies the proper scaled blow instead).
+                ioSettings.mIsSensor = true;
                 break;
             }
         }

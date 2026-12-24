@@ -43,13 +43,16 @@ namespace RagdollCore
             else if (candidate.mEligible && candidate.mDistance <= limits.mAcquireRadius)
                 waiting.push_back(&candidate);
         }
-        const auto nearer = [](const NpcPopulationCandidate* a, const NpcPopulationCandidate* b) {
+        const auto better = [](const NpcPopulationCandidate* a, const NpcPopulationCandidate* b) {
+            if (a->mPriority != b->mPriority)
+                return a->mPriority;
             return a->mDistance < b->mDistance || (a->mDistance == b->mDistance && a->mId < b->mId);
         };
-        std::sort(kept.begin(), kept.end(), nearer);
-        std::sort(waiting.begin(), waiting.end(), nearer);
+        std::sort(kept.begin(), kept.end(), better);
+        std::sort(waiting.begin(), waiting.end(), better);
 
-        // Over the count (lowered on the options page): the farthest go.
+        // Over the count (lowered on the options page): non-priority bystanders
+        // and the farthest bodies go first.
         const std::size_t room = limits.mMaximum > held ? limits.mMaximum - held : 0;
         while (kept.size() > room)
         {
@@ -58,13 +61,20 @@ namespace RagdollCore
         }
         plan.mFreeSlots = room - kept.size();
 
-        // Full: the nearest newcomer takes the farthest body when clearly nearer.
-        if (plan.mFreeSlots == 0 && !kept.empty() && !waiting.empty()
-            && waiting.front()->mDistance + sSwapMargin < kept.back()->mDistance)
+        // Full: an active combatant immediately takes a peaceful bystander's
+        // slot; otherwise two equal-priority NPCs swap only when clearly nearer
+        // (and a bystander never evicts a combatant).
+        if (plan.mFreeSlots == 0 && !kept.empty() && !waiting.empty())
         {
-            plan.mRelease.push_back(kept.back()->mId);
-            kept.pop_back();
-            plan.mFreeSlots = 1;
+            const bool priorityTakeover = waiting.front()->mPriority && !kept.back()->mPriority;
+            const bool sameTierNearer = waiting.front()->mPriority == kept.back()->mPriority
+                && waiting.front()->mDistance + sSwapMargin < kept.back()->mDistance;
+            if (priorityTakeover || sameTierNearer)
+            {
+                plan.mRelease.push_back(kept.back()->mId);
+                kept.pop_back();
+                plan.mFreeSlots = 1;
+            }
         }
 
         if (plan.mFreeSlots > 0)

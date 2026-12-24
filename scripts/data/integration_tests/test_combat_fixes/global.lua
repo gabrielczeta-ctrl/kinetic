@@ -16,6 +16,7 @@ local world = require('openmw.world')
 --   FIX-07 the limb damage ledger behind the red body-part tint.
 
 local readyActors = {}
+local actorHits = {}
 local roughRoute, roughDone = nil, false -- ROUGH-01
 local shipPlayerRoute = nil -- SHIP-02 (fixPlayerRouteStart)
 -- Hand control's drag sizes (build 40, calibrated on the user's play: the
@@ -76,18 +77,42 @@ end
 -- origin + (desired - point) teleport that also rotates the actor lands up to
 -- ~24 units off when an earlier blow turned it. Rotate first, re-measure, then
 -- correct.
-local function placeVictimPoint(victim, measure, desired, rotation)
+-- `tolerance` (u, default 2) and `tries` (default 6): FIST-09 (R3 Fists
+-- 11-25) passes 6 and 2 - a powered dummy's chest sways more than 2 u, so
+-- the default kept teleporting it every 0.4 s (RAGDOLL_CAPSULE_JUMP 42-110 u)
+-- until its stride catch gave up and it fell, 7 times in one run.
+-- A powered body under 500 units from where a script puts its actor stays and pulls the actor back
+-- (PhysicsSystem::updatePosition): it goes far away first, which drops the body, and is powered again at the spot.
+local function moveVictim(victim, by, rotation)
+    local state = ragdoll.getState(victim)
+    local to = victim.position + by
+    if not (state and state.powered) or by:length() < 1 then
+        victim:teleport(testArea.cell, to, { onGround = true, rotation = rotation })
+        return
+    end
+    victim:teleport(testArea.cell, to + util.vector3(0, 1500, 0), { onGround = true, rotation = rotation })
+    waitSeconds(0.1)
+    victim:teleport(testArea.cell, to, { onGround = true, rotation = rotation })
+    waitSeconds(0.7)
+    ragdoll.setPowered(victim, true)
+    waitFor('target standing where it was put', function()
+        local now = ragdoll.getState(victim)
+        return now and now.powered and now.controller and now.controller.mode == 'standing'
+    end, 12)
+end
+
+local function placeVictimPoint(victim, measure, desired, rotation, tolerance, tries)
+    tolerance = tolerance or 2
     local point = measure()
-    victim:teleport(testArea.cell, victim.position + util.vector3(desired.x - point.x, desired.y - point.y, 0),
-        { onGround = true, rotation = rotation })
+    moveVictim(victim, util.vector3(desired.x - point.x, desired.y - point.y, 0), rotation)
     -- The body turns to a new facing at a bounded rate, so correct until the
     -- measured point stays put.
-    for _ = 1, 6 do
+    for _ = 1, tries or 6 do
         waitSeconds(0.4)
         point = measure()
         local error = util.vector3(desired.x - point.x, desired.y - point.y, 0)
-        if error:length() < 2 then return end
-        victim:teleport(testArea.cell, victim.position + error, { onGround = true, rotation = rotation })
+        if error:length() < tolerance then return end
+        moveVictim(victim, error, rotation)
     end
     print(string.format('FIX-08 placement did not converge: %s', tostring(desired - measure())))
 end
@@ -143,6 +168,30 @@ local function watchModes(actor, seconds, seen)
         if state and state.controller then seen[state.controller.mode] = true end
     end)
 end
+
+-- SETPOS-01: a script moves a powered NPC by 200, then 400 units; they must stay there and stand again.
+registerTest('SETPOS-01 a scripted move holds', 918900, function()
+    placePlayer()
+    local victim = spawnDummy('SETPOS-01 mover', util.vector3(0, 200, 0), false)
+    local ok, message = pcall(function()
+        powerAndStand(victim, 'SETPOS-01 mover')
+        for _, by in ipairs({ util.vector3(200, 0, 0), util.vector3(0, 400, 0) }) do
+            local to = victim.position + by
+            victim:teleport(testArea.cell, to, { onGround = true })
+            waitSeconds(2.5)
+            local off = util.vector3(victim.position.x - to.x, victim.position.y - to.y, 0):length()
+            local state = ragdoll.getState(victim)
+            local mode = state and state.controller and state.controller.mode or 'none'
+            print(string.format('SETPOS-01 by=%.0f off=%.1f powered=%s mode=%s', by:length(), off,
+                tostring(state and state.powered), mode))
+            testing.expect(off < 25, string.format('pulled %.0f units from where the script put them', off))
+            testing.expect(state and state.powered and mode == 'standing', 'not standing on a powered body again')
+        end
+    end)
+    ragdoll.setPowered(victim, false)
+    victim:remove()
+    if not ok then error(message, 0) end
+end)
 
 registerTest('FIX-02 head and torso blows stagger, a hard leg blow drops', 918001, function()
     placePlayer()
@@ -561,6 +610,14 @@ end)
 for kickIndex, case in ipairs({
     { label = 'in reach', gap = 62, hit = true },
     { label = 'out of reach', gap = 200, hit = false },
+    -- 2026-12-15: pressed 0.03 s after an absorbed blow, while the kicker's legs
+    -- still answer it. (After a flinch the kick is refused, free of charge.)
+    { label = 'after a light blow', gap = 62, hit = true, blow = 500 },
+    -- 2026-12-22: the leg asked for, and a foe the kicker has to step up to.
+    { label = 'left leg', gap = 70, hit = true, leg = 'left' },
+    { label = 'right leg', gap = 70, hit = true, leg = 'right' },
+    { label = 'left leg a step away', gap = 100, hit = true, leg = 'left' },
+    { label = 'right leg a step away', gap = 120, hit = true, leg = 'right' },
 }) do
 registerTest('KICK-01 a kick ' .. case.label, 918420 + kickIndex, function()
     placePlayer()
@@ -587,7 +644,11 @@ registerTest('KICK-01 a kick ' .. case.label, 918420 + kickIndex, function()
         local fatigueT0 = types.Actor.stats.dynamic.fatigue(target).current
         local fatigueK0 = types.Actor.stats.dynamic.fatigue(kicker).current
         local kicks0, hits0 = k0.kicks or 0, k0.kickHits or 0
-        ragdoll.kick(kicker)
+        if case.blow then
+            ragdoll.applyBlow(kicker, 'spine2', line * -1, case.blow, 1.0, 0)
+            waitSeconds(0.03)
+        end
+        ragdoll.kick(kicker, case.leg)
         local kickerSpent
         waitSeconds(2.5, function()
             -- The kick's cost, read before fatigue comes back (~3.5 a second).
@@ -625,10 +686,13 @@ registerTest('KICK-01 a kick ' .. case.label, 918420 + kickIndex, function()
         testing.expect(not kickerFell, 'the kicker fell')
         if case.hit then
             testing.expect(hits == 1, 'the kick did not land')
-            testing.expect(far >= 25, 'the kick did not push the target back')
+            -- 12-13: a body steady on its feet is carried 220 u/s at most (KICK-02) and stands
+            -- its ground after about 20 u with the game's own root; idle drift alone is under 9.
+            testing.expect(far >= 14, 'the kick did not push the target back')
         else
             testing.expect(hits == 0, 'a kick out of reach landed')
-            testing.expect(far < 8, 'a kick out of reach moved the target')
+            -- (A standing body settles up to 8 u from its spot on its own with the game's root.)
+            testing.expect(far < 12, 'a kick out of reach moved the target')
         end
     end)
     if kicker:isValid() then kicker:remove() end
@@ -636,6 +700,58 @@ registerTest('KICK-01 a kick ' .. case.label, 918420 + kickIndex, function()
     if not ok then error(message, 0) end
 end)
 end
+
+-- CONTROLS-01 (user 2026-12-22): real presses, bare fists. X held and a mouse button kicks with that
+-- side's leg; X alone and Alt standing do nothing; both buttons held block, tapped parry, tapped
+-- twice shove; one button, or two one after the other, still punch.
+registerTest('CONTROLS-01 kicks and bare fist guard', 918470, function()
+    local player = world.players[1]
+    placePlayer()
+    ragdoll.setAutomaticRecovery(true)
+    playerReadySequence = nil
+    player:sendEvent('fixPlayerConfigure', { weapon = nil, sequence = 77, firstPerson = false })
+    waitFor('player loadout', function() return playerReadySequence == 77 end)
+    waitSeconds(1)
+    powerAndStand(player, 'CONTROLS-01 player')
+    waitSeconds(1.5)
+    ragdoll.prepareMouseInput()
+    local LEFT, RIGHT, X, ALT = 1, 3, 27, 226
+    local results = {}
+    local function case(name, act)
+        local s0 = ragdoll.getState(player)
+        local kicks, guarded = s0.kicks or 0, 0
+        print('CONTROLS01 begin ' .. name)
+        act(function(seconds)
+            waitSeconds(seconds, function()
+                local s = ragdoll.getState(player)
+                if s and s.guardActive then guarded = guarded + 1 end
+            end)
+        end)
+        waitSeconds(1.6)
+        local s1 = ragdoll.getState(player)
+        results[name] = { kicks = (s1.kicks or 0) - kicks, guarded = guarded }
+        print(string.format('CONTROLS01 end %s kicks=%d guard_frames=%d', name, results[name].kicks, guarded))
+    end
+    local function press(b) ragdoll.injectMouseInput(0, 0, true, b) end
+    local function release(b) ragdoll.injectMouseInput(0, 0, false, b) end
+    local function click(b) press(b) waitSeconds(0.05) release(b) end
+    local function both(hold, wait) press(LEFT) press(RIGHT) wait(hold) release(LEFT) release(RIGHT) end
+    case('x_alone', function(wait) ragdoll.injectKey(X, true) wait(0.4) ragdoll.injectKey(X, false) end)
+    case('x_left', function(wait) ragdoll.injectKey(X, true) wait(0.1) click(LEFT) wait(0.1) ragdoll.injectKey(X, false) end)
+    case('x_right', function(wait) ragdoll.injectKey(X, true) wait(0.1) click(RIGHT) wait(0.1) ragdoll.injectKey(X, false) end)
+    case('left_punch', function() click(LEFT) end)
+    case('right_punch', function() click(RIGHT) end)
+    case('one_two', function(wait) press(LEFT) wait(0.12) press(RIGHT) wait(0.04) release(LEFT) wait(0.06) release(RIGHT) end)
+    case('both_hold', function(wait) both(0.8, wait) end)
+    case('both_tap', function(wait) both(0.07, wait) end)
+    case('both_twice', function(wait) both(0.06, wait) wait(0.1) both(0.06, wait) end)
+    case('alt_standing', function(wait) ragdoll.injectKey(ALT, true) wait(0.06) ragdoll.injectKey(ALT, false) end)
+    ragdoll.setPowered(player, false)
+    testing.expect(results.x_alone.kicks == 0, 'X alone kicked')
+    testing.expect(results.x_left.kicks == 1, 'X and the left button did not kick once')
+    testing.expect(results.x_right.kicks == 1, 'X and the right button did not kick once')
+    testing.expect(results.both_hold.guarded > 20, 'both buttons held did not guard')
+end)
 
 -- BOUNCE-01 (user 10-29: "some hits make the enemies just bounce up"): a
 -- heavy rising blow on the chest (the STAGGER-01 heavy blow, 1600 u/s 2.4 kg,
@@ -1605,7 +1721,7 @@ for index, loadout in ipairs(contactLoadouts) do
             if damageTotal() ~= restDamage then
                 contactFailures[#contactFailures + 1] = 'resting contact caused damage'
             end
-            victim:teleport(testArea.cell, player.position + util.vector3(0, 200, 0), { onGround = true })
+            moveVictim(victim, player.position + util.vector3(0, 200, 0) - victim.position, util.transform.rotateZ(math.pi))
             waitSeconds(0.25)
             local missDamage = damageTotal()
             local missBaseline = missDamage
@@ -2441,6 +2557,53 @@ registerTest('WOUNDFX-06 wounds on a Hlaalu guard in bonemold', 918339, function
     end)
     world.players[1]:sendEvent('fixWoundCamera', {})
     if npc and npc:isValid() then npc:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- WOUNDFX-07 (user 12-21: "blunt weapons are making the dent on helmets too
+-- big"): three hard blunt blows on an iron helmet, sized as the game sizes
+-- them, photographed after each. ARMOUR_MARKS=1.7,0.55,1 = the old size.
+registerTest('WOUNDFX-07 three blunt blows on a helmet', 918334, function()
+    placePlayer()
+    local victim = spawnDummy('WOUNDFX-07 dummy', util.vector3(0, 120, 0), false)
+    local ok, message = pcall(function()
+        world.createObject('iron_helmet', 1):moveInto(types.Actor.inventory(victim))
+        coroutine.yield()
+        victim:sendEvent('fixActorWear', { Helmet = 'iron_helmet' })
+        waitSeconds(0.5)
+        powerAndStand(victim, 'WOUNDFX-07 dummy')
+        waitSeconds(2)
+        local shoulders = body(ragdoll.getState(victim), 'right_upper_arm').position
+            - body(ragdoll.getState(victim), 'left_upper_arm').position
+        local up = util.vector3(0, 0, 1)
+        local lateral = util.vector3(shoulders.x, shoulders.y, 0):normalize()
+        local forward = up:cross(lateral):normalize()
+        local normal = (lateral * 0.8 + forward * 0.6):normalize()
+        local across = up:cross(normal):normalize()
+        for index, offset in ipairs({ { 0, 3 }, { 2.5, 5 }, { -2, 6 } }) do
+            local head = body(ragdoll.getState(victim), 'head').centerOfMass
+            local before = ragdoll.getWoundFxAdded()
+            ragdoll.addWoundFx(victim, 'head', head + normal * 8 + across * offset[1] + up * offset[2], normal, across,
+                1.92, 2.56, 0.9, 'blunt')
+            waitSeconds(0.2)
+            testing.expect(ragdoll.getWoundFxAdded() == before + 1 and ragdoll.getWoundFxLastKind() == 'scratch',
+                'blow ' .. index .. ' left no dent on the helmet')
+            for _, distance in ipairs({ 32, 70 }) do
+                head = body(ragdoll.getState(victim), 'head').centerOfMass
+                local position = head + normal * distance + up * 6
+                local look = head + up * 3 - position
+                world.players[1]:sendEvent('fixWoundCamera', { position = position, yaw = math.atan2(look.x, look.y),
+                    pitch = math.atan2(-look.z, math.sqrt(look.x * look.x + look.y * look.y)) })
+                coroutine.yield()
+                coroutine.yield()
+                coroutine.yield()
+                ragdoll.captureScreenshot()
+                waitSeconds(0.1)
+            end
+        end
+    end)
+    world.players[1]:sendEvent('fixWoundCamera', {})
+    if victim:isValid() then victim:remove() end
     if not ok then error(message, 0) end
 end)
 
@@ -5825,7 +5988,11 @@ registerTest('FIST-12 the weapons\' charge', 919541, function()
         placeVictimPoint(victim, function()
             local vs = ragdoll.getState(victim)
             return vs and body(vs, 'spine2').position or victim.position
-        end, pivot + util.vector3(0, reach + 8, 0), util.transform.rotateZ(math.pi))
+        -- reach + 16 (R3 Fists 11-25): at + 8 the dummy's chest surface sat at
+        -- the fist's 31-34 u extension, so from 11-25 02:52 the fists landed on
+        -- it (16-75 contacts a run, 0 before), it shoved the player and the
+        -- right fist's rest read 5-22 u off. This case measures the fist alone.
+        end, pivot + util.vector3(0, reach + 16, 0), util.transform.rotateZ(math.pi))
         waitSeconds(1.2)
         print(string.format('FIST12 mode=%d steer=%s arm=%.1f first_person=false', mode,
             tostring(ragdoll.tuningText('OPENMW_RAGDOLL_K2_FIST_STEER')), reach))
@@ -6297,17 +6464,22 @@ end)
 -- palm's deflections. FAIL: no tap kept the guard up. The deflections are
 -- reported, not judged (not measured yet). Skipped with K2_PALM_TAP's window 0.
 registerTest('FIST-08 palm parry against a longsword', 919535, function()
-    local LEFT_BUTTON, RIGHT_BUTTON = 1, 3
+    -- Bare-hand boxing uses LMB/RMB for left/right hands and C (A_PhysicalGuard)
+    -- or MMB (K2_MIDDLE_PARRY=1) for guard and timed palm parry.
+    local GUARD_BUTTON = 2
+    local savedMiddleParry = ragdoll.tuningText('OPENMW_RAGDOLL_K2_MIDDLE_PARRY')
     local player = placePlayer()
     local attacker
     -- The palm phase turns the parry on with the switch's own values.
     local palmOn = true
     local palmValue = '1' .. ((ragdoll.tuningText('OPENMW_RAGDOLL_K2_PALM_PARRY') or ''):match(',.*') or '')
     local ok, message = pcall(function()
+        ragdoll.setTuning('OPENMW_RAGDOLL_K2_MIDDLE_PARRY', '1')
         player:sendEvent('fixPlayerConfigure', { sequence = 955, firstPerson = false })
         waitFor('player loadout', function() return playerReadySequence == 955 end)
         waitSeconds(1)
         powerAndStand(player, 'FIST-08 player')
+        player:sendEvent('fixPlayerHealth', 5000) -- R3 Fists: the longsword killed the player in phase none
         cameraReadyMode = nil
         player:sendEvent('fixPlayerCamera', true)
         waitFor('FIST-08 first-person camera', function() return cameraReadyMode == true end)
@@ -6348,9 +6520,7 @@ registerTest('FIST-08 palm parry against a longsword', 919535, function()
             player:sendEvent('fixSetFatigue', 1)
             waitSeconds(0.3)
             if phase[2] then
-                ragdoll.injectMouseInput(0, 0, true, LEFT_BUTTON)
-                waitSeconds(0.1)
-                ragdoll.injectMouseInput(0, 0, true, RIGHT_BUTTON)
+                ragdoll.injectMouseInput(0, 0, true, GUARD_BUTTON)
                 waitSeconds(0.4)
             end
             local st = ragdoll.getState(player)
@@ -6365,7 +6535,7 @@ registerTest('FIST-08 palm parry against a longsword', 919535, function()
             print(string.format('FIST08_BEGIN phase=%s guard=%s left_hand=%s right_hand=%s', phase[1],
                 tostring(st.guardActive), handAt('left_hand'), handAt('right_hand')))
             if phase[2] and not st.guardActive then
-                error('FIST-08: both buttons did not raise the guard (' .. phase[1] .. ')', 0)
+                error('FIST-08: the guard button did not raise the guard (' .. phase[1] .. ')', 0)
             end
             local function stat(name) return types.Actor.stats.dynamic[name](player) end
             local lastHealth, lastFatigue = stat('health').current, stat('fatigue').current
@@ -6375,7 +6545,7 @@ registerTest('FIST-08 palm parry against a longsword', 919535, function()
             -- A rebuilt body comes back with its guard down though the buttons
             -- are held (11-16: the guard phase of two runs blocked nothing):
             -- the buttons are let go and pressed again, as a player would.
-            local guardDrops, repress = 0, 0
+            local guardDrops, repress, repressWait = 0, 0, 0
             local taps, tapsGuarded, tapAt, tapUp, tapCheck, foeStage = 0, 0, 0, 0, 0, 0
             waitSeconds(30, function()
                 local now = core.getSimulationTime()
@@ -6387,13 +6557,11 @@ registerTest('FIST-08 palm parry against a longsword', 919535, function()
                     end
                     foeStage = stage
                     if tapAt > 0 and now >= tapAt then
-                        ragdoll.injectMouseInput(0, 0, true, LEFT_BUTTON)
-                        ragdoll.injectMouseInput(0, 0, true, RIGHT_BUTTON)
+                        ragdoll.injectMouseInput(0, 0, true, GUARD_BUTTON)
                         taps = taps + 1
                         tapAt, tapUp, tapCheck = 0, now + 0.12, now + 0.25
                     elseif tapUp > 0 and now >= tapUp then
-                        ragdoll.injectMouseInput(0, 0, false, RIGHT_BUTTON)
-                        ragdoll.injectMouseInput(0, 0, false, LEFT_BUTTON)
+                        ragdoll.injectMouseInput(0, 0, false, GUARD_BUTTON)
                         tapUp = 0
                     end
                     if tapCheck > 0 and now >= tapCheck then
@@ -6404,16 +6572,14 @@ registerTest('FIST-08 palm parry against a longsword', 919535, function()
                 end
                 if phase[2] then
                     local state = ragdoll.getState(player)
-                    if repress == 0 and state and state.guardActive == false then
+                    if repress == 0 and now >= repressWait and state and state.guardActive == false then
                         guardDrops = guardDrops + 1
-                        ragdoll.injectMouseInput(0, 0, false, RIGHT_BUTTON)
-                        ragdoll.injectMouseInput(0, 0, false, LEFT_BUTTON)
-                        repress = now + 0.3
-                    elseif repress > 0 and now >= repress + 0.15 then
-                        ragdoll.injectMouseInput(0, 0, true, RIGHT_BUTTON)
-                        repress = 0
+                        ragdoll.injectMouseInput(0, 0, false, GUARD_BUTTON)
+                        repress = now + 0.5
                     elseif repress > 0 and now >= repress then
-                        ragdoll.injectMouseInput(0, 0, true, LEFT_BUTTON)
+                        ragdoll.injectMouseInput(0, 0, true, GUARD_BUTTON)
+                        repress = 0
+                        repressWait = now + 0.25
                     end
                 end
                 if now - lastRefresh >= 2 then
@@ -6448,31 +6614,30 @@ registerTest('FIST-08 palm parry against a longsword', 919535, function()
             if phase[1] == 'palm' then deflected = parries end
             if phase[4] then
                 if tapUp > 0 then
-                    ragdoll.injectMouseInput(0, 0, false, RIGHT_BUTTON)
-                    ragdoll.injectMouseInput(0, 0, false, LEFT_BUTTON)
+                    ragdoll.injectMouseInput(0, 0, false, GUARD_BUTTON)
                 end
                 waitSeconds(0.6)
                 print(string.format('FIST08_TAP taps=%d guard_up_after=%d palm_parries=%d window=%.2f', taps,
                     tapsGuarded, parries, tapWindow))
                 if taps > 0 and tapsGuarded < 1 then
-                    error('FIST-08: no tap of both buttons kept the guard up (K2_PALM_TAP)', 0)
+                    error('FIST-08: no tap of the guard button kept the guard up (K2_PALM_TAP)', 0)
                 end
             end
             if phase[2] then
-                ragdoll.injectMouseInput(0, 0, false, RIGHT_BUTTON)
-                waitSeconds(0.1)
-                ragdoll.injectMouseInput(0, 0, false, LEFT_BUTTON)
+                ragdoll.injectMouseInput(0, 0, false, GUARD_BUTTON)
                 waitSeconds(0.5)
             end
         end
         if palmOn and deflected < 1 then error('FIST-08: no blow was deflected by a palm in 30 s', 0) end
     end)
     ragdoll.setTuning('OPENMW_RAGDOLL_K2_PALM_PARRY', nil)
+    ragdoll.setTuning('OPENMW_RAGDOLL_K2_MIDDLE_PARRY', savedMiddleParry)
     player:sendEvent('fixPlayerControls', nil)
-    ragdoll.injectMouseInput(0, 0, false, RIGHT_BUTTON)
+    ragdoll.injectMouseInput(0, 0, false, GUARD_BUTTON)
     ragdoll.injectMouseInput(0, 0, false)
     player:sendEvent('fixHealPlayer')
     player:sendEvent('fixSetFatigue', 1)
+    player:sendEvent('fixPlayerHealth', nil)
     ragdoll.setPowered(player, false)
     if attacker and attacker:isValid() then attacker:remove() end
     if not ok then error(message, 0) end
@@ -6520,7 +6685,7 @@ registerTest('FIST-09 the step in', 919537, function()
             placeVictimPoint(victim, function()
                 local vs = ragdoll.getState(victim)
                 return vs and body(vs, 'spine2').position or victim.position
-            end, at, util.transform.rotateZ(player.rotation:getYaw() + math.pi))
+            end, at, util.transform.rotateZ(player.rotation:getYaw() + math.pi), 6, 2)
         end
         local function fatigue() return types.Actor.stats.dynamic.fatigue(victim).current end
         local landedAt65 = 0
@@ -7587,6 +7752,881 @@ for index, loadout in ipairs(aimLoadouts) do
     end)
 end
 
+-- AIM-05 (play 12-17: "all attacks pass through the crosshair if the slash is
+-- straight"): single clicks in the open, standing (the chop), strafing right
+-- (the forehand), strafing left (the backhand) and walking forward (the
+-- thrust), in first and third person. The engine's RAGDOLL_K2_SIGHT rows
+-- (OPENMW_RAGDOLL_HSC_TRACE=1) say where the blade was on the screen; the
+-- rows between a line's `begin` and `end` marks are that click's.
+local sightLines = {
+    -- Clicks, the line forced (ragdoll.setPlayerClickLine): the wheel's eight.
+    { name = 'forehand', angle = 0 },
+    { name = 'up-right', angle = 0.25 * math.pi },
+    { name = 'chop', angle = 0.5 * math.pi },
+    { name = 'up-left', angle = 0.75 * math.pi },
+    { name = 'backhand', angle = math.pi },
+    { name = 'down-left', angle = 1.25 * math.pi },
+    { name = 'thrust', angle = 1.5 * math.pi },
+    { name = 'down-right', angle = 1.75 * math.pi },
+    -- A held drag winds up the mouse's way; the stroke back across cuts.
+    { name = 'stroke-right', dragX = -1 },
+    { name = 'stroke-left', dragX = 1 },
+}
+for index, loadout in ipairs({
+    { weapon = 'steel longsword', firstPerson = true },
+    { weapon = 'steel longsword', firstPerson = false },
+    { weapon = 'iron war axe', firstPerson = true },
+    { weapon = 'iron war axe', firstPerson = false },
+    { weapon = 'steel claymore', firstPerson = true },
+}) do
+    local weapon = loadout.weapon
+    local view = loadout.firstPerson and 'first' or 'third'
+    registerTest('AIM-05 click lines cross the crosshair with ' .. weapon .. ' ' .. view .. ' person', 918340 + index, function()
+        local player = placePlayer()
+        local ok, message = pcall(function()
+            if not types.Actor.inventory(player):find(weapon) then
+                world.createObject(weapon, 1):moveInto(types.Actor.inventory(player))
+                coroutine.yield()
+            end
+            player:sendEvent('fixPlayerConfigure', { weapon = weapon, sequence = 340 + index, firstPerson = loadout.firstPerson })
+            waitFor('player loadout', function() return playerReadySequence == 340 + index end)
+            waitSeconds(1)
+            powerAndStand(player, weapon)
+            ragdoll.prepareMouseInput()
+            for round = 1, 1 do
+                for _, line in ipairs(sightLines) do
+                    waitFor('guard before the click', function()
+                        local st = ragdoll.getState(player)
+                        return ragdoll.getSwingSpeed(player) == nil and (not st.hsc or st.hsc.stage == 0)
+                    end, 4)
+                    ragdoll.setPlayerClickLine(line.angle)
+                    print(string.format('AIM-05 begin weapon=%s view=%s line=%s round=%d', weapon, view, line.name, round))
+                    if line.dragX then
+                        local presses = ragdoll.getState(player).playerPressCount
+                        ragdoll.injectMouseInput(0, 0, true, 1)
+                        waitFor('press registered', function() return ragdoll.getState(player).playerPressCount > presses end, 3)
+                        -- Out 500 counts over 12 steps, a rest, then back across
+                        -- 3,500 counts over 12 steps (a full cut is 3,000).
+                        local function sweep(counts, over)
+                            local step0, sent = tonumber(ragdoll.getState(player).physicsStep), 0
+                            waitFor('drag steps', function()
+                                local steps = tonumber(ragdoll.getState(player).physicsStep) - step0
+                                local x = math.floor(counts * math.min(1, steps / over))
+                                ragdoll.injectMouseInput(x - sent, 0)
+                                sent = x
+                                return steps >= over + 2
+                            end, 5)
+                        end
+                        sweep(line.dragX * 500, 12)
+                        waitSeconds(0.4)
+                        sweep(-line.dragX * 3500, 12)
+                        waitSeconds(0.3)
+                        ragdoll.injectMouseInput(0, 0, false, 1)
+                        waitSeconds(0.8)
+                    else
+                        ragdoll.injectMouseInput(0, 0, true, 1)
+                        waitSeconds(0.1)
+                        ragdoll.injectMouseInput(0, 0, false, 1)
+                        waitSeconds(1.3)
+                    end
+                    print(string.format('AIM-05 end weapon=%s view=%s line=%s round=%d', weapon, view, line.name, round))
+                    waitSeconds(0.6)
+                end
+            end
+        end)
+        ragdoll.setPlayerClickLine(nil)
+        ragdoll.injectMouseInput(0, 0, false, 1)
+        ragdoll.setPowered(player, false)
+        if not ok then error(message, 0) end
+    end)
+end
+
+-- AIM-06 (play 12-18: "the slash doesn't go all the way, it stops at the middle
+-- then begins the next swing"): four clicks in a row, forehand and backhand in
+-- turn, the next click coming while the blade is still on its way. The
+-- RAGDOLL_K2_SIGHT rows (OPENMW_RAGDOLL_HSC_TRACE=1) between `begin` and `end`
+-- say how far across the screen each cut's real tip went.
+for index, skill in ipairs({ 30, 80 }) do
+registerTest('AIM-06 a click during a cut lets the cut finish, Long Blade ' .. skill, 918360 + index, function()
+    local player = placePlayer()
+    local weapon = 'steel longsword'
+    local ok, message = pcall(function()
+        if not types.Actor.inventory(player):find(weapon) then
+            world.createObject(weapon, 1):moveInto(types.Actor.inventory(player))
+            coroutine.yield()
+        end
+        player:sendEvent('fixPlayerConfigure', { weapon = weapon, sequence = 360 + index, firstPerson = true, longBlade = skill })
+        waitFor('player loadout', function() return playerReadySequence == 360 + index end)
+        waitSeconds(1)
+        powerAndStand(player, weapon)
+        ragdoll.prepareMouseInput()
+        for _, gap in ipairs({ 0.33, 0.38, 0.45, 0.6, 0.8 }) do
+            waitFor('guard before the clicks', function()
+                local st = ragdoll.getState(player)
+                return ragdoll.getSwingSpeed(player) == nil and (not st.hsc or st.hsc.stage == 0)
+            end, 6)
+            print(string.format('AIM-06 begin skill=%d gap=%.2f', skill, gap))
+            for i = 1, 4 do
+                ragdoll.setPlayerClickLine(i % 2 == 1 and 0 or math.pi)
+                ragdoll.injectMouseInput(0, 0, true, 1)
+                waitSeconds(0.08)
+                ragdoll.injectMouseInput(0, 0, false, 1)
+                waitSeconds(gap - 0.08)
+            end
+            waitSeconds(2.5)
+            print(string.format('AIM-06 end skill=%d gap=%.2f', skill, gap))
+            waitSeconds(0.6)
+        end
+    end)
+    ragdoll.setPlayerClickLine(nil)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    ragdoll.setPowered(player, false)
+    if not ok then error(message, 0) end
+end)
+end
+
+-- AIM-07 (play 12-20: "Swinging from left to right spins the sword towards the
+-- player", "the attacks should always go through the crosshair"; all 33
+-- hand-overs of that session were held drags run on into the next): the button
+-- held, the mouse dragged across and back four times, each stroke `counts`
+-- over `over` steps with `rest` s between. The RAGDOLL_K2_SIGHT and
+-- RAGDOLL_K2_REACH rows (OPENMW_RAGDOLL_HSC_TRACE=1) between `begin` and `end`
+-- say where the real blade went on the screen and how far out the hand was.
+for index, loadout in ipairs({
+    { weapon = 'steel longsword', firstPerson = true },
+    { weapon = 'steel claymore', firstPerson = true },
+    -- From outside, for the eye: how far the hand goes from the body (K2_SWING_WIDE).
+    { weapon = 'steel longsword', firstPerson = false },
+    { weapon = 'steel claymore', firstPerson = false },
+    -- The spear (user 12-20: "swinging the spear around quickly messes the grip up"): first
+    -- person as played (RAGDOLL_SUPPORT_GRIP release, RAGDOLL_ARM_BEHIND), and from outside.
+    { weapon = 'steel spear', firstPerson = true },
+    { weapon = 'steel spear', firstPerson = false },
+}) do
+local weapon = loadout.weapon
+registerTest('AIM-07 held strokes back and forth cross the crosshair with ' .. weapon
+    .. (loadout.firstPerson and '' or ' third person'), 918370 + index, function()
+    local player = placePlayer()
+    local ok, message = pcall(function()
+        if not types.Actor.inventory(player):find(weapon) then
+            world.createObject(weapon, 1):moveInto(types.Actor.inventory(player))
+            coroutine.yield()
+        end
+        player:sendEvent('fixPlayerConfigure', { weapon = weapon, sequence = 370 + index, firstPerson = loadout.firstPerson, longBlade = 80 })
+        waitFor('player loadout', function() return playerReadySequence == 370 + index end)
+        waitSeconds(1)
+        powerAndStand(player, weapon)
+        ragdoll.prepareMouseInput()
+        local function sweep(counts, over)
+            local step0, sent = tonumber(ragdoll.getState(player).physicsStep), 0
+            waitFor('drag steps', function()
+                local steps = tonumber(ragdoll.getState(player).physicsStep) - step0
+                local x = math.floor(counts * math.min(1, steps / over))
+                ragdoll.injectMouseInput(x - sent, 0)
+                sent = x
+                return steps >= over + 2
+            end, 5)
+        end
+        -- The last two are the play's: strokes long enough to run on (2,500 counts past the cut's
+        -- 3,000) at the play's 430 to 500 counts a step.
+        for _, pace in ipairs({ { counts = 3500, over = 12, rest = 0.12 }, { counts = 3500, over = 20, rest = 0.3 },
+            { counts = 3500, over = 9, rest = 0.02 }, { counts = 7000, over = 14, rest = 0.1 },
+            { counts = 7000, over = 16, rest = 0.3 } }) do
+            waitFor('guard before the strokes', function()
+                local st = ragdoll.getState(player)
+                return ragdoll.getSwingSpeed(player) == nil and (not st.hsc or st.hsc.stage == 0)
+            end, 6)
+            print(string.format('AIM-07 begin weapon=%s counts=%d over=%d rest=%.2f', weapon, pace.counts, pace.over, pace.rest))
+            local presses = ragdoll.getState(player).playerPressCount
+            ragdoll.injectMouseInput(0, 0, true, 1)
+            waitFor('press registered', function() return ragdoll.getState(player).playerPressCount > presses end, 3)
+            -- Out to the right 500 counts, a rest, then left, right, left, right.
+            sweep(500, 12)
+            waitSeconds(0.4)
+            for i = 1, 4 do
+                sweep((i % 2 == 1 and -1 or 1) * pace.counts, pace.over)
+                waitSeconds(pace.rest)
+            end
+            waitSeconds(0.4)
+            ragdoll.injectMouseInput(0, 0, false, 1)
+            waitSeconds(1.2)
+            print(string.format('AIM-07 end weapon=%s counts=%d over=%d rest=%.2f', weapon, pace.counts, pace.over, pace.rest))
+            waitSeconds(0.6)
+        end
+    end)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    ragdoll.setPowered(player, false)
+    if not ok then error(message, 0) end
+end)
+end
+
+-- AIM-07v: violent swinging grip check for iron spear (Spear 80) and wooden
+-- staff (Blunt Weapon 80), hard fast reversals in every direction for ~15 s,
+-- third person and first person, standing and running. Records each hand's
+-- distance from its settled place on the shaft (median, worst, time > 10 u),
+-- let-go / re-grip / reseat counts, and seconds to get back after swinging stops.
+for index, loadout in ipairs({
+    { weapon = 'iron spear', skill = 'spear', firstPerson = false, running = false },
+    { weapon = 'iron spear', skill = 'spear', firstPerson = true, running = false },
+    { weapon = 'iron spear', skill = 'spear', firstPerson = false, running = true },
+    { weapon = 'iron spear', skill = 'spear', firstPerson = true, running = true },
+    { weapon = 'wooden staff', skill = 'bluntWeapon', firstPerson = false, running = false },
+    { weapon = 'wooden staff', skill = 'bluntWeapon', firstPerson = true, running = false },
+    { weapon = 'wooden staff', skill = 'bluntWeapon', firstPerson = false, running = true },
+    { weapon = 'wooden staff', skill = 'bluntWeapon', firstPerson = true, running = true },
+}) do
+local viewLabel = loadout.firstPerson and 'first person' or 'third person'
+local moveLabel = loadout.running and 'running' or 'standing'
+registerTest('AIM-07v violent grip ' .. loadout.weapon .. ' ' .. viewLabel .. ' ' .. moveLabel,
+    918380 + index, function()
+    local player = placePlayer()
+    local ok, message = pcall(function()
+        if not types.Actor.inventory(player):find(loadout.weapon) then
+            world.createObject(loadout.weapon, 1):moveInto(types.Actor.inventory(player))
+            coroutine.yield()
+        end
+        local cfg = {
+            weapon = loadout.weapon,
+            sequence = 380 + index,
+            firstPerson = loadout.firstPerson,
+        }
+        cfg[loadout.skill] = 80
+        player:sendEvent('fixPlayerConfigure', cfg)
+        waitFor('AIM-07v player loadout', function() return playerReadySequence == 380 + index end)
+        waitSeconds(1.0)
+        powerAndStand(player, loadout.weapon)
+        ragdoll.prepareMouseInput()
+        -- Wait for calm settled two-handed grip before capturing authored left-hand socket.
+        waitFor('AIM-07v settled grip', function()
+            local s = ragdoll.getState(player)
+            local g = s and s.weapon and s.weapon.supportGrip
+            return g and g.attached and (g.authoredRemaining or 99) < 1.5
+        end, 5)
+        waitSeconds(0.4)
+        local s0 = ragdoll.getState(player)
+        local w0 = s0 and s0.weapon
+        testing.expect(w0 ~= nil, 'AIM-07v weapon missing at start')
+        local wBody0 = s0.bodies[w0.bodyIndex]
+        local rBody0 = s0.bodies[w0.handBodyIndex]
+        local lBody0 = s0.bodies[w0.supportHandBodyIndex]
+        testing.expect(wBody0 ~= nil and rBody0 ~= nil and lBody0 ~= nil, 'AIM-07v hand/weapon body missing')
+        local authoredLeftLocal = wBody0.rotation:inverse() * (lBody0.position - wBody0.position)
+        local spacing0 = (lBody0.position - rBody0.position):length()
+        local g0 = w0.supportGrip or {}
+        local baseReleases = g0.releaseCount or 0
+        local baseBreaks = g0.breakCount or 0
+        local baseAcquires = g0.acquireCount or 0
+        local baseReseats = (s0.hsc and s0.hsc.reseats) or 0
+        local startStep = tonumber(s0.physicsStep)
+
+        local rDists, lDists, lRems = {}, {}, {}
+        local rMax, lMax, lSepMax, lRemMax = 0, 0, 0, 0
+        local rOver10Steps, lOver10Steps, detachedSteps, swingSteps = 0, 0, 0, 0
+        local prevStep, prevAttached, prevRelCount, prevMode = startStep, g0.attached == true, baseReleases, nil
+        local falls = 0
+        local phase = 'swing'
+        local stopStep = nil
+        local rBackStep, lBackStep = nil, nil
+        local rStableRun, lStableRun = 0, 0
+        local rEndDist, lEndDist, lEndRem, lEndAttached = -1, -1, -1, false
+
+        local runPlan = {
+            { forward = 1, side = 0, run = 1 },
+            { forward = 1, side = 1, run = 1 },
+            { forward = -1, side = 1, run = 1 },
+            { forward = -1, side = -1, run = 1 },
+            { forward = 1, side = -1, run = 1 },
+            { forward = 0, side = 1, run = 1 },
+            { forward = 0, side = -1, run = 1 },
+        }
+        local lastRunIdx = 0
+        local function updateRun()
+            if not loadout.running then return end
+            if phase ~= 'swing' then return end
+            local s = ragdoll.getState(player)
+            if not s then return end
+            local elapsed = (tonumber(s.physicsStep) - startStep) / 60
+            local idx = (math.floor(elapsed / 1.15) % #runPlan) + 1
+            if idx ~= lastRunIdx then
+                lastRunIdx = idx
+                player:sendEvent('fixPlayerControls', runPlan[idx])
+            end
+        end
+
+        local function sample()
+            updateRun()
+            local s = ragdoll.getState(player)
+            if not s or not s.weapon then return end
+            local step = tonumber(s.physicsStep)
+            if step <= prevStep then return end
+            local dSteps = step - prevStep
+            prevStep = step
+            local w = s.weapon
+            local wBody = s.bodies[w.bodyIndex]
+            local lBody = s.bodies[w.supportHandBodyIndex]
+            if not wBody or not lBody then return end
+            local rDist = w.gripSeparation or 0
+            local expectedLeft = wBody.position + wBody.rotation * authoredLeftLocal
+            local lDist = (lBody.position - expectedLeft):length()
+            local g = w.supportGrip or {}
+            local attached = g.attached == true
+            local sep = g.anchorSeparation or 0
+            local rem = g.authoredRemaining or 0
+            local relNow = g.releaseCount or 0
+            local mode = s.controller and s.controller.mode
+            if (mode == 'falling' or mode == 'fallen') and prevMode ~= 'falling' and prevMode ~= 'fallen' then
+                falls = falls + 1
+            end
+            prevMode = mode
+
+            if relNow > prevRelCount or attached ~= prevAttached then
+                local stage = s.hsc and s.hsc.stage or -1
+                print(string.format('AIM07V_EVENT weapon=%s view=%s move=%s t=%.2f phase=%s attached=%s reason=%s stage=%d r=%.1f l=%.1f sep=%.2f rem=%.1f rel=%d',
+                    loadout.weapon, loadout.firstPerson and '1p' or '3p', loadout.running and 'run' or 'stand',
+                    (step - startStep) / 60, phase, tostring(attached), tostring(g.reason), stage,
+                    rDist, lDist, sep, rem, relNow - baseReleases))
+                prevRelCount = relNow
+                prevAttached = attached
+            end
+
+            if phase == 'swing' then
+                swingSteps = swingSteps + dSteps
+                rDists[#rDists + 1] = rDist
+                lDists[#lDists + 1] = lDist
+                lRems[#lRems + 1] = rem
+                if rDist > rMax then rMax = rDist end
+                if lDist > lMax then lMax = lDist end
+                if sep > lSepMax then lSepMax = sep end
+                if rem > lRemMax then lRemMax = rem end
+                if rDist > 10 then rOver10Steps = rOver10Steps + dSteps end
+                if lDist > 10 then lOver10Steps = lOver10Steps + dSteps end
+                if not attached then detachedSteps = detachedSteps + dSteps end
+            else
+                rEndDist, lEndDist, lEndRem, lEndAttached = rDist, lDist, rem, attached
+                if rDist <= 3.0 then
+                    rStableRun = rStableRun + dSteps
+                    if not rBackStep and rStableRun >= 9 then
+                        rBackStep = math.max(stopStep, step - rStableRun)
+                    end
+                else
+                    rStableRun = 0
+                end
+                if lDist <= 3.0 and attached then
+                    lStableRun = lStableRun + dSteps
+                    if not lBackStep and lStableRun >= 9 then
+                        lBackStep = math.max(stopStep, step - lStableRun)
+                    end
+                else
+                    lStableRun = 0
+                end
+            end
+        end
+
+        local function sweepXY(dx, dy, over)
+            local step0 = tonumber(ragdoll.getState(player).physicsStep)
+            local sx, sy = 0, 0
+            waitFor('AIM-07v sweep', function()
+                sample()
+                local steps = tonumber(ragdoll.getState(player).physicsStep) - step0
+                local f = math.min(1, steps / over)
+                local x, y = math.floor(dx * f), math.floor(dy * f)
+                if x ~= sx or y ~= sy then
+                    ragdoll.injectMouseInput(x - sx, y - sy)
+                    sx, sy = x, y
+                end
+                return steps >= over + 1
+            end, 5)
+        end
+
+        local function pauseSteps(sec)
+            waitSeconds(sec, sample)
+        end
+
+        print(string.format('AIM07V_BEGIN weapon=%s view=%s move=%s spacing=%.1f',
+            loadout.weapon, loadout.firstPerson and '1p' or '3p', loadout.running and 'run' or 'stand', spacing0))
+        if loadout.running then
+            lastRunIdx = 1
+            player:sendEvent('fixPlayerControls', runPlan[1])
+            pauseSteps(0.25)
+        end
+        ragdoll.injectMouseInput(0, 0, true, 1)
+        pauseSteps(0.06)
+        local pattern = {
+            -- Horizontal reversals (left <-> right)
+            {  5500,     0, 10 }, { -6500,     0, 10 }, {  6500,     0,  9 }, { -6500,     0,  9 },
+            -- Vertical reversals (chop <-> thrust)
+            {     0, -5500, 10 }, {     0,  6500, 10 }, {     0, -6500,  9 }, {     0,  6500,  9 },
+            -- Diagonal reversals (all four corners)
+            {  4800, -4800, 10 }, { -5500,  5500, 10 }, { -4800, -4800, 10 }, {  5500,  5500, 10 },
+            -- Mixed cross-whip reversals
+            {  6000, -2500,  9 }, { -6000,  3500,  9 },
+        }
+        local cycle = 0
+        while (tonumber(ragdoll.getState(player).physicsStep) - startStep) / 60 < 15.0 do
+            cycle = cycle + 1
+            for _, move in ipairs(pattern) do
+                if (tonumber(ragdoll.getState(player).physicsStep) - startStep) / 60 >= 15.0 then break end
+                sweepXY(move[1], move[2], move[3])
+                pauseSteps(0.03)
+            end
+            if (tonumber(ragdoll.getState(player).physicsStep) - startStep) / 60 < 14.5 then
+                -- Quick release + re-press reversal into a thrust then diagonal sweep
+                ragdoll.injectMouseInput(0, 0, false, 1)
+                pauseSteps(0.06)
+                ragdoll.injectMouseInput(0, 0, true, 1)
+                sweepXY(0, 5000, 8)
+                sweepXY(5000, -4500, 9)
+                pauseSteps(0.03)
+            end
+        end
+
+        ragdoll.injectMouseInput(0, 0, false, 1)
+        if loadout.running then
+            player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+        end
+        phase = 'recover'
+        stopStep = tonumber(ragdoll.getState(player).physicsStep)
+        waitSeconds(3.5, sample)
+
+        local sEnd = ragdoll.getState(player)
+        local gEnd = sEnd and sEnd.weapon and sEnd.weapon.supportGrip or {}
+        local releases = (gEnd.releaseCount or 0) - baseReleases
+        local breaks = (gEnd.breakCount or 0) - baseBreaks
+        local acquires = (gEnd.acquireCount or 0) - baseAcquires
+        local reseats = ((sEnd and sEnd.hsc and sEnd.hsc.reseats) or 0) - baseReseats
+        table.sort(rDists)
+        table.sort(lDists)
+        table.sort(lRems)
+        local function med(t) return #t > 0 and t[math.max(1, math.floor(0.5 * #t))] or -1 end
+        local rBack = rBackStep and string.format('%.2f', (rBackStep - stopStep) / 60) or '>3.50'
+        local lBack = lBackStep and string.format('%.2f', (lBackStep - stopStep) / 60) or '>3.50'
+        print(string.format(
+            'AIM07V_R1 weapon=%s view=%s move=%s dur=%.2f spacing=%.1f '
+            .. 'r_med=%.2f r_max=%.2f r_over10_s=%.2f r_back_s=%s r_end=%.2f',
+            loadout.weapon, loadout.firstPerson and '1p' or '3p', loadout.running and 'run' or 'stand',
+            swingSteps / 60, spacing0,
+            med(rDists), rMax, rOver10Steps / 60, rBack, rEndDist))
+        print(string.format(
+            'AIM07V_R2 weapon=%s view=%s move=%s '
+            .. 'l_med=%.2f l_max=%.2f l_over10_s=%.2f l_back_s=%s l_end=%.2f '
+            .. 'l_sep_max=%.2f l_rem_med=%.2f l_rem_max=%.2f l_det_s=%.2f '
+            .. 'letgo=%d brk=%d regrip=%d reseats=%d falls=%d',
+            loadout.weapon, loadout.firstPerson and '1p' or '3p', loadout.running and 'run' or 'stand',
+            med(lDists), lMax, lOver10Steps / 60, lBack, lEndDist,
+            lSepMax, med(lRems), lRemMax, detachedSteps / 60,
+            releases, breaks, acquires, reseats, falls))
+        testing.expect(falls == 0, string.format(
+            'AIM-07v %s (%s %s) toppled with no blow (falls=%d)',
+            loadout.weapon, loadout.firstPerson and '1p' or '3p', loadout.running and 'run' or 'stand', falls))
+        testing.expect(breaks == 0 and detachedSteps == 0 and lEndAttached and releases <= reseats, string.format(
+            'AIM-07v %s (%s %s) lost support grip (letgo=%d brk=%d reseats=%d det=%.2fs end_attached=%s)',
+            loadout.weapon, loadout.firstPerson and '1p' or '3p', loadout.running and 'run' or 'stand',
+            releases, breaks, reseats, detachedSteps / 60, tostring(lEndAttached)))
+    end)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+    ragdoll.setPowered(player, false)
+    if not ok then error(message, 0) end
+end)
+end
+
+-- ROLL-STRIKE / SHOVE-RUN / RAM (play 12-17): the three rules that put the
+-- feet into the fight.
+--   ROLL-STRIKE: an attack pressed or held while a roll has the arms starts
+--     as the arms come back (RAGDOLL_ROLL_STRIKE, then RAGDOLL_HSC stage
+--     0->1 and 1->2 with OPENMW_RAGDOLL_HSC_TRACE=1); no press, no swing.
+--   SHOVE-RUN: a shove made running at the target is 0.6 x (closing - 120)
+--     faster (RAGDOLL_SHOVE_HIT speed= run_in= closing=); closing 520 u/s
+--     (650 into a guard) floors it (RAGDOLL_FALL_DECIDED cause=shove).
+--   RAM: a body running into a standing one, centres within 62 u, at 420 u/s
+--     staggers it (RAGDOLL_RAM ... fell=0), at 700 floors it
+--     (RAGDOLL_FALL_DECIDED cause=ram); OPENMW_RAGDOLL_BODY_RAM "420,700".
+-- A test cannot read the log: each case asserts what the state shows and
+-- prints `<case> begin` / `<case> end result=...` around its engine lines.
+do
+    local function flat2(v) return util.vector3(v.x, v.y, 0) end
+    local function down(mode) return mode == 'falling' or mode == 'fallen' end
+    local function keys(set)
+        local list = {}
+        for key in pairs(set) do list[#list + 1] = tostring(key) end
+        table.sort(list)
+        return table.concat(list, ',')
+    end
+    local function stopPlayer(player)
+        player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+        player:sendEvent('fixPlayerMove', 0)
+    end
+    -- The player at the test spot, powered and standing: `weapon` drawn, or
+    -- bare and sheathed; `sprint` = its Speed and Athletics (false: its own).
+    local function readyPlayer(label, sequence, weapon, sprint)
+        local player = placePlayer()
+        if weapon and not types.Actor.inventory(player):find(weapon) then
+            world.createObject(weapon, 1):moveInto(types.Actor.inventory(player))
+            coroutine.yield()
+        end
+        playerReadySequence = nil
+        player:sendEvent('fixPlayerConfigure', { weapon = weapon, sequence = sequence, firstPerson = false,
+            sheathed = not weapon })
+        waitFor(label .. ' player loadout', function() return playerReadySequence == sequence end)
+        player:sendEvent('fixPlayerSprint', sprint or false)
+        player:sendEvent('fixSetFatigue', 1)
+        waitSeconds(1)
+        powerAndStand(player, label .. ' player')
+        return player
+    end
+    -- An unarmed dummy `ahead` of the player, facing it, powered and standing.
+    local function standTarget(label, player, ahead)
+        local offset = util.vector3(player.position.x - testArea.player.x, player.position.y - testArea.player.y + ahead, 0)
+        local target = spawnDummy(label .. ' target', offset, false)
+        target:teleport(testArea.cell, testArea.player + offset,
+            { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+        waitSeconds(0.3)
+        powerAndStand(target, label .. ' target')
+        waitSeconds(0.6)
+        return target
+    end
+    -- The player goes at the target, forward held (`run`: the run key too;
+    -- `stand`: it does not move). `shoveAt`: it shoves once the centres are
+    -- that near; without it the moment is the centres coming within the
+    -- ram's 62 u. The keys are let go `push` s after the moment and the
+    -- target is watched for `watch` s after it.
+    -- closing = the gap's rate over the 8 physics steps before the moment.
+    local function charge(label, player, target, opts)
+        local r = { closing = 0, gapMin = 1e9, travel = 0, targetSpeed = 0, tip = 0, modes = {}, playerModes = {},
+            fell = false, playerFell = false, endMode = 'none', gap = -1 }
+        local first = ragdoll.getState(target)
+        local from = flat2(first.centerOfMass)
+        local samples = {}
+        local started = core.getSimulationTime()
+        local startStep = tonumber(ragdoll.getState(player).physicsStep)
+        local moment, released
+        local near = opts.shoveAt or 62
+        local lastT, lastStep
+        if not opts.stand then
+            player:sendEvent('fixPlayerControls', { forward = 1, side = 0, run = opts.run and 1 or 0 })
+        end
+        waitFor(label .. ' charge', function()
+            local now = core.getSimulationTime()
+            local ps, ts = ragdoll.getState(player), ragdoll.getState(target)
+            if not (ps and ts) then return now - started > 12 end
+            local step = tonumber(ps.physicsStep)
+            local p, t = flat2(ps.centerOfMass), flat2(ts.centerOfMass)
+            local gap = (t - p):length()
+            local stepSeconds = step > startStep and (now - started) / (step - startStep) or 0
+            r.gapMin = math.min(r.gapMin, gap)
+            if not moment then
+                samples[#samples + 1] = { step = step, gap = gap }
+                if gap <= near then
+                    moment = now
+                    r.gap = gap
+                    for index = #samples - 1, 1, -1 do
+                        local before = samples[index]
+                        if step - before.step >= 8 or index == 1 then
+                            if step > before.step and stepSeconds > 0 then
+                                r.closing = (before.gap - gap) / ((step - before.step) * stepSeconds)
+                            end
+                            break
+                        end
+                    end
+                    if opts.shoveAt then ragdoll.shove(player) end
+                    print(string.format('%s moment gap=%.0f closing=%.0f t=%.2f step_s=%.4f', label, gap, r.closing,
+                        now - started, stepSeconds))
+                elseif now - started > 8 then
+                    error(string.format('%s the player never got within %d u of the target (gap %.0f)', label, near, gap), 0)
+                end
+            else
+                local pm, tm = ps.controller and ps.controller.mode or 'none', ts.controller and ts.controller.mode or 'none'
+                r.modes[tm], r.playerModes[pm] = true, true
+                r.fell, r.playerFell = r.fell or down(tm), r.playerFell or down(pm)
+                r.travel = math.max(r.travel, (t - from):length())
+                r.tip = math.max(r.tip, ts.balanceTip or 0)
+                if lastT and step > lastStep and stepSeconds > 0 then
+                    r.targetSpeed = math.max(r.targetSpeed, (t - lastT):length() / ((step - lastStep) * stepSeconds))
+                end
+                r.endMode = tm
+                if not released and now - moment >= (opts.push or 0.4) then
+                    released = true
+                    stopPlayer(player)
+                end
+            end
+            lastT, lastStep = t, step
+            return moment and now - moment >= (opts.watch or 2.5)
+        end, 14)
+        stopPlayer(player)
+        r.text = string.format('closing=%.0f gap=%.0f gap_min=%.0f target_travel=%.0f target_speed=%.0f tip=%.2f fell=%s '
+            .. 'target_modes=%s end_mode=%s player_fell=%s player_modes=%s', r.closing, r.gap, r.gapMin, r.travel,
+            r.targetSpeed, r.tip, tostring(r.fell), keys(r.modes), r.endMode, tostring(r.playerFell), keys(r.playerModes))
+        return r
+    end
+    local function cleanUp(player, target)
+        if player then
+            stopPlayer(player)
+            player:sendEvent('fixPlayerSprint', false)
+            ragdoll.setPowered(player, false)
+        end
+        if target and target:isValid() then
+            ragdoll.setPowered(target, false)
+            target:remove()
+        end
+    end
+
+    -- ROLL-STRIKE-01 / -02: walk, double tap the dodge (a roll), and press
+    -- the attack in it: held from 0.3 s until the cut, or a tap (0.12 s, then
+    -- 0.3 s) at 0.6 s, let go well inside the rule's 1 s memory; the control
+    -- presses nothing. The hand-back is the first step the wheel has the arm
+    -- again (state.hsc); `trace` lines give every change of wheel, stage, arm
+    -- owner and mode from the roll's start. A blade that still counts as
+    -- swinging 2 s after the roll, the wheel at guard, fails the round too.
+    for index, case in ipairs({
+        { name = 'ROLL-STRIKE-01 an attack held through a roll starts as the arms come back', strike = true,
+            rounds = { { way = 1, press = 'held' }, { way = -1, press = 'tap', hold = 0.12 }, { way = 1, press = 'tap', hold = 0.3 } } },
+        { name = 'ROLL-STRIKE-02 a roll with no attack pressed returns to guard', strike = false,
+            rounds = { { way = 1, press = 'none' } } },
+    }) do
+        local tag = case.name:match('^%S+')
+        registerTest(case.name, 918360 + index, function()
+            local player
+            local ok, message = pcall(function()
+                player = readyPlayer(tag, 360 + index, 'iron longsword', false)
+                ragdoll.prepareMouseInput()
+                local failures = {}
+                for _, round in ipairs(case.rounds) do
+                    player:sendEvent('fixSetFatigue', 1)
+                    waitFor(tag .. ' guard before the roll', function()
+                        local st = ragdoll.getState(player)
+                        return st and st.hsc and st.hsc.stage == 0 and st.controller and st.controller.mode == 'standing'
+                    end, 8)
+                    waitSeconds(0.5)
+                    local s0 = ragdoll.getState(player)
+                    local rolls0, stands0, presses0 = s0.dodgeRolls, s0.rollStands, s0.playerPressCount
+                    print(string.format('%s begin press=%s way=%d swinging=%s', tag, round.press, round.way,
+                        tostring(ragdoll.getSwingSpeed(player) ~= nil)))
+                    player:sendEvent('fixPlayerControls', { forward = round.way, side = 0, run = 0 })
+                    waitSeconds(0.5)
+                    ragdoll.dodge(player)
+                    waitSeconds(0.15)
+                    ragdoll.dodge(player)
+                    local rolled = waitFor(tag .. ' the roll', function()
+                        local st = ragdoll.getState(player)
+                        return st and st.dodgeRolls > rolls0 and st
+                    end, 2)
+                    local rollTime, rollStep = core.getSimulationTime(), tonumber(rolled.physicsStep)
+                    local held, pressedAt, pressedInRoll, stopped = false, nil, nil, false
+                    local gone, backStep, backTime, windStep, cutStep, cutTime = false, nil, nil, nil, nil, nil
+                    local swings, lastStage, lastKey, stages = 0, nil, nil, {}
+                    waitSeconds(3.3, function()
+                        local now = core.getSimulationTime() - rollTime
+                        local st = ragdoll.getState(player)
+                        if not st then return end
+                        local step = tonumber(st.physicsStep) - rollStep
+                        local stage = st.hsc and st.hsc.stage or nil
+                        local mode = st.controller and st.controller.mode or 'none'
+                        if not stopped and now >= 0.6 then
+                            stopped = true
+                            stopPlayer(player)
+                        end
+                        if round.press ~= 'none' and not pressedAt and now >= (round.press == 'tap' and 0.6 or 0.3) then
+                            pressedAt, held, pressedInRoll = now, true, st.hsc == nil
+                            ragdoll.injectMouseInput(0, 0, true, 1)
+                        end
+                        if not st.hsc then
+                            gone = true
+                        elseif gone and not backStep then
+                            backStep, backTime = step, now
+                        end
+                        if backStep and stage then
+                            stages[stage] = true
+                            if stage == 1 and lastStage ~= 1 then
+                                swings = swings + 1
+                                windStep = windStep or step
+                            end
+                            if stage == 2 and not cutStep then cutStep, cutTime = step, now end
+                        end
+                        if held and ((round.press == 'tap' and now >= pressedAt + round.hold)
+                            or (round.press == 'held' and (cutStep or (backTime and now >= backTime + 0.9)))) then
+                            held = false
+                            ragdoll.injectMouseInput(0, 0, false, 1)
+                        end
+                        local key = string.format('wheel=%s stage=%s owner=%s mode=%s held=%s', tostring(st.hsc ~= nil),
+                            tostring(stage), tostring(st.armOwnerRight), mode, tostring(held))
+                        if key ~= lastKey then
+                            lastKey = key
+                            print(string.format('%s trace t=%.3f step=%d %s', tag, now, step, key))
+                        end
+                        lastStage = stage
+                    end)
+                    if held then ragdoll.injectMouseInput(0, 0, false, 1) end
+                    local s1 = ragdoll.getState(player)
+                    local endMode = s1.controller and s1.controller.mode or 'none'
+                    local endStage = s1.hsc and s1.hsc.stage or -1
+                    local swinging = ragdoll.getSwingSpeed(player) ~= nil
+                    local struck = cutStep ~= nil
+                    print(string.format('%s end result=%s press=%s hold=%.2f way=%d rolls=%d stands=%d presses=%d pressed_in_roll=%s '
+                        .. 'hand_back_step=%s hand_back_t=%s wind_after=%s cut_after=%s cut_after_s=%s swings=%d stages=%s '
+                        .. 'end_stage=%d end_mode=%s swinging=%s', tag,
+                        struck and 'strike' or 'guard', round.press, round.hold or 0, round.way, s1.dodgeRolls - rolls0,
+                        s1.rollStands - stands0, s1.playerPressCount - presses0, tostring(pressedInRoll),
+                        tostring(backStep), backTime and string.format('%.3f', backTime) or 'nil',
+                        windStep and tostring(windStep - backStep) or 'nil', cutStep and tostring(cutStep - backStep) or 'nil',
+                        cutTime and string.format('%.3f', cutTime - backTime) or 'nil', swings, keys(stages), endStage, endMode,
+                        tostring(swinging)))
+                    -- Every round runs; the failures are raised together at the end.
+                    local function check(condition, text)
+                        if not condition then
+                            failures[#failures + 1] = string.format('%s %.2f s way %d: %s', round.press, round.hold or 0,
+                                round.way, text)
+                        end
+                    end
+                    check(s1.dodgeRolls > rolls0, 'no roll came out')
+                    check(backStep ~= nil, 'the wheel never took the arm back after the roll')
+                    check(endMode == 'standing', 'the roll did not end on the feet: ' .. endMode)
+                    check(not (swinging and endStage == 0), 'the blade still counts as swinging, the wheel at guard')
+                    if case.strike then
+                        check(pressedInRoll, 'the press came after the roll gave the arms back')
+                        check(struck, 'no cut after the roll')
+                        check(not struck or cutTime - backTime <= 0.6, string.format(
+                            'the cut came %.2f s after the arms came back', struck and cutTime - backTime or 0))
+                    else
+                        check(swings == 0 and not struck, 'a swing started after a roll with no attack pressed')
+                    end
+                    waitSeconds(0.8)
+                end
+                testing.expect(#failures == 0, tag .. ' ' .. table.concat(failures, '; '))
+            end)
+            ragdoll.injectMouseInput(0, 0, false, 1)
+            cleanUp(player)
+            if not ok then error(message, 0) end
+        end)
+    end
+
+    -- SHOVE-RUN-01: the same player shoves a fresh dummy standing, then
+    -- another at a run below the ram's trigger. SHOVE-RUN-02: at a sprint
+    -- (closing 520 or more), first with the ram off (the shove's own rule;
+    -- asserted), then as shipped (the ram, 420, comes first on the way in;
+    -- printed). The state cannot say which rule floored a body: the log's
+    -- RAGDOLL_SHOVE_HIT run_in= and RAGDOLL_FALL_DECIDED cause= do.
+    -- The shove is asked for at the far end of its reach, the best case for
+    -- the run-in (the hands land 0.27 s later, the closing speed is read
+    -- then): 80 u at the run, 72 u at the sprint. The engine's reach is 90 u
+    -- and its centres run 5-10 u behind the state's at these speeds (asked at
+    -- 86 u and 294 u/s it found nobody in reach).
+    -- OPENMW_RAGDOLL_TEST_SHOVE_AT = that gap; OPENMW_RAGDOLL_TEST_SHOVE_SPRINT
+    -- = the runner's Speed and Athletics (defaults 40 and 115).
+    local shoveAt = tonumber(ragdoll.tuningText('OPENMW_RAGDOLL_TEST_SHOVE_AT') or '')
+    local shoveSprint = tonumber(ragdoll.tuningText('OPENMW_RAGDOLL_TEST_SHOVE_SPRINT') or '')
+    registerTest('SHOVE-RUN-01 a running shove pushes harder than a standing one', 918371, function()
+        local tag = 'SHOVE-RUN-01'
+        local player, target
+        local ok, message = pcall(function()
+            player = readyPlayer(tag, 371, 'iron longsword', shoveSprint or 40)
+            print(string.format('%s begin ram=%s shove_at=%d', tag, tostring(ragdoll.tuningText('OPENMW_RAGDOLL_BODY_RAM')),
+                shoveAt or 80))
+            target = standTarget(tag, player, 60)
+            print(tag .. ' round=standing begin')
+            local standing = charge(tag .. ' standing', player, target, { stand = true, shoveAt = 68, watch = 2.0 })
+            print(string.format('%s round=standing end %s', tag, standing.text))
+            cleanUp(nil, target)
+            target = nil
+            waitSeconds(1.5)
+            player:sendEvent('fixSetFatigue', 1)
+            target = standTarget(tag, player, 450)
+            print(tag .. ' round=running begin')
+            local running = charge(tag .. ' running', player, target, { run = true, shoveAt = shoveAt or 80, push = 0.3, watch = 2.0 })
+            print(string.format('%s round=running end %s', tag, running.text))
+            print(string.format('%s end result=%s standing_travel=%.0f running_travel=%.0f standing_speed=%.0f running_speed=%.0f '
+                .. 'standing_fell=%s running_fell=%s closing=%.0f', tag,
+                (running.travel > standing.travel + 25 or (running.fell and not standing.fell)) and 'harder' or 'not-harder',
+                standing.travel, running.travel, standing.targetSpeed, running.targetSpeed, tostring(standing.fell),
+                tostring(running.fell), running.closing))
+            testing.expect(standing.closing < 60, string.format('%s the standing round closed at %.0f u/s', tag, standing.closing))
+            testing.expect(running.closing >= 200, string.format('%s the run closed at only %.0f u/s', tag, running.closing))
+            -- (25 u: the run alone, its shove missing or adding nothing, moved it 13-16.)
+            testing.expect(running.fell and not standing.fell or running.travel > standing.travel + 25, string.format(
+                '%s the running shove moved the target %.0f u, the standing one %.0f u', tag, running.travel, standing.travel))
+        end)
+        cleanUp(player, target)
+        if not ok then error(message, 0) end
+    end)
+    registerTest('SHOVE-RUN-02 a sprinting shove floors the target', 918372, function()
+        local tag = 'SHOVE-RUN-02'
+        local player, target
+        local ok, message = pcall(function()
+            local runs = {}
+            for index, round in ipairs({ { name = 'shove-only', ram = '0,700' }, { name = 'with-ram' } }) do
+                player = readyPlayer(tag, 372 + 10 * index, 'iron longsword', shoveSprint or 115)
+                ragdoll.setTuning('OPENMW_RAGDOLL_BODY_RAM', round.ram)
+                target = standTarget(tag, player, 500)
+                print(string.format('%s round=%s begin ram=%s shove_at=%d', tag, round.name,
+                    tostring(ragdoll.tuningText('OPENMW_RAGDOLL_BODY_RAM')), shoveAt or 72))
+                runs[index] = charge(tag .. ' ' .. round.name, player, target,
+                    { run = true, shoveAt = shoveAt or 72, push = 0.3, watch = 2.5 })
+                print(string.format('%s round=%s end %s', tag, round.name, runs[index].text))
+                ragdoll.setTuning('OPENMW_RAGDOLL_BODY_RAM', nil)
+                cleanUp(nil, target)
+                target = nil
+                ragdoll.setPowered(player, false)
+                waitSeconds(0.5)
+            end
+            print(string.format('%s end result=%s closing=%.0f shove_only_fell=%s with_ram_fell=%s', tag,
+                runs[1].fell and 'floored' or 'standing', runs[1].closing, tostring(runs[1].fell), tostring(runs[2].fell)))
+            testing.expect(runs[1].closing >= 520, string.format('%s the sprint closed at only %.0f u/s (520 floors)', tag,
+                runs[1].closing))
+            testing.expect(runs[1].fell, string.format('%s the target stayed up with the ram off (closing %.0f u/s, travel %.0f u)',
+                tag, runs[1].closing, runs[1].travel))
+        end)
+        ragdoll.setTuning('OPENMW_RAGDOLL_BODY_RAM', nil)
+        cleanUp(player, target)
+        if not ok then error(message, 0) end
+    end)
+
+    -- RAM-01 / -02 / -03: the player, hands down, runs (or walks) into a
+    -- dummy standing 500 u ahead and keeps the keys down 0.4 s past the
+    -- centres coming within 62 u. Speed and Athletics 100 close at about
+    -- 510 u/s here, 140 at 715, 155 at about 800; the player's own walk at
+    -- 125. The run alone carries a body along (186 u at 597 u/s with the ram
+    -- off, SHOVE-RUN-02), so the travel does not prove the stagger: the log's
+    -- RAGDOLL_RAM ... fell= line does.
+    for index, case in ipairs({
+        { name = 'RAM-01 a sprint into a standing enemy staggers it', sprint = 100, run = true, least = 420, below = 700 },
+        { name = 'RAM-02 a faster sprint floors it', sprint = 155, run = true, least = 700, falls = true },
+        { name = 'RAM-03 a walk into it does nothing', sprint = false, run = false, below = 420, nothing = true },
+    }) do
+        local tag = case.name:match('^%S+')
+        registerTest(case.name, 918380 + index, function()
+            local player, target
+            local ok, message = pcall(function()
+                player = readyPlayer(tag, 380 + index, nil, case.sprint)
+                target = standTarget(tag, player, 500)
+                print(string.format('%s begin ram=%s sprint=%s run=%s', tag,
+                    tostring(ragdoll.tuningText('OPENMW_RAGDOLL_BODY_RAM')), tostring(case.sprint), tostring(case.run)))
+                local run = charge(tag, player, target, { run = case.run, push = 0.4, watch = 2.5 })
+                print(string.format('%s end result=%s %s', tag,
+                    run.fell and 'floored' or (run.travel >= 25 and 'moved' or 'nothing'), run.text))
+                if case.least then
+                    testing.expect(run.closing >= case.least, string.format('%s closed at only %.0f u/s (needs %d)', tag,
+                        run.closing, case.least))
+                end
+                if case.below then
+                    testing.expect(run.closing < case.below, string.format('%s closed at %.0f u/s (must stay under %d)', tag,
+                        run.closing, case.below))
+                end
+                if case.falls then
+                    testing.expect(run.fell, string.format('%s the target stayed up (travel %.0f u)', tag, run.travel))
+                else
+                    testing.expect(not run.fell, tag .. ' the target fell')
+                end
+                if case.nothing then
+                    testing.expect(run.travel < 25, string.format('%s the walk moved the target %.0f u', tag, run.travel))
+                elseif not case.falls then
+                    testing.expect(run.travel >= 8, string.format('%s the ram moved the target only %.0f u', tag, run.travel))
+                end
+            end)
+            cleanUp(player, target)
+            if not ok then error(message, 0) end
+        end)
+    end
+end
+
 -- AIM-02 (aiming review 2026-09-30): a drag moves the blade the mouse's way
 -- from its first moment. In play (Release A recordings) drags from rest went
 -- the mouse's way at cosine 0.53 with the claymore, 0.29 with the spear, and
@@ -8613,6 +9653,7 @@ local regripCases = {
 for index, case in ipairs(regripCases) do
 registerTest('REGRIP-01 ' .. case.label, 918560 + index, function()
     local player = placePlayer()
+    local droppedItem
     local ok, message = pcall(function()
         local inventory = types.Actor.inventory(player)
         if not inventory:find(case.weapon) then world.createObject(case.weapon, 1):moveInto(inventory) end
@@ -8629,6 +9670,14 @@ registerTest('REGRIP-01 ' .. case.label, 918560 + index, function()
         waitSeconds(1.5)
         waitFor('REGRIP-01 weapon held after the ready rebuild', held, 6)
         testing.expect(ragdoll.releaseWeapon(player, case.reason), 'the dev call released nothing')
+        if case.reason == 'drop' then
+            -- A real drop removes the weapon from the player's inventory; leaving
+            -- it equipped in CarriedRight triggers reequippedAfterRelease.
+            droppedItem = inventory:find(case.weapon)
+            if droppedItem then
+                droppedItem:teleport(player.cell.name, player.position + util.vector3(0, 80, 10), { onGround = true })
+            end
+        end
         local start = core.getSimulationTime()
         coroutine.yield()
         local lost = not held()
@@ -8643,13 +9692,15 @@ registerTest('REGRIP-01 ' .. case.label, 918560 + index, function()
             tostring(lost), back and string.format('%.2f', back) or 'never', tostring(right and right.recordId),
             tostring(state and state.controller and state.controller.mode)))
         testing.expect(lost, 'the weapon was never let go')
-        testing.expect((right and right.recordId) == case.weapon, 'the weapon is no longer equipped')
         if case.reason == 'break' then
+            testing.expect((right and right.recordId) == case.weapon, 'the weapon is no longer equipped')
             testing.expect(back and back <= 2.0, 'a broken grip was not gripped again within 2 s')
         else
+            testing.expect(right == nil, 'a dropped weapon stayed equipped')
             testing.expect(not back, 'a weapon let go as dropped was gripped again')
         end
     end)
+    if droppedItem and droppedItem:isValid() then droppedItem:remove() end
     ragdoll.setPowered(player, false)
     if not ok then error(message, 0) end
 end)
@@ -8695,6 +9746,127 @@ registerTest('SPELL-01 a ' .. (powered and 'powered' or 'vanilla') .. ' player c
     if not ok then error(message, 0) end
 end)
 end
+
+-- SPELL-02 (docs/ragdoll/MAGIC-DESIGN.md): the powered player casts a fireball
+-- at a powered dummy 250 units ahead; with OPENMW_RAGDOLL_SPELL_BLOW set the
+-- spell that lands is a blow (RAGDOLL_SPELL_BLOW in the log: the part struck,
+-- the push). Reports the health it lost; expects a cast. With SPELL_HAND set
+-- the bolts leave the hand (RAGDOLL_SPELL_LAUNCH).
+registerTest('SPELL-02 a fire bolt into a powered dummy', 918497, function()
+    local player = placePlayer()
+    local victim
+    local ok, message = pcall(function()
+        player:sendEvent('fixPlayerConfigure', { spell = 'fireball', sequence = 497, firstPerson = true })
+        waitFor('player loadout', function() return playerReadySequence == 497 end)
+        waitSeconds(1)
+        powerAndStand(player, 'spell')
+        victim = spawnDummy('SPELL-02 target', util.vector3(0, 250, 0), false)
+        victim:teleport(testArea.cell, player.position + util.vector3(0, 250, 0),
+            { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+        powerAndStand(victim, 'SPELL-02 target')
+        waitSeconds(1)
+        local health = types.Actor.stats.dynamic.health(victim).current
+        local magicka = types.Actor.stats.dynamic.magicka(player).current
+        ragdoll.prepareMouseInput()
+        for cast = 1, 3 do
+            ragdoll.injectMouseInput(0, 0, true, 1)
+            waitSeconds(0.3)
+            ragdoll.injectMouseInput(0, 0, false, 1)
+            waitSeconds(2.5)
+        end
+        local after = types.Actor.stats.dynamic.health(victim).current
+        local spent = magicka - types.Actor.stats.dynamic.magicka(player).current
+        print(string.format('SPELL-02 health %.1f -> %.1f magicka spent %.1f', health, after, spent))
+        testing.expect(spent > 0, 'no spell was cast')
+    end)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    ragdoll.setPowered(player, false)
+    if victim and victim:isValid() then victim:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- SPELL-03 (MAGIC-DESIGN.md, SPELL_TOUCH): the powered player casts a touch
+-- spell (fire bite) at a powered dummy close in front (75 u), then far
+-- (220 u). With SPELL_TOUCH set the near cast lands only if a palm reached
+-- the body, the far one misses (RAGDOLL_SPELL_TOUCH touched=1/0, gap); the
+-- vanilla reach check would land both up to fCombatDistance. Reports the
+-- health lost at each distance; expects the casts.
+registerTest('SPELL-03 a touch spell near and far', 918498, function()
+    local player = placePlayer()
+    local victim
+    local ok, message = pcall(function()
+        player:sendEvent('fixPlayerConfigure', { spell = 'fire bite', sequence = 498, firstPerson = true })
+        waitFor('player loadout', function() return playerReadySequence == 498 end)
+        waitSeconds(1)
+        powerAndStand(player, 'spell')
+        victim = spawnDummy('SPELL-03 target', util.vector3(0, 75, 0), false)
+        local lost = {}
+        local magicka = types.Actor.stats.dynamic.magicka(player).current
+        for _, gap in ipairs({ 75, 220 }) do
+            victim:teleport(testArea.cell, player.position + util.vector3(0, gap, 0),
+                { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+            powerAndStand(victim, 'SPELL-03 target')
+            waitSeconds(1)
+            local health = types.Actor.stats.dynamic.health(victim).current
+            ragdoll.prepareMouseInput()
+            ragdoll.injectMouseInput(0, 0, true, 1)
+            waitSeconds(0.3)
+            ragdoll.injectMouseInput(0, 0, false, 1)
+            waitSeconds(2.5)
+            lost[#lost + 1] = string.format('%d u: %.1f', gap, health - types.Actor.stats.dynamic.health(victim).current)
+        end
+        local spent = magicka - types.Actor.stats.dynamic.magicka(player).current
+        print(string.format('SPELL-03 health lost %s; magicka spent %.1f', table.concat(lost, ', '), spent))
+        testing.expect(spent > 0, 'no spell was cast')
+    end)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    ragdoll.setPowered(player, false)
+    if victim and victim:isValid() then victim:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- SPELL-04 (MAGIC-DESIGN.md, SPELL_SPOIL): the powered player starts a
+-- fireball at a dummy 250 u ahead and takes a hard blow to the chest 0.15 s
+-- into the wind-up. With SPELL_SPOIL set the cast is spoiled
+-- (RAGDOLL_SPELL_SPOILED; no bolt, the dummy loses nothing, the magicka is
+-- spent); a second, unhit cast lands. Reports both; expects the casts.
+registerTest('SPELL-04 a blow in the wind-up spoils the cast', 918499, function()
+    local player = placePlayer()
+    local victim
+    local ok, message = pcall(function()
+        player:sendEvent('fixPlayerConfigure', { spell = 'fireball', sequence = 499, firstPerson = true })
+        waitFor('player loadout', function() return playerReadySequence == 499 end)
+        waitSeconds(1)
+        powerAndStand(player, 'spell')
+        victim = spawnDummy('SPELL-04 target', util.vector3(0, 250, 0), false)
+        victim:teleport(testArea.cell, player.position + util.vector3(0, 250, 0),
+            { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+        powerAndStand(victim, 'SPELL-04 target')
+        waitSeconds(1)
+        local magicka = types.Actor.stats.dynamic.magicka(player).current
+        local lost = {}
+        ragdoll.prepareMouseInput()
+        for _, hit in ipairs({ true, false }) do
+            local health = types.Actor.stats.dynamic.health(victim).current
+            ragdoll.injectMouseInput(0, 0, true, 1)
+            waitSeconds(0.15)
+            if hit then ragdoll.applyBlow(player, 'spine2', util.vector3(0, -1, 0), 3000, 4, 0) end
+            waitSeconds(0.15)
+            ragdoll.injectMouseInput(0, 0, false, 1)
+            waitSeconds(3.5)
+            lost[#lost + 1] = string.format('%s: %.1f', hit and 'struck' or 'clean',
+                health - types.Actor.stats.dynamic.health(victim).current)
+            if hit then powerAndStand(player, 'spell again') end
+        end
+        local spent = magicka - types.Actor.stats.dynamic.magicka(player).current
+        print(string.format('SPELL-04 dummy health lost %s; magicka spent %.1f', table.concat(lost, ', '), spent))
+        testing.expect(spent > 0, 'no spell was cast')
+    end)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    ragdoll.setPowered(player, false)
+    if victim and victim:isValid() then victim:remove() end
+    if not ok then error(message, 0) end
+end)
 
 -- STANCE-01 (Alpha 1.0 stances): a drag released high, low and in the middle
 -- (the low guard needs OPENMW_RAGDOLL_TIP_STANCES=2; the default 1 keeps middle);
@@ -8896,6 +10068,9 @@ end
 local handlers = {}
 for name, handler in pairs(testing.globalEventHandlers) do handlers[name] = handler end
 handlers.fixActorReady = function(data) readyActors[data.id] = data end
+handlers.fixActorHit = function(data)
+    actorHits[data.id] = (actorHits[data.id] or 0) + 1
+end
 handlers.fixActorRouteStart = function(data) roughRoute = data end
 handlers.fixPlayerRouteStart = function(data) shipPlayerRoute = data end -- SHIP-02
 handlers.fixActorRouteDone = function() roughDone = true end
@@ -12889,6 +14064,2020 @@ for index, weapon in ipairs({ 'iron claymore', 'iron warhammer', 'iron longsword
         player:sendEvent('fixWoundCamera', {})
         ragdoll.injectMouseInput(0, 0, false)
         ragdoll.setPowered(player, false)
+        if not ok then error(message, 0) end
+    end)
+end
+
+-- NAV-OBSTACLE-01: an enemy on Balmora's Odai bridge facing the player on the
+-- east bank north of the bridge abutment: the straight walkable line stops at
+-- the bridge's north drop-off, so the enemy must follow the path round the
+-- bridge corner instead of freezing between edge protection and the entry line.
+registerTest('NAV-OBSTACLE-01 enemy goes round an obstacle to fight', 919401, function()
+    local playerPos = util.vector3(-18650, -14700, 400)
+    local foePos = util.vector3(-19160, -14896, 400)
+    local player = world.players[1]
+    local foe
+    local ok, message = pcall(function()
+        ragdoll.setAutomaticRecovery(true)
+        player:teleport('', playerPos, { onGround = true, rotation = util.transform.rotateZ(-math.pi * 0.75) })
+        waitFor('NAV-OBSTACLE-01 player on bank', function()
+            local d = util.vector3(player.position.x - playerPos.x, player.position.y - playerPos.y, 0):length()
+            return player.cell and player.cell.isExterior and d < 40
+        end, 10)
+        if not types.Actor.inventory(player):find('iron longsword') then
+            world.createObject('iron longsword', 1):moveInto(types.Actor.inventory(player))
+            coroutine.yield()
+        end
+        player:sendEvent('fixPlayerHealth', 10000)
+        player:sendEvent('fixPlayerConfigure', { weapon = 'iron longsword', sequence = 9401, firstPerson = false })
+        waitFor('NAV-OBSTACLE-01 player loadout', function() return playerReadySequence == 9401 end, 10)
+        waitSeconds(0.8)
+        powerAndStand(player, 'NAV-OBSTACLE-01 player')
+
+        local record = world.createRecord(types.NPC.createRecordDraft({
+            template = types.NPC.record('hlaalu guard'), name = 'NAV-OBSTACLE-01 guard',
+            isEssential = false, isPersistent = false, isRespawning = false,
+        }))
+        foe = world.createObject(record.id)
+        if not types.Actor.inventory(foe):find('steel longsword') then
+            world.createObject('steel longsword', 1):moveInto(types.Actor.inventory(foe))
+        end
+        foe:teleport('', foePos, { onGround = true, rotation = util.transform.rotateZ(math.pi / 2) })
+        foe:addScript('stance.lua')
+        coroutine.yield()
+        foe:sendEvent('fixActorConfigure', { weaponStance = 'steel longsword' })
+        waitFor('NAV-OBSTACLE-01 guard stance', function() return readyActors[foe.id] ~= nil end, 10)
+        foe:sendEvent('fixActorHealth', 5000)
+        powerAndStand(foe, 'NAV-OBSTACLE-01 guard')
+        testing.expect(foe.position.z > 150, string.format('guard did not land on bridge (z=%.0f)', foe.position.z))
+        testing.expect(player.position.z > 150, string.format('player did not land on bank (z=%.0f)', player.position.z))
+
+        -- Measure initial straight distance vs Detour path length around the obstacle.
+        roughRoute = nil
+        foe:sendEvent('fixActorRoute', player.position)
+        waitFor('NAV-OBSTACLE-01 route', function() return roughRoute ~= nil end, 5)
+        local straight = util.vector3(player.position.x - foe.position.x, player.position.y - foe.position.y, 0):length()
+        local pathLen = 0
+        do
+            local prev = foe.position
+            for x, y, z in tostring(roughRoute.list or ''):gmatch('([%-%.%d]+),([%-%.%d]+),([%-%.%d]+)') do
+                local pt = util.vector3(tonumber(x), tonumber(y), tonumber(z))
+                pathLen = pathLen + (pt - prev):length()
+                prev = pt
+            end
+        end
+        local startZ = foe.position.z
+        local hpStart = types.Actor.stats.dynamic.health(player).current
+        foe:sendEvent('fixActorFight', true)
+        ragdoll.setCombatTarget(foe, player)
+
+        local minDist = straight
+        local anchorAll, stillSinceAll, longestStillAll = foe.position, core.getSimulationTime(), 0
+        local anchorFar, stillSinceFar, longestStillFar = foe.position, core.getSimulationTime(), 0
+        local falls, fallsOff, wasFallen = 0, 0, false
+        local lastRefresh = core.getSimulationTime()
+        waitSeconds(20, function()
+            local now = core.getSimulationTime()
+            if now - lastRefresh >= 2 then
+                lastRefresh = now
+                ragdoll.setCombatTarget(foe, player)
+            end
+            local d = util.vector3(player.position.x - foe.position.x, player.position.y - foe.position.y, 0):length()
+            if d < minDist then minDist = d end
+            local st = ragdoll.getState(foe)
+            local mode = st and st.controller and st.controller.mode or ''
+            local isFallen = (mode == 'fallen')
+            if isFallen and not wasFallen then falls = falls + 1 end
+            wasFallen = isFallen
+            if foe.position.z < 120 then
+                fallsOff = 1
+            end
+            if mode ~= 'fallen' and mode ~= 'falling' then
+                local movedAll = util.vector3(foe.position.x - anchorAll.x, foe.position.y - anchorAll.y, 0):length()
+                if movedAll >= 12 then
+                    anchorAll, stillSinceAll = foe.position, now
+                else
+                    longestStillAll = math.max(longestStillAll, now - stillSinceAll)
+                end
+                if d > 95 then
+                    local movedFar = util.vector3(foe.position.x - anchorFar.x, foe.position.y - anchorFar.y, 0):length()
+                    if movedFar >= 12 then
+                        anchorFar, stillSinceFar = foe.position, now
+                    else
+                        longestStillFar = math.max(longestStillFar, now - stillSinceFar)
+                    end
+                else
+                    anchorFar, stillSinceFar = foe.position, now
+                end
+            else
+                anchorAll, stillSinceAll = foe.position, now
+                anchorFar, stillSinceFar = foe.position, now
+            end
+        end)
+        local st = ragdoll.getState(foe)
+        local r = st and st.strikeResults or {}
+        local playerLost = math.max(0, hpStart - types.Actor.stats.dynamic.health(player).current)
+        print(string.format('NAV_OBSTACLE_01 straight=%.0f path=%.0f points=%d status=%s min_dist=%.0f '
+            .. 'attacks=%d touched=%d guarded=%d longest_still=%.2f longest_still_all=%.2f falls=%d falls_off=%d player_lost=%.0f',
+            straight, pathLen, roughRoute.points or 0, tostring(roughRoute.status), minDist,
+            r.attacks or 0, r.touched or 0, r.guarded or 0, longestStillFar, longestStillAll, falls, fallsOff, playerLost))
+        testing.expect(fallsOff == 0, 'enemy fell off')
+        testing.expect(minDist < 120, string.format('enemy never reached player around obstacle (min_dist=%.0f)', minDist))
+        testing.expect(longestStillFar <= 2.0, string.format('enemy stood still %.2f s while out of reach', longestStillFar))
+    end)
+    player:sendEvent('fixPlayerHealth', nil)
+    ragdoll.setPowered(player, false)
+    if foe and foe:isValid() then
+        ragdoll.setPowered(foe, false)
+        foe:remove()
+    end
+    if not ok then error(message, 0) end
+end)
+
+-- NAV-BRIDGE-01: three chasers pursue the player across Balmora's narrow Odai
+-- river bridge (drops into the river on both sides). Checks that nobody walks
+-- off the bridge and nobody stands still over 2 s while the player is in reach.
+registerTest('NAV-BRIDGE-01 three chasers on a narrow bridge', 919402, function()
+    local player = world.players[1]
+    local chasers = {}
+    local ok, message = pcall(function()
+        ragdoll.setAutomaticRecovery(true)
+        -- Balmora low bridge over the Odai (along X at y = -14896, deck z ~ 219..235, river bed ~ -129).
+        -- Start at z = 400 with onGround so every actor lands ON TOP of the bridge deck, never under it.
+        local playerStart = util.vector3(-19320, -14896, 400)
+        local eastGoal = util.vector3(-18960, -14896, 400)
+        local chaserStarts = {
+            util.vector3(-19470, -14896, 400),
+            util.vector3(-19555, -14884, 400),
+            util.vector3(-19640, -14908, 400),
+        }
+        player:teleport('', playerStart, { onGround = true, rotation = util.transform.rotateZ(-math.pi / 2) })
+        waitFor('NAV-BRIDGE-01 player on bridge', function()
+            local d = util.vector3(player.position.x - playerStart.x, player.position.y - playerStart.y, 0):length()
+            return player.cell and player.cell.isExterior and d < 40
+        end, 10)
+        if not types.Actor.inventory(player):find('iron longsword') then
+            world.createObject('iron longsword', 1):moveInto(types.Actor.inventory(player))
+            coroutine.yield()
+        end
+        player:sendEvent('fixPlayerHealth', 10000)
+        player:sendEvent('fixPlayerConfigure', { weapon = 'iron longsword', sequence = 9402, firstPerson = false })
+        waitFor('NAV-BRIDGE-01 player loadout', function() return playerReadySequence == 9402 end, 10)
+        waitSeconds(0.8)
+        powerAndStand(player, 'NAV-BRIDGE-01 player')
+
+        local deckZ = player.position.z
+        testing.expect(deckZ > 150, string.format('player did not land on bridge deck (z=%.0f)', deckZ))
+        local template = types.NPC.record('hlaalu guard')
+        for i, pos in ipairs(chaserStarts) do
+            local record = world.createRecord(types.NPC.createRecordDraft({
+                template = template, name = 'NAV-BRIDGE-01 chaser ' .. i,
+                isEssential = false, isPersistent = false, isRespawning = false,
+            }))
+            local actor = world.createObject(record.id)
+            if not types.Actor.inventory(actor):find('steel longsword') then
+                world.createObject('steel longsword', 1):moveInto(types.Actor.inventory(actor))
+            end
+            actor:teleport('', pos, { onGround = true, rotation = util.transform.rotateZ(math.pi / 2) })
+            actor:addScript('stance.lua')
+            chasers[i] = actor
+        end
+        coroutine.yield()
+        for i, actor in ipairs(chasers) do
+            actor:sendEvent('fixActorConfigure', { weaponStance = 'steel longsword' })
+            waitFor('NAV-BRIDGE-01 chaser ' .. i .. ' stance', function() return readyActors[actor.id] ~= nil end, 10)
+            actor:sendEvent('fixActorHealth', 5000)
+            powerAndStand(actor, 'NAV-BRIDGE-01 chaser ' .. i)
+            testing.expect(actor.position.z > 150,
+                string.format('chaser %d did not land on bridge deck (z=%.0f)', i, actor.position.z))
+        end
+
+        local hpStart = types.Actor.stats.dynamic.health(player).current
+        local now0 = core.getSimulationTime()
+        local track = {}
+        for i, actor in ipairs(chasers) do
+            track[i] = {
+                anchorAll = actor.position, stillSinceAll = now0, longestStillAll = 0,
+                anchorFar = actor.position, stillSinceFar = now0, longestStillFar = 0,
+                minDist = math.huge, minZ = actor.position.z, falls = 0, fellOff = false, wasFallen = false,
+            }
+            actor:sendEvent('fixActorFight', true)
+            ragdoll.setCombatTarget(actor, player)
+        end
+
+        -- Player backs smoothly across the narrow bridge deck onto the east apron
+        -- while facing west toward the chasers so the camera shows all three crossing
+        -- with river drops on both sides, then holds and lets them press and fight.
+        local startTime = core.getSimulationTime()
+        local lastRefresh = startTime
+        waitSeconds(20, function()
+            local now = core.getSimulationTime()
+            if now - lastRefresh >= 2 then
+                lastRefresh = now
+                for _, actor in ipairs(chasers) do
+                    ragdoll.setCombatTarget(actor, player)
+                end
+            end
+            local elapsed = now - startTime
+            local aim = util.vector3(-19650, -14896, deckZ) - player.position
+            -- Steer slightly to stay centered on y = -14896 while backing east.
+            local yErr = player.position.y - (-14896)
+            local wantYaw = math.atan2(aim.x, aim.y + math.max(-120, math.min(120, yErr * 2.5)))
+            local yawErr = (wantYaw - player.rotation:getYaw() + math.pi) % (2 * math.pi) - math.pi
+            local back = (elapsed < 7.5 and player.position.x < eastGoal.x) and -0.65 or 0
+            player:sendEvent('fixPlayerControls', {
+                forward = back, side = 0, run = 0,
+                yaw = math.max(-0.08, math.min(0.08, yawErr * 0.35)),
+            })
+
+            for i, actor in ipairs(chasers) do
+                local tr = track[i]
+                local pos = actor.position
+                local d = util.vector3(player.position.x - pos.x, player.position.y - pos.y, 0):length()
+                if d < tr.minDist then tr.minDist = d end
+                if pos.z < tr.minZ then tr.minZ = pos.z end
+                -- Bridge arch deck/ramps sit at z ~ 180..270; the Odai river below is z <= 0.
+                if pos.z < 120 then
+                    tr.fellOff = true
+                end
+                local st = ragdoll.getState(actor)
+                local mode = st and st.controller and st.controller.mode or ''
+                local isFallen = (mode == 'fallen')
+                if isFallen and not tr.wasFallen then tr.falls = tr.falls + 1 end
+                tr.wasFallen = isFallen
+                if mode ~= 'fallen' and mode ~= 'falling' and not tr.fellOff then
+                    local movedAll = util.vector3(pos.x - tr.anchorAll.x, pos.y - tr.anchorAll.y, 0):length()
+                    if movedAll >= 12 then
+                        tr.anchorAll, tr.stillSinceAll = pos, now
+                    else
+                        tr.longestStillAll = math.max(tr.longestStillAll, now - tr.stillSinceAll)
+                    end
+                    if d > 95 then
+                        local movedFar = util.vector3(pos.x - tr.anchorFar.x, pos.y - tr.anchorFar.y, 0):length()
+                        if movedFar >= 12 then
+                            tr.anchorFar, tr.stillSinceFar = pos, now
+                        else
+                            tr.longestStillFar = math.max(tr.longestStillFar, now - tr.stillSinceFar)
+                        end
+                    else
+                        tr.anchorFar, tr.stillSinceFar = pos, now
+                    end
+                else
+                    tr.anchorAll, tr.stillSinceAll = pos, now
+                    tr.anchorFar, tr.stillSinceFar = pos, now
+                end
+            end
+        end)
+        player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+
+        local totalAttacks, totalTouched, totalFalls, totalFallsOff = 0, 0, 0, 0
+        local worstStillFar, worstStillAll = 0, 0
+        for i, actor in ipairs(chasers) do
+            local tr = track[i]
+            local st = ragdoll.getState(actor)
+            local r = st and st.strikeResults or {}
+            totalAttacks = totalAttacks + (r.attacks or 0)
+            totalTouched = totalTouched + (r.touched or 0)
+            totalFalls = totalFalls + tr.falls
+            if tr.fellOff then totalFallsOff = totalFallsOff + 1 end
+            worstStillFar = math.max(worstStillFar, tr.longestStillFar)
+            worstStillAll = math.max(worstStillAll, tr.longestStillAll)
+            print(string.format('NAV_BRIDGE_01_CHASER i=%d attacks=%d touched=%d guarded=%d min_dist=%.0f min_z=%.0f '
+                .. 'longest_still=%.2f longest_still_all=%.2f falls=%d fell_off=%s',
+                i, r.attacks or 0, r.touched or 0, r.guarded or 0, tr.minDist, tr.minZ,
+                tr.longestStillFar, tr.longestStillAll, tr.falls, tostring(tr.fellOff)))
+        end
+        local playerLost = math.max(0, hpStart - types.Actor.stats.dynamic.health(player).current)
+        print(string.format('NAV_BRIDGE_01 total_attacks=%d total_touched=%d worst_still=%.2f worst_still_all=%.2f '
+            .. 'total_falls=%d total_falls_off=%d player_lost=%.0f',
+            totalAttacks, totalTouched, worstStillFar, worstStillAll, totalFalls, totalFallsOff, playerLost))
+        testing.expect(totalFallsOff == 0, string.format('%d chasers walked/fell off the bridge', totalFallsOff))
+        testing.expect(worstStillFar <= 2.0, string.format('a chaser stood still %.2f s while out of reach', worstStillFar))
+    end)
+    player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+    player:sendEvent('fixPlayerHealth', nil)
+    ragdoll.setPowered(player, false)
+    for _, actor in ipairs(chasers) do
+        if actor and actor:isValid() then
+            ragdoll.setPowered(actor, false)
+            actor:remove()
+        end
+    end
+    if not ok then error(message, 0) end
+end)
+
+-- BYSTANDER-01: Balmora Odai bridge fight (3 Hlaalu guards chasing the player)
+-- with a non-hostile civilian standing right in the middle of the bridge and an
+-- unpowered neutral creature (scrib) beside the fight. Neither bystander may
+-- take damage, die, start fighting, or trigger a crime bounty.
+registerTest('BYSTANDER-01 bridge fight leaves civilian unharmed', 919410, function()
+    local player = world.players[1]
+    local chasers = {}
+    local civilian, scrib
+    local ok, message = pcall(function()
+        ragdoll.setAutomaticRecovery(true)
+        local playerStart = util.vector3(-19320, -14896, 400)
+        local eastGoal = util.vector3(-19020, -14896, 400)
+        local chaserStarts = {
+            util.vector3(-19470, -14896, 400),
+            util.vector3(-19555, -14884, 400),
+            util.vector3(-19640, -14908, 400),
+        }
+        player:teleport('', playerStart, { onGround = true, rotation = util.transform.rotateZ(-math.pi / 2) })
+        waitFor('BYSTANDER-01 player on bridge', function()
+            local d = util.vector3(player.position.x - playerStart.x, player.position.y - playerStart.y, 0):length()
+            return player.cell and player.cell.isExterior and d < 40
+        end, 10)
+        if not types.Actor.inventory(player):find('iron longsword') then
+            world.createObject('iron longsword', 1):moveInto(types.Actor.inventory(player))
+            coroutine.yield()
+        end
+        player:sendEvent('fixPlayerHealth', 10000)
+        player:sendEvent('fixPlayerConfigure', { weapon = 'iron longsword', sequence = 9410, firstPerson = false })
+        waitFor('BYSTANDER-01 player loadout', function() return playerReadySequence == 9410 end, 10)
+        waitSeconds(0.8)
+        powerAndStand(player, 'BYSTANDER-01 player')
+
+        -- Place a non-hostile civilian right in the middle of the bridge between
+        -- the guards and the player so all three guards must cut past/through her.
+        -- Attach stance.lua with AI enabled so any Hit event would deduct real
+        -- health (the test harness has no data-mw combat.lua) and be counted.
+        local civRecord = world.createRecord(types.NPC.createRecordDraft({
+            template = types.NPC.record(player), name = 'BYSTANDER-01 civilian',
+            isEssential = false, isPersistent = false, isRespawning = false,
+        }))
+        civilian = world.createObject(civRecord.id)
+        civilian:teleport('', util.vector3(-19395, -14896, 400), { onGround = true })
+        civilian:addScript('stance.lua')
+        -- Also place a peaceful unpowered creature right beside the melee so
+        -- strikeCapsuleActors is exercised on an unpowered bystander too.
+        scrib = world.createObject('scrib')
+        scrib:teleport('', util.vector3(-19120, -14892, 400), { onGround = true })
+        scrib:addScript('stance.lua')
+
+        local template = types.NPC.record('hlaalu guard')
+        for i, pos in ipairs(chaserStarts) do
+            local record = world.createRecord(types.NPC.createRecordDraft({
+                template = template, name = 'BYSTANDER-01 guard ' .. i,
+                isEssential = false, isPersistent = false, isRespawning = false,
+            }))
+            local actor = world.createObject(record.id)
+            if not types.Actor.inventory(actor):find('steel longsword') then
+                world.createObject('steel longsword', 1):moveInto(types.Actor.inventory(actor))
+            end
+            actor:teleport('', pos, { onGround = true, rotation = util.transform.rotateZ(math.pi / 2) })
+            actor:addScript('stance.lua')
+            chasers[i] = actor
+        end
+        coroutine.yield()
+        civilian:sendEvent('fixActorFight', true)
+        scrib:sendEvent('fixActorFight', true)
+        actorHits[civilian.id] = 0
+        actorHits[scrib.id] = 0
+        for i, actor in ipairs(chasers) do
+            actor:sendEvent('fixActorConfigure', { weaponStance = 'steel longsword' })
+            waitFor('BYSTANDER-01 guard ' .. i .. ' stance', function() return readyActors[actor.id] ~= nil end, 10)
+            actor:sendEvent('fixActorHealth', 5000)
+            powerAndStand(actor, 'BYSTANDER-01 guard ' .. i)
+        end
+
+        local civHp0 = types.Actor.stats.dynamic.health(civilian).current
+        local scribHp0 = types.Actor.stats.dynamic.health(scrib).current
+        local playerHp0 = types.Actor.stats.dynamic.health(player).current
+        local bounty0 = types.Player.getCrimeLevel(player)
+        local deckZ = player.position.z
+
+        for _, actor in ipairs(chasers) do
+            actor:sendEvent('fixActorFight', true)
+            ragdoll.setCombatTarget(actor, player)
+        end
+
+        local startTime = core.getSimulationTime()
+        local lastRefresh = startTime
+        local civMinGap = math.huge
+        waitSeconds(16, function()
+            local now = core.getSimulationTime()
+            if now - lastRefresh >= 2 then
+                lastRefresh = now
+                for _, actor in ipairs(chasers) do
+                    ragdoll.setCombatTarget(actor, player)
+                end
+            end
+            local elapsed = now - startTime
+            local aim = util.vector3(-19650, -14896, deckZ) - player.position
+            local yErr = player.position.y - (-14896)
+            local wantYaw = math.atan2(aim.x, aim.y + math.max(-120, math.min(120, yErr * 2.5)))
+            local yawErr = (wantYaw - player.rotation:getYaw() + math.pi) % (2 * math.pi) - math.pi
+            local back = (elapsed < 6.5 and player.position.x < eastGoal.x) and -0.60 or 0
+            player:sendEvent('fixPlayerControls', {
+                forward = back, side = 0, run = 0,
+                yaw = math.max(-0.08, math.min(0.08, yawErr * 0.35)),
+            })
+            if civilian:isValid() then
+                for _, actor in ipairs(chasers) do
+                    local d = util.vector3(actor.position.x - civilian.position.x,
+                        actor.position.y - civilian.position.y, 0):length()
+                    if d < civMinGap then civMinGap = d end
+                end
+            end
+        end)
+        player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+
+        local civHp1 = types.Actor.stats.dynamic.health(civilian).current
+        local civDead = types.Actor.isDead(civilian)
+        local civStance = types.Actor.getStance(civilian)
+        local scribHp1 = types.Actor.stats.dynamic.health(scrib).current
+        local scribDead = types.Actor.isDead(scrib)
+        local bounty1 = types.Player.getCrimeLevel(player)
+        local playerLost = math.max(0, playerHp0 - types.Actor.stats.dynamic.health(player).current)
+        local totalAttacks = 0
+        for _, actor in ipairs(chasers) do
+            local st = ragdoll.getState(actor)
+            totalAttacks = totalAttacks + (st and st.strikeResults and st.strikeResults.attacks or 0)
+        end
+        local civHits = actorHits[civilian.id] or 0
+        local scribHits = actorHits[scrib.id] or 0
+        print(string.format('BYSTANDER_01 civ_hp=%.1f->%.1f civ_hits=%d civ_dead=%s civ_stance=%d civ_min_gap=%.0f '
+            .. 'scrib_hp=%.1f->%.1f scrib_hits=%d scrib_dead=%s bounty=%d->%d guard_attacks=%d player_lost=%.1f',
+            civHp0, civHp1, civHits, tostring(civDead), civStance, civMinGap,
+            scribHp0, scribHp1, scribHits, tostring(scribDead), bounty0, bounty1, totalAttacks, playerLost))
+        testing.expect(civHits == 0, string.format('bridge civilian received %d Hit event(s)', civHits))
+        testing.expect(scribHits == 0, string.format('unpowered bystander creature received %d Hit event(s)', scribHits))
+        testing.expect(not civDead, 'bridge civilian died during guard pursuit')
+        testing.expect(math.abs(civHp1 - civHp0) < 0.01,
+            string.format('bridge civilian health changed: %.1f -> %.1f', civHp0, civHp1))
+        testing.expect(civStance == types.Actor.STANCE.Nothing,
+            string.format('bridge civilian entered combat stance (%d)', civStance))
+        testing.expect(not scribDead and math.abs(scribHp1 - scribHp0) < 0.01,
+            string.format('unpowered bystander creature took damage: %.1f -> %.1f', scribHp0, scribHp1))
+        testing.expect(bounty1 == bounty0,
+            string.format('bounty changed during guard pursuit: %d -> %d', bounty0, bounty1))
+        testing.expect(totalAttacks > 0, 'guards did not attack during bridge fight')
+    end)
+    player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+    player:sendEvent('fixPlayerHealth', nil)
+    ragdoll.setPowered(player, false)
+    for _, actor in ipairs(chasers) do
+        if actor and actor:isValid() then
+            ragdoll.setPowered(actor, false)
+            actor:remove()
+        end
+    end
+    if civilian and civilian:isValid() then
+        ragdoll.setPowered(civilian, false)
+        civilian:remove()
+    end
+    if scrib and scrib:isValid() then scrib:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- BYSTANDER-02: two NPCs genuinely fighting each other must still land blows
+-- and deal health damage to each other.
+registerTest('BYSTANDER-02 two NPCs fighting each other still hurt each other', 919411, function()
+    local player = placePlayer()
+    local a, b
+    local ok, message = pcall(function()
+        ragdoll.setAutomaticRecovery(true)
+        local template = types.NPC.record('hlaalu guard')
+        local function makeFighter(name, offset, yaw)
+            local rec = world.createRecord(types.NPC.createRecordDraft({
+                template = template, name = name,
+                isEssential = false, isPersistent = false, isRespawning = false,
+            }))
+            local npc = world.createObject(rec.id)
+            if not types.Actor.inventory(npc):find('steel longsword') then
+                world.createObject('steel longsword', 1):moveInto(types.Actor.inventory(npc))
+            end
+            npc:teleport(testArea.cell, testArea.player + offset, { onGround = true, rotation = util.transform.rotateZ(yaw) })
+            npc:addScript('stance.lua')
+            return npc
+        end
+        a = makeFighter('BYSTANDER-02 fighter A', util.vector3(-45, 220, 0), math.pi / 2)
+        b = makeFighter('BYSTANDER-02 fighter B', util.vector3(45, 220, 0), -math.pi / 2)
+        coroutine.yield()
+        a:sendEvent('fixActorConfigure', { weaponStance = 'steel longsword' })
+        b:sendEvent('fixActorConfigure', { weaponStance = 'steel longsword' })
+        waitFor('BYSTANDER-02 stances', function() return readyActors[a.id] and readyActors[b.id] end, 10)
+        powerAndStand(a, 'BYSTANDER-02 A')
+        powerAndStand(b, 'BYSTANDER-02 B')
+        waitSeconds(0.2)
+        actorHits[a.id] = 0
+        actorHits[b.id] = 0
+        local hpA0 = types.Actor.stats.dynamic.health(a).current
+        local hpB0 = types.Actor.stats.dynamic.health(b).current
+        a:sendEvent('fixActorFight', true)
+        b:sendEvent('fixActorFight', true)
+        ragdoll.setCombatTarget(a, b)
+        ragdoll.setCombatTarget(b, a)
+
+        local lastRefresh = core.getSimulationTime()
+        waitSeconds(12, function()
+            local now = core.getSimulationTime()
+            if now - lastRefresh >= 2 then
+                lastRefresh = now
+                if a:isValid() and not types.Actor.isDead(a) and b:isValid() and not types.Actor.isDead(b) then
+                    ragdoll.setCombatTarget(a, b)
+                    ragdoll.setCombatTarget(b, a)
+                end
+            end
+        end)
+        local hpA1 = types.Actor.stats.dynamic.health(a).current
+        local hpB1 = types.Actor.stats.dynamic.health(b).current
+        local lostA = math.max(0, hpA0 - hpA1)
+        local lostB = math.max(0, hpB0 - hpB1)
+        local hitsA = actorHits[a.id] or 0
+        local hitsB = actorHits[b.id] or 0
+        local stA, stB = ragdoll.getState(a), ragdoll.getState(b)
+        local atkA = stA and stA.strikeResults and stA.strikeResults.attacks or 0
+        local atkB = stB and stB.strikeResults and stB.strikeResults.attacks or 0
+        print(string.format('BYSTANDER_02 attacks=%d,%d hits=%d,%d hpA=%.1f->%.1f hpB=%.1f->%.1f lost=%.1f,%.1f',
+            atkA, atkB, hitsA, hitsB, hpA0, hpA1, hpB0, hpB1, lostA, lostB))
+        testing.expect(lostA + lostB > 0 and hitsA + hitsB > 0,
+            string.format('fighting NPCs dealt zero damage to each other (attacks=%d,%d hits=%d,%d hpA=%.1f->%.1f hpB=%.1f->%.1f)',
+                atkA, atkB, hitsA, hitsB, hpA0, hpA1, hpB0, hpB1))
+    end)
+    for _, npc in ipairs({ a, b }) do
+        if npc and npc:isValid() then
+            ragdoll.setPowered(npc, false)
+            npc:remove()
+        end
+    end
+    if not ok then error(message, 0) end
+end)
+
+-- Helpers for DROP-01 linked dropped weapon suite.
+local function dropFindGroundWeapons(cell, recordId)
+    local found = {}
+    if not cell then return found end
+    for _, obj in ipairs(cell:getAll(types.Weapon)) do
+        if obj:isValid() and obj.count > 0 and obj.recordId == recordId then
+            found[#found + 1] = obj
+        end
+    end
+    return found
+end
+
+local function dropSpawnAndKillArmed(opts)
+    local cellName = opts.cell or testArea.cell
+    local pos = opts.pos or (testArea.player + util.vector3(0, 140, 0))
+    local weaponId = opts.weapon or 'steel longsword'
+    local extraCopies = opts.extraCopies or 0
+    local actor
+    if opts.creatureId then
+        actor = world.createObject(opts.creatureId)
+    else
+        local template = types.NPC.record(opts.template or 'hlaalu guard')
+        local rec = world.createRecord(types.NPC.createRecordDraft({
+            template = template, name = opts.name or 'DROP-01 npc',
+            isEssential = false, isPersistent = false, isRespawning = false,
+        }))
+        actor = world.createObject(rec.id)
+    end
+    -- Clear existing copies of weaponId so exact counts are deterministic.
+    local inv = types.Actor.inventory(actor)
+    inv:resolve()
+    for _, existing in ipairs(inv:findAll(weaponId)) do
+        if existing:isValid() and existing.count > 0 then existing:remove() end
+    end
+    world.createObject(weaponId, 1 + extraCopies):moveInto(inv)
+    actor:teleport(cellName, pos, { onGround = true })
+    actor:addScript('stance.lua')
+    coroutine.yield()
+    readyActors[actor.id] = nil
+    actor:sendEvent('fixActorConfigure', { weaponStance = weaponId })
+    waitFor((opts.name or 'DROP-01') .. ' stance', function() return readyActors[actor.id] ~= nil end, 10)
+    powerAndStand(actor, opts.name or 'DROP-01')
+    waitSeconds(0.5)
+
+    local beforeGround = #dropFindGroundWeapons(actor.cell, weaponId)
+    ragdoll.triggerDeath(actor)
+    local groundItem = waitFor((opts.name or 'DROP-01') .. ' ground weapon drop', function()
+        if not types.Actor.isDead(actor) then return nil end
+        local list = dropFindGroundWeapons(actor.cell, weaponId)
+        if #list > beforeGround then return list[#list] end
+        return nil
+    end, 10)
+    waitSeconds(0.3)
+    return actor, groundItem, #dropFindGroundWeapons(actor.cell, weaponId) - beforeGround
+end
+
+-- DROP-01a: removing a dead armed NPC deletes its linked ground weapon within 1 s.
+registerTest('DROP-01a removing dead NPC removes ground weapon', 919420, function()
+    local player = placePlayer()
+    local npc, ground
+    local ok, message = pcall(function()
+        local addedGround
+        npc, ground, addedGround = dropSpawnAndKillArmed({ name = 'DROP-01a npc', weapon = 'iron claymore' })
+        local invCount = types.Actor.inventory(npc):countOf('iron claymore')
+        testing.expect(addedGround == 1, string.format('expected 1 dropped weapon, got %d', addedGround))
+        testing.expect(invCount == 1, string.format('expected 1 inventory weapon on corpse, got %d', invCount))
+        local t0 = core.getSimulationTime()
+        npc:remove()
+        waitFor('DROP-01a ground weapon gone within 1s', function()
+            return (not ground:isValid() or ground.count == 0)
+                and #dropFindGroundWeapons(player.cell, 'iron claymore') == 0
+        end, 1.0)
+        local dt = core.getSimulationTime() - t0
+        print(string.format('DROP_01A dropped=%d inv=%d removed_in=%.3fs ground_left=%d',
+            addedGround, invCount, dt, #dropFindGroundWeapons(player.cell, 'iron claymore')))
+    end)
+    if npc and npc:isValid() and npc.count > 0 then npc:remove() end
+    if ground and ground:isValid() and ground.count > 0 then ground:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- DROP-01b: 60 s after death, and after the player has walked away (including
+-- unloading and reloading the cell) and walked back, removing the body still
+-- deletes the linked ground weapon within 1 s.
+registerTest('DROP-01b removing body 60s after death and walk away and back', 919421, function()
+    local player = placePlayer()
+    local npc, ground
+    local ok, message = pcall(function()
+        local deathAt
+        local addedGround
+        npc, ground, addedGround = dropSpawnAndKillArmed({ name = 'DROP-01b npc', weapon = 'iron claymore' })
+        deathAt = core.getSimulationTime()
+        testing.expect(addedGround == 1, string.format('expected 1 dropped weapon, got %d', addedGround))
+
+        -- Walk away to another cell (forces cell unload), wait, return (forces
+        -- cell reload), and walk away/back inside the cell until 60 s after death.
+        player:teleport('Balmora, Guild of Mages', util.vector3(0, 0, 0), { onGround = true })
+        waitFor('DROP-01b player left cell', function()
+            return player.cell and player.cell.name == 'Balmora, Guild of Mages'
+        end, 10)
+        waitSeconds(2.0)
+
+        player:teleport(testArea.cell, testArea.player + util.vector3(0, -1400, 0),
+            { onGround = true, rotation = util.transform.rotateZ(0) })
+        waitFor('DROP-01b player returned to cell', function()
+            return player.cell and player.cell.name == testArea.cell
+        end, 10)
+        -- Walk back toward the corpse and wait out the full 60 s post-death window.
+        waitSeconds(math.max(0.5, 60.5 - (core.getSimulationTime() - deathAt)), function()
+            local toStart = testArea.player - player.position
+            local dist = util.vector3(toStart.x, toStart.y, 0):length()
+            if dist > 40 then
+                local wantYaw = math.atan2(toStart.x, toStart.y)
+                local yawErr = (wantYaw - player.rotation:getYaw() + math.pi) % (2 * math.pi) - math.pi
+                player:sendEvent('fixPlayerControls', {
+                    forward = 1, side = 0, run = 1,
+                    yaw = math.max(-0.1, math.min(0.1, yawErr * 0.4)),
+                })
+            else
+                player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+            end
+        end)
+        player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+
+        local elapsed = core.getSimulationTime() - deathAt
+        local groundBefore = #dropFindGroundWeapons(player.cell, 'iron claymore')
+        testing.expect(elapsed >= 60.0, string.format('elapsed %.1f < 60 s', elapsed))
+        testing.expect(npc:isValid() and npc.count > 0, 'corpse vanished before disposal')
+        testing.expect(groundBefore == 1, string.format('ground weapon vanished before disposal (count=%d)', groundBefore))
+
+        local t0 = core.getSimulationTime()
+        npc:remove()
+        waitFor('DROP-01b ground weapon gone within 1s', function()
+            return (not ground:isValid() or ground.count == 0)
+                and #dropFindGroundWeapons(player.cell, 'iron claymore') == 0
+        end, 1.0)
+        local dt = core.getSimulationTime() - t0
+        print(string.format('DROP_01B elapsed=%.1fs ground_before=%d removed_in=%.3fs ground_after=%d',
+            elapsed, groundBefore, dt, #dropFindGroundWeapons(player.cell, 'iron claymore')))
+    end)
+    player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+    if npc and npc:isValid() and npc.count > 0 then npc:remove() end
+    if ground and ground:isValid() and ground.count > 0 then ground:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- DROP-01c: taking the weapon from the ground removes the corpse's inventory copy,
+-- and removing the corpse leaves the player's weapon (and any unrelated weapon) alone.
+registerTest('DROP-01c taking ground weapon strips body and survives disposal', 919422, function()
+    local player = placePlayer()
+    local npc, ground, unrelated
+    local ok, message = pcall(function()
+        local weaponId = 'iron claymore'
+        local playerBefore = types.Actor.inventory(player):countOf(weaponId)
+        -- Place an unrelated ground weapon nearby to verify it is never deleted.
+        unrelated = world.createObject('steel dagger', 1)
+        unrelated:teleport(testArea.cell, testArea.player + util.vector3(60, 140, 0), { onGround = true })
+        coroutine.yield()
+
+        npc, ground = dropSpawnAndKillArmed({ name = 'DROP-01c npc', weapon = weaponId })
+        -- Real in-game pickup through Weapon::activate -> ActionTake.
+        ground:activateBy(player)
+        waitFor('DROP-01c player picked up weapon and corpse stripped', function()
+            return types.Actor.inventory(player):countOf(weaponId) == playerBefore + 1
+                and types.Actor.inventory(npc):countOf(weaponId) == 0
+        end, 3.0)
+        local corpseInvAfterTake = types.Actor.inventory(npc):countOf(weaponId)
+        local playerAfterTake = types.Actor.inventory(player):countOf(weaponId)
+
+        npc:remove()
+        waitSeconds(1.0)
+        local playerAfterDispose = types.Actor.inventory(player):countOf(weaponId)
+        local unrelatedStillThere = unrelated:isValid() and unrelated.count > 0
+        print(string.format('DROP_01C player=%d->%d->%d corpse_inv_after_take=%d unrelated_ok=%s',
+            playerBefore, playerAfterTake, playerAfterDispose, corpseInvAfterTake, tostring(unrelatedStillThere)))
+        testing.expect(corpseInvAfterTake == 0,
+            string.format('corpse still had %d weapon(s) after ground pickup', corpseInvAfterTake))
+        testing.expect(playerAfterDispose == playerBefore + 1,
+            string.format('player lost weapon after body disposal (%d vs %d)', playerAfterDispose, playerBefore + 1))
+        testing.expect(unrelatedStillThere, 'unrelated weapon on the ground was deleted')
+    end)
+    if npc and npc:isValid() and npc.count > 0 then npc:remove() end
+    if ground and ground:isValid() and ground.count > 0 then ground:remove() end
+    if unrelated and unrelated:isValid() and unrelated.count > 0 then unrelated:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- DROP-01d: taking the weapon from the corpse's inventory deletes the ground copy.
+registerTest('DROP-01d taking weapon from body removes ground copy', 919423, function()
+    local player = placePlayer()
+    local npc, ground
+    local ok, message = pcall(function()
+        local weaponId = 'iron claymore'
+        local playerBefore = types.Actor.inventory(player):countOf(weaponId)
+        npc, ground = dropSpawnAndKillArmed({ name = 'DROP-01d npc', weapon = weaponId })
+        local invItem = types.Actor.inventory(npc):find(weaponId)
+        testing.expect(invItem ~= nil, 'corpse inventory missing linked weapon')
+
+        local t0 = core.getSimulationTime()
+        invItem:moveInto(types.Actor.inventory(player))
+        waitFor('DROP-01d ground copy gone after looting body', function()
+            return (not ground:isValid() or ground.count == 0)
+                and #dropFindGroundWeapons(player.cell, weaponId) == 0
+                and types.Actor.inventory(player):countOf(weaponId) == playerBefore + 1
+        end, 1.5)
+        local dt = core.getSimulationTime() - t0
+        local corpseInv = types.Actor.inventory(npc):countOf(weaponId)
+        print(string.format('DROP_01D player=%d->%d corpse_inv=%d ground_gone_in=%.3fs',
+            playerBefore, types.Actor.inventory(player):countOf(weaponId), corpseInv, dt))
+        testing.expect(corpseInv == 0, string.format('corpse still had %d weapon(s)', corpseInv))
+    end)
+    if npc and npc:isValid() and npc.count > 0 then npc:remove() end
+    if ground and ground:isValid() and ground.count > 0 then ground:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- DROP-01e: an NPC carrying two copies of the same weapon links only one.
+registerTest('DROP-01e NPC with two of same weapon links only one', 919424, function()
+    local player = placePlayer()
+    local npc1, ground1, npc2, ground2
+    local ok, message = pcall(function()
+        local weaponId = 'iron claymore'
+        local playerStart = types.Actor.inventory(player):countOf(weaponId)
+
+        -- Subcase 1: take the 1 ground copy; the 2nd unlinked copy stays on the body.
+        local added1
+        npc1, ground1, added1 = dropSpawnAndKillArmed({
+            name = 'DROP-01e npc1', weapon = weaponId, extraCopies = 1,
+            pos = testArea.player + util.vector3(-80, 140, 0),
+        })
+        local inv1Before = types.Actor.inventory(npc1):countOf(weaponId)
+        testing.expect(added1 == 1, string.format('npc1 dropped %d copies instead of 1', added1))
+        testing.expect(inv1Before == 2, string.format('npc1 expected 2 in inventory, got %d', inv1Before))
+        ground1:activateBy(player)
+        waitFor('DROP-01e subcase1 ground pickup', function()
+            return types.Actor.inventory(player):countOf(weaponId) == playerStart + 1
+                and types.Actor.inventory(npc1):countOf(weaponId) == 1
+        end, 3.0)
+        local inv1After = types.Actor.inventory(npc1):countOf(weaponId)
+        npc1:remove()
+        waitSeconds(0.5)
+        testing.expect(types.Actor.inventory(player):countOf(weaponId) == playerStart + 1,
+            'player lost picked-up weapon after npc1 disposal')
+
+        -- Subcase 2: take 1 copy from the body; the 1 ground copy disappears while
+        -- the 2nd unlinked copy stays on the body.
+        local added2
+        npc2, ground2, added2 = dropSpawnAndKillArmed({
+            name = 'DROP-01e npc2', weapon = weaponId, extraCopies = 1,
+            pos = testArea.player + util.vector3(80, 140, 0),
+        })
+        testing.expect(added2 == 1, string.format('npc2 dropped %d copies instead of 1', added2))
+        local inv2Item = types.Actor.inventory(npc2):find(weaponId)
+        testing.expect(inv2Item ~= nil, 'npc2 missing inventory stack')
+        local oneCopy = inv2Item:split(1)
+        oneCopy:moveInto(types.Actor.inventory(player))
+        waitFor('DROP-01e subcase2 ground copy removed', function()
+            return (not ground2:isValid() or ground2.count == 0)
+                and #dropFindGroundWeapons(player.cell, weaponId) == 0
+        end, 1.5)
+        local inv2After = types.Actor.inventory(npc2):countOf(weaponId)
+        print(string.format('DROP_01E sub1_dropped=%d sub1_inv=%d->%d sub2_dropped=%d sub2_inv_left=%d ground_left=%d',
+            added1, inv1Before, inv1After, added2, inv2After, #dropFindGroundWeapons(player.cell, weaponId)))
+        testing.expect(inv1After == 1, string.format('expected 1 spare left on npc1, got %d', inv1After))
+        testing.expect(inv2After == 1, string.format('expected 1 spare left on npc2, got %d', inv2After))
+    end)
+    for _, obj in ipairs({ npc1, ground1, npc2, ground2 }) do
+        if obj and obj:isValid() and obj.count > 0 then obj:remove() end
+    end
+    if not ok then error(message, 0) end
+end)
+
+-- DROP-01f global steps (driven by menu.lua save/load round trip): save and load
+-- with the dead body lying there must leave strictly 1 weapon in total.
+testing.registerGlobalTestStep('DROP-01f prepare dead NPC with dropped weapon', function()
+    local player = placePlayer()
+    local npc, ground, added = dropSpawnAndKillArmed({ name = 'DROP-01f npc', weapon = 'ebony longsword' })
+    local invCount = types.Actor.inventory(npc):countOf('ebony longsword')
+    local groundCount = #dropFindGroundWeapons(player.cell, 'ebony longsword')
+    print(string.format('DROP_01F_BEFORE inv=%d ground=%d added=%d', invCount, groundCount, added))
+    testing.expect(invCount == 1 and groundCount == 1,
+        string.format('pre-save state unexpected: inv=%d ground=%d', invCount, groundCount))
+end)
+
+testing.registerGlobalTestStep('DROP-01f verify one weapon after load', function()
+    local player = world.players[1]
+    waitSeconds(0.5)
+    local corpse
+    for _, cand in ipairs(player.cell:getAll(types.NPC)) do
+        if cand.id ~= player.id and types.Actor.isDead(cand) then
+            corpse = cand
+            break
+        end
+    end
+    testing.expect(corpse ~= nil, 'dead NPC was not restored after load')
+    local invCount = types.Actor.inventory(corpse):countOf('ebony longsword')
+    local groundCount = #dropFindGroundWeapons(player.cell, 'ebony longsword')
+    local total = invCount + groundCount
+    print(string.format('DROP_01F_AFTER inv=%d ground=%d total=%d', invCount, groundCount, total))
+    testing.expect(total == 1, string.format('expected strictly 1 weapon after load, got inv=%d ground=%d', invCount, groundCount))
+    corpse:remove()
+end)
+
+-- DROP-01g: a corpse cleared automatically by the game after fCorpseClearDelay
+-- days also clears its linked ground weapon.
+registerTest('DROP-01g corpse cleared after days removes ground weapon', 919425, function()
+    local player = placePlayer()
+    local npc, ground
+    local ok, message = pcall(function()
+        local weaponId = 'silver claymore'
+        npc, ground = dropSpawnAndKillArmed({ name = 'DROP-01g npc', weapon = weaponId })
+        -- Let death animation finish cleanly so CellStore::clearCorpse sees
+        -- isDeathAnimationFinished() == true.
+        waitSeconds(3.0)
+        testing.expect(#dropFindGroundWeapons(player.cell, weaponId) == 1, 'ground weapon missing before leaving cell')
+
+        -- Leave cell (unloads testArea.cell), advance 80 hours (> 72h fCorpseClearDelay),
+        -- and return so Scene::loadCell runs CellStore::respawn -> clearCorpse.
+        player:teleport('Balmora, Guild of Mages', util.vector3(0, 0, 0), { onGround = true })
+        waitFor('DROP-01g left cell', function()
+            return player.cell and player.cell.name == 'Balmora, Guild of Mages'
+        end, 10)
+        waitSeconds(0.5)
+        world.advanceTime(80)
+        waitSeconds(0.5)
+
+        player:teleport(testArea.cell, testArea.player, { onGround = true })
+        waitFor('DROP-01g returned to cell', function()
+            return player.cell and player.cell.name == testArea.cell
+        end, 10)
+        waitSeconds(0.8)
+
+        local deadRemaining = 0
+        for _, cand in ipairs(player.cell:getAll(types.NPC)) do
+            if cand.id ~= player.id and types.Actor.isDead(cand) then
+                deadRemaining = deadRemaining + 1
+            end
+        end
+        local groundRemaining = #dropFindGroundWeapons(player.cell, weaponId)
+        print(string.format('DROP_01G dead_remaining=%d ground_remaining=%d npc_valid=%s ground_valid=%s',
+            deadRemaining, groundRemaining, tostring(npc:isValid() and npc.count > 0),
+            tostring(ground:isValid() and ground.count > 0)))
+        testing.expect(deadRemaining == 0, string.format('corpse was not cleared after 80h (dead=%d)', deadRemaining))
+        testing.expect(groundRemaining == 0,
+            string.format('ground weapon remained after auto corpse clear (ground=%d)', groundRemaining))
+    end)
+    if npc and npc:isValid() and npc.count > 0 then npc:remove() end
+    if ground and ground:isValid() and ground.count > 0 then ground:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- DROP-01h: armed bipedal creatures (skeleton and dremora) drop their held weapon
+-- linked to the body and removing the body deletes the ground weapon within 1 s.
+registerTest('DROP-01h armed skeleton and dremora drop and dispose weapon', 919426, function()
+    local player = placePlayer()
+    local spawned = {}
+    local ok, message = pcall(function()
+        for _, spec in ipairs({
+            { id = 'skeleton', weapon = 'iron longsword', offset = util.vector3(-70, 140, 0) },
+            { id = 'dremora', weapon = 'silver claymore', offset = util.vector3(70, 140, 0) },
+        }) do
+            local creature, ground, added = dropSpawnAndKillArmed({
+                name = 'DROP-01h ' .. spec.id,
+                creatureId = spec.id,
+                weapon = spec.weapon,
+                pos = testArea.player + spec.offset,
+            })
+            spawned[#spawned + 1] = creature
+            spawned[#spawned + 1] = ground
+            local invCount = types.Actor.inventory(creature):countOf(spec.weapon)
+            testing.expect(added == 1, string.format('%s dropped %d weapons instead of 1', spec.id, added))
+            testing.expect(invCount == 1, string.format('%s expected 1 in inventory, got %d', spec.id, invCount))
+
+            local t0 = core.getSimulationTime()
+            creature:remove()
+            waitFor('DROP-01h ' .. spec.id .. ' ground weapon gone', function()
+                return (not ground:isValid() or ground.count == 0)
+                    and #dropFindGroundWeapons(player.cell, spec.weapon) == 0
+            end, 1.0)
+            local dt = core.getSimulationTime() - t0
+            print(string.format('DROP_01H creature=%s weapon=%s dropped=%d inv=%d removed_in=%.3fs ground_left=%d',
+                spec.id, spec.weapon, added, invCount, dt, #dropFindGroundWeapons(player.cell, spec.weapon)))
+        end
+    end)
+    for _, obj in ipairs(spawned) do
+        if obj and obj:isValid() and obj.count > 0 then obj:remove() end
+    end
+    if not ok then error(message, 0) end
+end)
+
+-- TOPPLE-01..04, EVADE-01, SPELL-05: release blocker checks for player topple
+-- with no blow (guard stoop + slope / low cuts), low-target hit rates,
+-- preserved knockdowns, sword-and-shield arena bouts, low-level creature evade
+-- rate, and repeat spell knockdown immunity.
+local function toppleEquipPlayer(player, weapon, shield, seq, firstPerson, pitch, yaw)
+    local inv = types.Actor.inventory(player)
+    if weapon and not inv:find(weapon) then
+        world.createObject(weapon, 1):moveInto(inv)
+    end
+    if shield and not inv:find(shield) then
+        world.createObject(shield, 1):moveInto(inv)
+    end
+    coroutine.yield()
+    player:sendEvent('fixPlayerHealth', 5000)
+    player:sendEvent('fixSetWeaponSkill', 70)
+    player:sendEvent('fixPlayerConfigure', {
+        weapon = weapon,
+        shield = shield,
+        sequence = seq,
+        firstPerson = firstPerson or false,
+        pitch = pitch or 0.25,
+        yaw = yaw or 0,
+    })
+    waitFor('TOPPLE player loadout', function() return playerReadySequence == seq end, 10)
+    waitSeconds(0.8)
+    powerAndStand(player, 'TOPPLE player')
+end
+
+local function toppleWheelStroke(wx, wy, cx, cy, windSec, cutSec, onFrame)
+    ragdoll.injectMouseInput(0, 0, true, 1)
+    waitSeconds(0.12, onFrame)
+    for _, leg in ipairs({
+        { x = wx, y = wy, sec = windSec or 0.35 },
+        { x = cx, y = cy, sec = cutSec or 0.22 },
+    }) do
+        local t0, sx, sy = core.getSimulationTime(), 0, 0
+        waitSeconds(leg.sec, function()
+            local f = math.min(1, (core.getSimulationTime() - t0) / leg.sec)
+            local nx, ny = math.floor(leg.x * f), math.floor(leg.y * f)
+            ragdoll.injectMouseInput(nx - sx, ny - sy)
+            sx, sy = nx, ny
+            if onFrame then onFrame() end
+        end)
+        ragdoll.injectMouseInput(leg.x - sx, leg.y - sy)
+    end
+    ragdoll.injectMouseInput(0, 0, false, 1)
+end
+
+-- TOPPLE-01: player with iron battle axe then iron dagger vs a rat on flat
+-- ground and on the 30-degree ramp, alternating attacks and Guard pauses for
+-- 30 s each. Rat AI is off so zero blows ever strike the player.
+local toppleHillPos = util.vector3(-982, -15300, 975) -- Moonmoth hillside (~25-30 deg slope from playthrough log)
+local toppleHillYaw = 0
+local toppleCases = {
+    { label = 'flat iron battle axe', weapon = 'iron battle axe', slope = false, dist = 62, seed = 919501 },
+    { label = 'flat iron dagger', weapon = 'iron dagger', slope = false, dist = 52, seed = 919502 },
+    { label = 'slope iron battle axe', weapon = 'iron battle axe', slope = true, dist = 56, seed = 919503 },
+    { label = 'slope iron dagger', weapon = 'iron dagger', slope = true, dist = 48, seed = 919504 },
+}
+for idx, spec in ipairs(toppleCases) do
+    registerTest('TOPPLE-01 ' .. spec.label, spec.seed, function()
+        local player = placePlayer()
+        local rat
+        local ok, message = pcall(function()
+            local cellName = spec.slope and '' or testArea.cell
+            local startPos = spec.slope and toppleHillPos or testArea.player
+            local yaw = spec.slope and toppleHillYaw or 0
+            player:teleport(cellName, startPos, { onGround = true, rotation = util.transform.rotateZ(yaw) })
+            waitSeconds(spec.slope and 1.2 or 0.5)
+            -- Look down toward the rat at the player's feet (pitch 0.65 rad, as a real player fighting a rat).
+            toppleEquipPlayer(player, spec.weapon, nil, 9500 + idx, false, 0.65, yaw)
+            ragdoll.prepareMouseInput()
+
+            local function playerFwd()
+                local v = player.rotation * util.vector3(0, 1, 0)
+                local f = util.vector3(v.x, v.y, 0)
+                return f:length() > 1e-3 and f:normalize() or util.vector3(0, 1, 0)
+            end
+            local fwd = playerFwd()
+            rat = world.createObject('rat', 1)
+            local ratPos = player.position + fwd * spec.dist + util.vector3(0, 0, spec.slope and 40 or 5)
+            rat:teleport(cellName, ratPos, { onGround = true, rotation = util.transform.rotateZ(yaw + math.pi) })
+            rat:addScript('stance.lua')
+            coroutine.yield()
+            rat:sendEvent('fixActorHealth', 5000)
+            waitSeconds(0.5)
+            print(string.format('TOPPLE01_SETUP case="%s" ppos=%.0f,%.0f,%.0f rpos=%.0f,%.0f,%.0f fwd=%.2f,%.2f',
+                spec.label, player.position.x, player.position.y, player.position.z,
+                rat.position.x, rat.position.y, rat.position.z, fwd.x, fwd.y))
+
+            local tStart = core.getSimulationTime()
+            local falls, wasDown = 0, false
+            local attacks = 0
+            local strokes = {
+                { 0, -HSC_WIND, 0, HSC_CUT },
+                { HSC_WIND, 0, -HSC_CUT, 0 },
+                { -HSC_WIND, 0, HSC_CUT, 0 },
+            }
+            local function watch()
+                local st = ragdoll.getState(player)
+                local mode = st and st.controller and st.controller.mode or ''
+                local down = (mode == 'falling' or mode == 'fallen')
+                if down and not wasDown then falls = falls + 1 end
+                wasDown = down
+            end
+            while core.getSimulationTime() - tStart < 30.0 do
+                -- Keep rat directly in front of player's actual facing if evade knocked it away.
+                local curFwd = playerFwd()
+                local dvec = rat.position - player.position
+                local flat = util.vector3(dvec.x, dvec.y, 0)
+                local flatDist = flat:length()
+                local align = flatDist > 1 and (flat:dot(curFwd) / flatDist) or 0
+                if flatDist > 75 or align < 0.7 then
+                    local rp = player.position + curFwd * spec.dist + util.vector3(0, 0, spec.slope and 40 or 5)
+                    rat:teleport(cellName, rp, { onGround = true, rotation = util.transform.rotateZ(player.rotation:getYaw() + math.pi) })
+                end
+                if spec.slope then
+                    -- Step briefly on the hillside then pause in Guard.
+                    local sideDir = (attacks % 2 == 0) and 1 or -1
+                    player:sendEvent('fixPlayerControls', { forward = 0, side = sideDir, run = 0, pitch = 0.65 })
+                    waitSeconds(math.min(0.4, math.max(0.05, 30.0 - (core.getSimulationTime() - tStart))), watch)
+                    player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, pitch = 0.65 })
+                end
+                local rem = 30.0 - (core.getSimulationTime() - tStart)
+                if rem <= 0 then break end
+                waitSeconds(math.min(2.6, rem), watch)
+                rem = 30.0 - (core.getSimulationTime() - tStart)
+                if rem <= 0.7 then break end
+                attacks = attacks + 1
+                local s = strokes[(attacks - 1) % #strokes + 1]
+                toppleWheelStroke(s[1], s[2], s[3], s[4], 0.35, 0.22, watch)
+                rem = 30.0 - (core.getSimulationTime() - tStart)
+                if rem > 0 then waitSeconds(math.min(2.0, rem), watch) end
+            end
+            player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+            print(string.format('TOPPLE01 case="%s" duration=%.1f attacks=%d falls=%d',
+                spec.label, core.getSimulationTime() - tStart, attacks, falls))
+        end)
+        player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+        player:sendEvent('fixPlayerHealth', nil)
+        ragdoll.injectMouseInput(0, 0, false, 1)
+        ragdoll.setPowered(player, false)
+        if rat and rat:isValid() then rat:remove() end
+        if not ok then error(message, 0) end
+    end)
+end
+
+-- TOPPLE-01b: same hillside battle-axe fight with an active biting rat
+-- (also measures 5a get-up refalls from rat bites).
+registerTest('TOPPLE-01b active rat slope iron battle axe', 919505, function()
+    local player = placePlayer()
+    local rat
+    local ok, message = pcall(function()
+        local yaw = toppleHillYaw
+        local fwd = util.vector3(math.sin(yaw), math.cos(yaw), 0)
+        player:teleport('', toppleHillPos, { onGround = true, rotation = util.transform.rotateZ(yaw) })
+        waitSeconds(1.2)
+        toppleEquipPlayer(player, 'iron battle axe', nil, 9505, false, 0.65, yaw)
+        ragdoll.prepareMouseInput()
+
+        rat = world.createObject('rat', 1)
+        rat:teleport('', player.position + fwd * 56 + util.vector3(0, 0, 40),
+            { onGround = true, rotation = util.transform.rotateZ(yaw + math.pi) })
+        rat:addScript('stance.lua')
+        coroutine.yield()
+        rat:sendEvent('fixActorHealth', 5000)
+        rat:sendEvent('fixActorFight', true)
+        ragdoll.setCombatTarget(rat, player)
+        waitSeconds(0.4)
+
+        local tStart = core.getSimulationTime()
+        local falls, wasDown, attacks = 0, false, 0
+        local lastRefresh = tStart
+        local function watch()
+            local now = core.getSimulationTime()
+            if now - lastRefresh >= 2.0 then
+                lastRefresh = now
+                ragdoll.setCombatTarget(rat, player)
+            end
+            local dvec = rat.position - player.position
+            local wantYaw = math.atan2(dvec.x, dvec.y)
+            local dyaw = (wantYaw - player.rotation:getYaw() + math.pi) % (2 * math.pi) - math.pi
+            player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, yaw = math.max(-0.08, math.min(0.08, dyaw)), pitch = 0.30 })
+            local st = ragdoll.getState(player)
+            local mode = st and st.controller and st.controller.mode or ''
+            local down = (mode == 'falling' or mode == 'fallen')
+            if down and not wasDown then falls = falls + 1 end
+            wasDown = down
+        end
+        while core.getSimulationTime() - tStart < 30.0 do
+            local rem = 30.0 - (core.getSimulationTime() - tStart)
+            if rem <= 0 then break end
+            waitSeconds(math.min(1.8, rem), watch)
+            rem = 30.0 - (core.getSimulationTime() - tStart)
+            if rem <= 0.7 then break end
+            attacks = attacks + 1
+            if attacks % 2 == 1 then
+                toppleWheelStroke(0, -HSC_WIND, 0, HSC_CUT, 0.35, 0.22, watch)
+            else
+                toppleWheelStroke(HSC_WIND, 0, -HSC_CUT, 0, 0.35, 0.22, watch)
+            end
+            rem = 30.0 - (core.getSimulationTime() - tStart)
+            if rem > 0 then waitSeconds(math.min(1.4, rem), watch) end
+        end
+        player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+        print(string.format('TOPPLE01B duration=%.1f attacks=%d falls=%d',
+            core.getSimulationTime() - tStart, attacks, falls))
+    end)
+    player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+    player:sendEvent('fixPlayerHealth', nil)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    ragdoll.setPowered(player, false)
+    if rat and rat:isValid() then rat:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- TOPPLE-02: hits per confirmed-aim swing on rat, scrib, and a downed person
+-- (chest aim), resetting player distance before every swing, in both 1st and 3rd person.
+local topple02Weapons = {
+    { id = 'iron dagger', dist = 48 },
+    { id = 'iron longsword', dist = 55 },
+    { id = 'iron battle axe', dist = 64 },
+}
+local topple02Views = {
+    { label = '1p', firstPerson = true },
+    { label = '3p', firstPerson = false },
+}
+for wIdx, wSpec in ipairs(topple02Weapons) do
+    for vIdx, vSpec in ipairs(topple02Views) do
+        local weapon = wSpec.id
+        local dist = wSpec.dist
+        local seqIdx = (wIdx - 1) * #topple02Views + vIdx
+        registerTest('TOPPLE-02 low target hits ' .. weapon .. ' ' .. vSpec.label, 919510 + seqIdx, function()
+            local player = placePlayer()
+            local spawned = {}
+            local ok, message = pcall(function()
+                ragdoll.setPlayerAlwaysHits(true)
+                toppleEquipPlayer(player, weapon, nil, 9510 + seqIdx, vSpec.firstPerson, 0.25)
+                cameraReadyMode = nil
+                player:sendEvent('fixPlayerCamera', vSpec.firstPerson)
+                waitFor('TOPPLE-02 camera ' .. vSpec.label, function()
+                    return cameraReadyMode == vSpec.firstPerson
+                end, 8)
+                ragdoll.prepareMouseInput()
+
+                local function resetPlayerAt(pos)
+                    ragdoll.setPowered(player, false)
+                    coroutine.yield()
+                    player:teleport(testArea.cell, pos, { onGround = true, rotation = util.transform.rotateZ(0) })
+                    waitSeconds(0.12)
+                    powerAndStand(player, 'TOPPLE-02 reset')
+                    waitSeconds(0.18)
+                end
+
+                local targets = {
+                    { kind = 'rat', record = 'rat', aimZ = 10 },
+                    { kind = 'scrib', record = 'scrib', aimZ = 10 },
+                    { kind = 'downed', record = 'dummy', aimZ = 14 },
+                }
+                for _, spec in ipairs(targets) do
+                    local victim
+                    if spec.kind == 'downed' then
+                        ragdoll.setAutomaticRecovery(false)
+                        resetPlayerAt(testArea.player)
+                        victim = spawnDummy('TOPPLE-02 downed', util.vector3(0, dist + 25, 0), false)
+                        spawned[#spawned + 1] = victim
+                        victim:sendEvent('fixActorHealth', 5000)
+                        powerAndStand(victim, 'TOPPLE-02 downed')
+                        ragdoll.applyBlow(victim, 'left_calf', util.vector3(0, 1, 0), 1800, 2.4, 40)
+                        victim:sendEvent('fixActorFatigue', -50)
+                        pcall(waitFor, 'TOPPLE-02 victim fallen', function()
+                            local st = ragdoll.getState(victim)
+                            return st and st.controller and (st.controller.mode == 'fallen' or st.controller.mode == 'falling')
+                        end, 4)
+                        waitSeconds(1.5)
+                    else
+                        resetPlayerAt(testArea.player)
+                        victim = world.createObject(spec.record, 1)
+                        spawned[#spawned + 1] = victim
+                        victim:teleport(testArea.cell, testArea.player + util.vector3(0, dist, 0),
+                            { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+                        victim:addScript('stance.lua')
+                        coroutine.yield()
+                        victim:sendEvent('fixActorHealth', 5000)
+                        waitSeconds(0.5)
+                    end
+
+                    actorHits[victim.id] = 0
+                    local attacks, aimedSwings, aimFails, hitSwings, falls = 8, 0, 0, 0, 0
+                    local wasDown = false
+                    local minTipZ, minGap, lastDist, lastAimZ = math.huge, math.huge, 0, 0
+                    local strokes = {
+                        { 0, -HSC_WIND, 0, HSC_CUT },
+                        { HSC_WIND, 0, -HSC_CUT, 0 },
+                        { -HSC_WIND, 0, HSC_CUT, 0 },
+                        { 0, -HSC_WIND, 0, HSC_CUT },
+                    }
+                    for i = 1, attacks do
+                        local anchor
+                        if spec.kind == 'downed' then
+                            local vst = ragdoll.getState(victim)
+                            anchor = vst and body(vst, 'spine2').position or victim.position
+                        else
+                            local drift = util.vector3(victim.position.x - testArea.player.x,
+                                victim.position.y - testArea.player.y, 0):length()
+                            if drift > 200 then
+                                victim:teleport(testArea.cell, testArea.player + util.vector3(0, dist, 0),
+                                    { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+                                waitSeconds(0.2)
+                            end
+                            anchor = victim.position
+                        end
+                        resetPlayerAt(util.vector3(anchor.x, anchor.y - dist, testArea.player.z))
+                        wasDown = false
+
+                        local aimPos
+                        if spec.kind == 'downed' then
+                            local vst = ragdoll.getState(victim)
+                            aimPos = vst and body(vst, 'spine2').position or (victim.position + util.vector3(0, 0, spec.aimZ))
+                        else
+                            aimPos = victim.position + util.vector3(0, 0, spec.aimZ)
+                        end
+                        local floorZ = player.position.z
+                        lastDist = util.vector3(aimPos.x - player.position.x, aimPos.y - player.position.y, 0):length()
+                        lastAimZ = aimPos.z - floorZ
+
+                        contactAimReady = false
+                        player:sendEvent('fixAimAt', aimPos)
+                        local aimed = pcall(waitFor, 'TOPPLE-02 aim', function() return contactAimReady end, 4.0)
+                        if not aimed then
+                            player:sendEvent('fixAimAt', false)
+                            aimFails = aimFails + 1
+                            print(string.format('TOPPLE02_AIM_FAIL weapon="%s" view=%s target=%s i=%d dist=%.1f aim_z=%.1f',
+                                weapon, vSpec.label, spec.kind, i, lastDist, lastAimZ))
+                        else
+                            aimedSwings = aimedSwings + 1
+                            local beforeHits = actorHits[victim.id] or 0
+                            local function sample()
+                                local ps = ragdoll.getState(player)
+                                local mode = ps and ps.controller and ps.controller.mode or ''
+                                local down = (mode == 'falling' or mode == 'fallen')
+                                if down and not wasDown then falls = falls + 1 end
+                                wasDown = down
+                                if ps and ps.weapon and ps.weapon.bodyIndex and ps.bodies[ps.weapon.bodyIndex] then
+                                    local b = ps.bodies[ps.weapon.bodyIndex]
+                                    local tip = b.position + (b.rotation * util.vector3(0, 0, 1)):normalize() * (ps.weapon.length * 0.5)
+                                    minTipZ = math.min(minTipZ, tip.z - floorZ)
+                                    minGap = math.min(minGap, (tip - aimPos):length())
+                                end
+                            end
+                            local s = strokes[(i - 1) % #strokes + 1]
+                            toppleWheelStroke(s[1], s[2], s[3], s[4], 0.35, 0.22, sample)
+                            waitSeconds(0.6, sample)
+                            if (actorHits[victim.id] or 0) > beforeHits then hitSwings = hitSwings + 1 end
+                        end
+                    end
+                    local totalHits = actorHits[victim.id] or 0
+                    local rate = aimedSwings > 0 and (hitSwings / aimedSwings) or 0
+                    print(string.format(
+                        'TOPPLE02 weapon="%s" view=%s target=%s aimed=%d aim_fails=%d hit_swings=%d total_hits=%d hits_per_attack=%.3f falls=%d dist=%.1f aim_z=%.1f min_tip_z=%.1f min_gap=%.1f',
+                        weapon, vSpec.label, spec.kind, aimedSwings, aimFails, hitSwings, totalHits, rate, falls,
+                        lastDist, lastAimZ, minTipZ, minGap))
+                    if victim and victim:isValid() then victim:remove() end
+                    ragdoll.setAutomaticRecovery(true)
+                end
+            end)
+            player:sendEvent('fixAimAt', false)
+            ragdoll.setAutomaticRecovery(true)
+            ragdoll.setPlayerAlwaysHits(false)
+            player:sendEvent('fixPlayerHealth', nil)
+            ragdoll.injectMouseInput(0, 0, false, 1)
+            ragdoll.setPowered(player, false)
+            for _, obj in ipairs(spawned) do
+                if obj and obj:isValid() and obj.count > 0 then obj:remove() end
+            end
+            if not ok then error(message, 0) end
+        end)
+    end
+end
+
+-- TOPPLE-03: verify real knockdowns, strong shoves, and unsupported loss of
+-- balance still knock the player down (including during a swing).
+registerTest('TOPPLE-03 knockdowns still drop player', 919520, function()
+    local player = placePlayer()
+    local shover
+    local ok, message = pcall(function()
+        ragdoll.setAutomaticRecovery(true)
+        toppleEquipPlayer(player, 'iron battle axe', nil, 9520, false, 0.20)
+        -- Realistic 100 HP (refilled each frame) so leg give-out & knockdown blows price normally.
+        player:sendEvent('fixPlayerHealth', 100)
+        ragdoll.prepareMouseInput()
+        waitSeconds(0.4)
+
+        local function waitFallen(label, timeout)
+            local fell = false
+            pcall(waitFor, label, function()
+                local st = ragdoll.getState(player)
+                local mode = st and st.controller and st.controller.mode or ''
+                if mode == 'falling' or mode == 'fallen' then fell = true; return true end
+            end, timeout or 4.0)
+            return fell
+        end
+
+        -- 1. Real knockdown while standing (heavy leg sweep + follow-up chest blows;
+        -- repeat up to 5 times so probabilistic knockdown roll doesn't flake).
+        local fellStand = false
+        for rep = 1, 5 do
+            ragdoll.applyBlow(player, 'left_calf', util.vector3(0, -1, 0), 2800, 3.5, 85)
+            waitSeconds(0.12)
+            ragdoll.applyBlow(player, 'spine2', util.vector3(0, -1, 0), 2800, 3.5, 70)
+            if waitFallen('TOPPLE-03 standing blow ' .. rep, 1.4) then fellStand = true; break end
+        end
+        waitSeconds(3.5)
+        player:teleport(testArea.cell, testArea.player, { onGround = true, rotation = util.transform.rotateZ(0) })
+        waitSeconds(0.5)
+        powerAndStand(player, 'TOPPLE-03 recover 1')
+
+        -- 2. Real knockdown during a swing.
+        local fellSwing = false
+        for rep = 1, 5 do
+            ragdoll.injectMouseInput(0, 0, true, 1)
+            waitSeconds(0.1)
+            ragdoll.injectMouseInput(HSC_WIND, 0)
+            waitSeconds(0.22)
+            ragdoll.injectMouseInput(-math.floor(HSC_CUT * 0.5), 0)
+            ragdoll.applyBlow(player, 'left_calf', util.vector3(0, -1, 0), 2800, 3.5, 85)
+            ragdoll.applyBlow(player, 'spine2', util.vector3(0, -1, 0), 2800, 3.5, 70)
+            ragdoll.injectMouseInput(-math.floor(HSC_CUT * 0.5), 0)
+            ragdoll.injectMouseInput(0, 0, false, 1)
+            if waitFallen('TOPPLE-03 swing blow ' .. rep, 1.5) then fellSwing = true; break end
+            waitSeconds(0.6)
+        end
+        waitSeconds(3.5)
+        player:teleport(testArea.cell, testArea.player, { onGround = true, rotation = util.transform.rotateZ(0) })
+        waitSeconds(0.5)
+        powerAndStand(player, 'TOPPLE-03 recover 2')
+
+        -- 3. Strong shove from a powered NPC (running shove at low player fatigue, as SHOVE-01/SHOVE-RUN-01).
+        player:sendEvent('fixSetFatigue', 0.05)
+        shover = spawnDummy('TOPPLE-03 shover', util.vector3(0, -70, 0), false)
+        shover:teleport(testArea.cell, player.position + util.vector3(0, -70, 0),
+            { onGround = true, rotation = util.transform.rotateZ(0) })
+        powerAndStand(shover, 'TOPPLE-03 shover')
+        waitSeconds(0.3)
+        shover:sendEvent('fixActorRun', true)
+        shover:sendEvent('fixActorMove', 1)
+        waitSeconds(0.25)
+        local fellShove = false
+        for rep = 1, 4 do
+            ragdoll.shove(shover)
+            if waitFallen('TOPPLE-03 shove ' .. rep, 1.2) then fellShove = true; break end
+        end
+        shover:sendEvent('fixActorMove', 0)
+        if shover and shover:isValid() then shover:remove(); shover = nil end
+        player:sendEvent('fixSetFatigue', 1.0)
+        waitSeconds(3.0)
+
+        -- 4. Unsupported loss of balance: walk off the 500 u tower drop (protocols.lua DROP-01).
+        player:teleport(testArea.cell, util.vector3(-2700, -2500, 564),
+            { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+        waitSeconds(0.8)
+        powerAndStand(player, 'TOPPLE-03 tower')
+        player:sendEvent('fixPlayerMove', 1)
+        local fellUnsupported = waitFallen('TOPPLE-03 tower drop', 5.0)
+        player:sendEvent('fixPlayerMove', 0)
+
+        print(string.format('TOPPLE03 stand=%s swing=%s shove=%s unsupported=%s',
+            tostring(fellStand), tostring(fellSwing), tostring(fellShove), tostring(fellUnsupported)))
+        testing.expect(fellStand, 'real knockdown standing did not drop player')
+        testing.expect(fellSwing, 'real knockdown during swing did not drop player')
+        testing.expect(fellShove, 'strong shove did not drop player')
+        testing.expect(fellUnsupported, 'unsupported loss of balance did not drop player')
+    end)
+    player:sendEvent('fixPlayerMove', 0)
+    player:sendEvent('fixPlayerHealth', nil)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    ragdoll.setPowered(player, false)
+    if shover and shover:isValid() then shover:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- TOPPLE-03b: verify real blows (standing and mid-swing) and a running shove
+-- still knock down a player holding a wide-grip spear or staff.
+registerTest('TOPPLE-03b spear and staff knockdowns', 919521, function()
+    local player = placePlayer()
+    local shover
+    local ok, message = pcall(function()
+        ragdoll.setAutomaticRecovery(true)
+        local function waitFallen(label, timeout)
+            local fell = false
+            pcall(waitFor, label, function()
+                local st = ragdoll.getState(player)
+                local mode = st and st.controller and st.controller.mode or ''
+                if mode == 'falling' or mode == 'fallen' then fell = true; return true end
+            end, timeout or 4.0)
+            return fell
+        end
+
+        for idx, weapon in ipairs({ 'iron spear', 'wooden staff' }) do
+            if idx > 1 then
+                ragdoll.setPowered(player, false)
+                player:sendEvent('fixSetFatigue', 1.0)
+                player:teleport(testArea.cell, testArea.player,
+                    { onGround = true, rotation = util.transform.rotateZ(0) })
+                waitSeconds(0.4)
+            end
+            toppleEquipPlayer(player, weapon, nil, 9520 + idx, false, 0.20)
+            player:sendEvent('fixPlayerHealth', 100)
+            ragdoll.prepareMouseInput()
+            waitFor('TOPPLE-03b settled grip ' .. weapon, function()
+                local st = ragdoll.getState(player)
+                local g = st and st.weapon and st.weapon.supportGrip
+                return g and g.attached and (g.authoredRemaining or 99) < 2.0
+            end, 5)
+            waitSeconds(0.3)
+
+            -- 1. Real knockdown blow while standing (Morrowind knockdown roll
+            -- is ~15% per blow at Agility 70; allow up to 15 pairs so RNG does
+            -- not flake while stopping on the first fall).
+            local fellStand = false
+            for rep = 1, 15 do
+                ragdoll.applyBlow(player, 'left_calf', util.vector3(0, -1, 0), 2800, 3.5, 85)
+                waitSeconds(0.12)
+                ragdoll.applyBlow(player, 'spine2', util.vector3(0, -1, 0), 2800, 3.5, 70)
+                if waitFallen('TOPPLE-03b stand ' .. weapon .. ' ' .. rep, 1.0) then fellStand = true; break end
+            end
+            waitSeconds(3.5)
+            player:teleport(testArea.cell, testArea.player,
+                { onGround = true, rotation = util.transform.rotateZ(0) })
+            waitSeconds(0.5)
+            powerAndStand(player, 'TOPPLE-03b recover 1 ' .. weapon)
+
+            -- 2. Real knockdown blow during an active swing.
+            local fellSwing = false
+            for rep = 1, 15 do
+                ragdoll.injectMouseInput(0, 0, true, 1)
+                waitSeconds(0.1)
+                ragdoll.injectMouseInput(HSC_WIND, 0)
+                waitSeconds(0.22)
+                ragdoll.injectMouseInput(-math.floor(HSC_CUT * 0.5), 0)
+                ragdoll.applyBlow(player, 'left_calf', util.vector3(0, -1, 0), 2800, 3.5, 85)
+                ragdoll.applyBlow(player, 'spine2', util.vector3(0, -1, 0), 2800, 3.5, 70)
+                ragdoll.injectMouseInput(-math.floor(HSC_CUT * 0.5), 0)
+                ragdoll.injectMouseInput(0, 0, false, 1)
+                if waitFallen('TOPPLE-03b swing ' .. weapon .. ' ' .. rep, 1.0) then fellSwing = true; break end
+                waitSeconds(0.35)
+            end
+            waitSeconds(3.5)
+            player:teleport(testArea.cell, testArea.player,
+                { onGround = true, rotation = util.transform.rotateZ(0) })
+            waitSeconds(0.5)
+            powerAndStand(player, 'TOPPLE-03b recover 2 ' .. weapon)
+
+            -- 3. Strong running shove from a powered NPC.
+            player:sendEvent('fixSetFatigue', 0.05)
+            shover = spawnDummy('TOPPLE-03b shover ' .. weapon, util.vector3(0, -70, 0), false)
+            shover:teleport(testArea.cell, player.position + util.vector3(0, -70, 0),
+                { onGround = true, rotation = util.transform.rotateZ(0) })
+            powerAndStand(shover, 'TOPPLE-03b shover')
+            waitSeconds(0.3)
+            shover:sendEvent('fixActorRun', true)
+            shover:sendEvent('fixActorMove', 1)
+            waitSeconds(0.25)
+            local fellShove = false
+            for rep = 1, 4 do
+                ragdoll.shove(shover)
+                if waitFallen('TOPPLE-03b shove ' .. weapon .. ' ' .. rep, 1.2) then fellShove = true; break end
+            end
+            shover:sendEvent('fixActorMove', 0)
+            if shover and shover:isValid() then shover:remove(); shover = nil end
+            player:sendEvent('fixSetFatigue', 1.0)
+            waitSeconds(2.5)
+
+            print(string.format('TOPPLE03B weapon=%s stand=%s swing=%s shove=%s',
+                weapon, tostring(fellStand), tostring(fellSwing), tostring(fellShove)))
+            testing.expect(fellStand, weapon .. ': standing blow did not knock player down')
+            testing.expect(fellSwing, weapon .. ': mid-swing blow did not knock player down')
+            testing.expect(fellShove, weapon .. ': running shove did not knock player down')
+        end
+    end)
+    player:sendEvent('fixPlayerMove', 0)
+    player:sendEvent('fixPlayerHealth', nil)
+    player:sendEvent('fixSetFatigue', 1.0)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    ragdoll.setPowered(player, false)
+    if shover and shover:isValid() then shover:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- TOPPLE-04: sword and shield fight against a level-20 NPC for 30 s, including
+-- low cuts, run 5x to check player and enemy falls with no blow.
+registerTest('TOPPLE-04 arena sword and shield vs L20', 919530, function()
+    local player = placePlayer()
+    local foe
+    local ok, message = pcall(function()
+        toppleEquipPlayer(player, 'iron longsword', 'iron_shield', 9530, false, 0.25)
+        ragdoll.prepareMouseInput()
+
+        local record = world.createRecord(types.NPC.createRecordDraft({
+            template = types.NPC.record('hlaalu guard'),
+            name = 'TOPPLE-04 L20 fighter',
+            isEssential = false,
+            isPersistent = false,
+            isRespawning = false,
+        }))
+        foe = world.createObject(record.id)
+        local finv = types.Actor.inventory(foe)
+        if not finv:find('iron longsword') then world.createObject('iron longsword', 1):moveInto(finv) end
+        if not finv:find('iron_shield') then world.createObject('iron_shield', 1):moveInto(finv) end
+        foe:teleport(testArea.cell, testArea.player + util.vector3(0, 120, 0),
+            { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+        foe:addScript('stance.lua')
+        coroutine.yield()
+        foe:sendEvent('fixActorConfigure', { weaponStance = 'iron longsword' })
+        waitFor('TOPPLE-04 foe stance', function() return readyActors[foe.id] ~= nil end, 10)
+        foe:sendEvent('fixActorWear', { CarriedRight = 'iron longsword', CarriedLeft = 'iron_shield' })
+        foe:sendEvent('fixActorHealth', 5000)
+        powerAndStand(foe, 'TOPPLE-04 foe')
+        foe:sendEvent('fixActorFight', true)
+        ragdoll.setCombatTarget(foe, player)
+
+        local tStart = core.getSimulationTime()
+        local lastRefresh = tStart
+        local pFalls, fFalls, pWasDown, fWasDown = 0, 0, false, false
+        local attacks = 0
+        local moveF, curPitch = 0, 0.42
+        local function watch()
+            local now = core.getSimulationTime()
+            if now - lastRefresh >= 2.0 then
+                lastRefresh = now
+                ragdoll.setCombatTarget(foe, player)
+            end
+            local dvec = foe.position - player.position
+            local wantYaw = math.atan2(dvec.x, dvec.y)
+            local dyaw = (wantYaw - player.rotation:getYaw() + math.pi) % (2 * math.pi) - math.pi
+            player:sendEvent('fixPlayerControls', {
+                forward = moveF, side = 0, run = 0,
+                yaw = math.max(-0.10, math.min(0.10, dyaw)),
+                pitch = curPitch,
+            })
+            local ps = ragdoll.getState(player)
+            local pm = ps and ps.controller and ps.controller.mode or ''
+            local pd = (pm == 'falling' or pm == 'fallen')
+            if pd and not pWasDown then pFalls = pFalls + 1 end
+            pWasDown = pd
+            local fs = ragdoll.getState(foe)
+            local fm = fs and fs.controller and fs.controller.mode or ''
+            local fd = (fm == 'falling' or fm == 'fallen')
+            if fd and not fWasDown then fFalls = fFalls + 1 end
+            fWasDown = fd
+        end
+        local cuts = {
+            -- Include low cuts (downward pitch + sweeping cuts) to match 20 Dec arena falls.
+            { HSC_WIND, 0, -HSC_CUT, 0, 0.42 },
+            { -HSC_WIND, 0, HSC_CUT, 0, 0.40 },
+            { 0, -HSC_WIND, 0, HSC_CUT, 0.35 },
+            { HSC_WIND, 400, -HSC_CUT, -400, 0.45 },
+        }
+        while core.getSimulationTime() - tStart < 30.0 do
+            local dvec = foe.position - player.position
+            local dist = util.vector3(dvec.x, dvec.y, 0):length()
+            moveF = dist > 95 and 1 or (dist < 62 and -1 or 0)
+            local c = cuts[attacks % #cuts + 1]
+            curPitch = c[5]
+            local rem = 30.0 - (core.getSimulationTime() - tStart)
+            if rem <= 0 then break end
+            waitSeconds(math.min(0.45, rem), watch)
+            moveF = 0
+            rem = 30.0 - (core.getSimulationTime() - tStart)
+            if rem <= 0.7 then break end
+            attacks = attacks + 1
+            toppleWheelStroke(c[1], c[2], c[3], c[4], 0.28, 0.20, watch)
+            rem = 30.0 - (core.getSimulationTime() - tStart)
+            if rem > 0 then waitSeconds(math.min(0.85, rem), watch) end
+        end
+        player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+        print(string.format('TOPPLE04 foe_level=%d duration=%.1f attacks=%d player_falls=%d foe_falls=%d',
+            types.Actor.stats.level(foe).current, core.getSimulationTime() - tStart, attacks, pFalls, fFalls))
+    end)
+    player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+    player:sendEvent('fixPlayerHealth', nil)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    ragdoll.setPowered(player, false)
+    if foe and foe:isValid() then foe:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- EVADE-01 (5b): compare evade rate of a low-level rat (L1 <= 5) vs a
+-- high-level agile-evade creature (hunger, L12 > 5) across 12 slow axe swings.
+registerTest('EVADE-01 low vs high level creature evade', 919540, function()
+    local player = placePlayer()
+    local creature
+    local ok, message = pcall(function()
+        toppleEquipPlayer(player, 'iron battle axe', nil, 9540, false, 0.25)
+        ragdoll.prepareMouseInput()
+        for _, spec in ipairs({
+            { id = 'rat', dist = 68 },
+            { id = 'hunger', dist = 95 },
+        }) do
+            player:teleport(testArea.cell, testArea.player, { onGround = true, rotation = util.transform.rotateZ(0) })
+            waitSeconds(0.4)
+            powerAndStand(player, 'EVADE-01 player')
+            creature = world.createObject(spec.id, 1)
+            creature:teleport(testArea.cell, player.position + util.vector3(0, spec.dist, 0),
+                { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+            creature:addScript('stance.lua')
+            coroutine.yield()
+            creature:sendEvent('fixActorHealth', 5000)
+            creature:sendEvent('fixActorFight', true)
+            ragdoll.setCombatTarget(creature, player)
+            waitSeconds(0.5)
+            local lvl = types.Actor.stats.level(creature).current
+            print(string.format('EVADE01_BEGIN creature=%s level=%d', spec.id, lvl))
+            for swing = 1, 12 do
+                ragdoll.setCombatTarget(creature, player)
+                local dvec = creature.position - player.position
+                local dist = util.vector3(dvec.x, dvec.y, 0):length()
+                local wantYaw = math.atan2(dvec.x, dvec.y)
+                local dyaw = (wantYaw - player.rotation:getYaw() + math.pi) % (2 * math.pi) - math.pi
+                local moveF = dist > spec.dist + 25 and 1 or 0
+                player:sendEvent('fixPlayerControls', { forward = moveF, side = 0, run = 0, yaw = math.max(-0.4, math.min(0.4, dyaw)), pitch = 0.25 })
+                waitSeconds(0.6)
+                player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, pitch = 0.25 })
+                toppleWheelStroke(HSC_WIND, 0, -HSC_CUT, 0, 0.40, 0.25)
+                waitSeconds(1.5)
+            end
+            print(string.format('EVADE01_END creature=%s level=%d swings=12', spec.id, lvl))
+            if creature and creature:isValid() then creature:remove(); creature = nil end
+            waitSeconds(0.3)
+        end
+        player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+    end)
+    player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+    player:sendEvent('fixPlayerHealth', nil)
+    ragdoll.injectMouseInput(0, 0, false, 1)
+    ragdoll.setPowered(player, false)
+    if creature and creature:isValid() then creature:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- SPELL-05 (5c): repeated fireballs at the powered player must not knock the
+-- player down a second time until ~3 s after standing.
+registerTest('SPELL-05 repeat fire spell knockdown', 919550, function()
+    local player = placePlayer()
+    local caster
+    local ok, message = pcall(function()
+        toppleEquipPlayer(player, 'iron battle axe', nil, 9550, false, 0.15)
+        caster = spawnDummy('SPELL-05 caster', util.vector3(0, 220, 0), false)
+        caster:teleport(testArea.cell, player.position + util.vector3(0, 220, 0),
+            { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+        caster:sendEvent('fixActorHealth', 5000)
+        -- Use 'god\'s fire' (high instant fire magnitude) so every bolt crosses the player spell-knockdown threshold.
+        caster:sendEvent('fixActorSpell', "god's fire")
+        powerAndStand(caster, 'SPELL-05 caster')
+        caster:sendEvent('fixActorFight', true)
+        ragdoll.setCombatTarget(caster, player)
+        local lastRefresh = core.getSimulationTime()
+        local falls, wasDown = 0, false
+        waitSeconds(16.0, function()
+            local now = core.getSimulationTime()
+            if now - lastRefresh >= 1.5 then
+                lastRefresh = now
+                ragdoll.setCombatTarget(caster, player)
+            end
+            local st = ragdoll.getState(player)
+            local mode = st and st.controller and st.controller.mode or ''
+            local down = (mode == 'falling' or mode == 'fallen')
+            if down and not wasDown then falls = falls + 1 end
+            wasDown = down
+        end)
+        print(string.format('SPELL05 duration=16.0 player_falls=%d', falls))
+    end)
+    player:sendEvent('fixPlayerHealth', nil)
+    ragdoll.setPowered(player, false)
+    if caster and caster:isValid() then caster:remove() end
+    if not ok then error(message, 0) end
+end)
+
+-- TOPPLE-06 (knee-bend visual check): side/quarter view of the player swinging
+-- an iron dagger or iron battle axe against a rat or a downed person, showing
+-- Guard -> Wind -> Cut -> Recover -> Guard so knee bend entry/exit is visible.
+for fIdx, fSpec in ipairs({
+    { label = 'dagger rat', weapon = 'iron dagger', target = 'rat', dist = 48, seed = 919561 },
+    { label = 'axe rat', weapon = 'iron battle axe', target = 'rat', dist = 62, seed = 919562 },
+    { label = 'dagger downed', weapon = 'iron dagger', target = 'downed', dist = 48, seed = 919563 },
+    { label = 'axe downed', weapon = 'iron battle axe', target = 'downed', dist = 62, seed = 919564 },
+}) do
+    registerTest('TOPPLE-06 film ' .. fSpec.label, fSpec.seed, function()
+        local player = placePlayer()
+        local victim
+        local ok, message = pcall(function()
+            ragdoll.setPlayerAlwaysHits(true)
+            toppleEquipPlayer(player, fSpec.weapon, nil, 9560 + fIdx, false, 0.70, 0)
+            ragdoll.prepareMouseInput()
+            if fSpec.target == 'downed' then
+                ragdoll.setAutomaticRecovery(false)
+                victim = spawnDummy('TOPPLE-06 downed', util.vector3(0, fSpec.dist + 10, 0), false)
+                victim:sendEvent('fixActorHealth', 5000)
+                powerAndStand(victim, 'TOPPLE-06 downed')
+                victim:sendEvent('fixActorFatigue', -50)
+                pcall(waitFor, 'TOPPLE-06 fallen', function()
+                    local st = ragdoll.getState(victim)
+                    return st and st.controller and (st.controller.mode == 'fallen' or st.controller.mode == 'falling')
+                end, 4)
+                waitSeconds(1.0)
+                local vst = ragdoll.getState(victim)
+                local pel = vst and body(vst, 'pelvis').centerOfMass or victim.position
+                player:teleport(testArea.cell, util.vector3(pel.x, pel.y - fSpec.dist, testArea.player.z),
+                    { onGround = true, rotation = util.transform.rotateZ(0) })
+                waitSeconds(0.6)
+                powerAndStand(player, 'TOPPLE-06 player')
+            else
+                victim = world.createObject('rat', 1)
+                victim:teleport(testArea.cell, player.position + util.vector3(0, fSpec.dist, 0),
+                    { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+                victim:addScript('stance.lua')
+                coroutine.yield()
+                victim:sendEvent('fixActorHealth', 5000)
+                waitSeconds(0.5)
+            end
+            -- Side-quarter static camera so the player's knees, spine, and weapon strike are crystal clear.
+            player:sendEvent('fixWoundCamera', {
+                position = player.position + util.vector3(-175, 25, 68),
+                yaw = math.pi * 0.5,
+                pitch = 0.14,
+            })
+            waitSeconds(0.8)
+            actorHits[victim.id] = 0
+            -- Swing 1: overhead chop, pause in Guard, Swing 2: diagonal/forehand cut, settle in Guard.
+            toppleWheelStroke(0, -HSC_WIND, 0, HSC_CUT, 0.35, 0.22)
+            waitSeconds(1.6)
+            toppleWheelStroke(HSC_WIND, 0, -HSC_CUT, 0, 0.35, 0.22)
+            waitSeconds(1.6)
+            print(string.format('TOPPLE06 case="%s" hits=%d', fSpec.label, actorHits[victim.id] or 0))
+        end)
+        player:sendEvent('fixWoundCamera', {})
+        ragdoll.setAutomaticRecovery(true)
+        ragdoll.setPlayerAlwaysHits(false)
+        player:sendEvent('fixPlayerHealth', nil)
+        ragdoll.injectMouseInput(0, 0, false, 1)
+        ragdoll.setPowered(player, false)
+        if victim and victim:isValid() then victim:remove() end
+        if not ok then error(message, 0) end
+    end)
+end
+
+-- TOPPLE-07 (hop check): repeat TOPPLE-06 without overlapping spawn — rat walks
+-- up by itself for 30 s (axe and dagger) plus stationary rat at a normal distance,
+-- measuring how long both feet leave the floor without a jump.
+for hIdx, hSpec in ipairs({
+    { label = 'walkup axe', weapon = 'iron battle axe', spawnDist = 135, walkup = true, seed = 919571 },
+    { label = 'walkup dagger', weapon = 'iron dagger', spawnDist = 135, walkup = true, seed = 919572 },
+    { label = 'normal dist axe', weapon = 'iron battle axe', spawnDist = 88, walkup = false, seed = 919573 },
+}) do
+    registerTest('TOPPLE-07 hop rat ' .. hSpec.label, hSpec.seed, function()
+        local player = placePlayer()
+        local rat
+        local ok, message = pcall(function()
+            ragdoll.setPlayerAlwaysHits(true)
+            toppleEquipPlayer(player, hSpec.weapon, nil, 9570 + hIdx, false, 0.65, 0)
+            ragdoll.prepareMouseInput()
+            waitSeconds(0.4)
+
+            local baseCapZ = player.position.z
+            local st0 = ragdoll.getState(player)
+            local baseLFZ = st0 and body(st0, 'left_foot').position.z or (baseCapZ + 5)
+            local baseRFZ = st0 and body(st0, 'right_foot').position.z or (baseCapZ + 5)
+
+            rat = world.createObject('rat', 1)
+            rat:teleport(testArea.cell, player.position + util.vector3(0, hSpec.spawnDist, 0),
+                { onGround = true, rotation = util.transform.rotateZ(math.pi) })
+            rat:addScript('stance.lua')
+            coroutine.yield()
+            rat:sendEvent('fixActorHealth', 5000)
+            if hSpec.walkup then
+                rat:sendEvent('fixActorFight', true)
+                ragdoll.setCombatTarget(rat, player)
+            end
+            waitSeconds(0.3)
+
+            local tStart = core.getSimulationTime()
+            local lastT = tStart
+            local lastRefresh = tStart
+            local falls, wasDown, attacks = 0, false, 0
+            local minFlatDist = math.huge
+            local maxCapLift, maxBothLift = 0, 0
+            local air8Sec, air15Sec, cap5Sec = 0, 0, 0
+            local curAir8, longestAir8, episodesAir8 = 0, 0, 0
+            local inAir8 = false
+            local strokes = {
+                { 0, -HSC_WIND, 0, HSC_CUT },
+                { HSC_WIND, 0, -HSC_CUT, 0 },
+                { -HSC_WIND, 0, HSC_CUT, 0 },
+            }
+            local function watch()
+                local now = core.getSimulationTime()
+                local dt = math.max(0, math.min(0.1, now - lastT))
+                lastT = now
+                if hSpec.walkup and now - lastRefresh >= 2.0 then
+                    lastRefresh = now
+                    ragdoll.setCombatTarget(rat, player)
+                end
+                local dvec = rat.position - player.position
+                local flatDist = util.vector3(dvec.x, dvec.y, 0):length()
+                minFlatDist = math.min(minFlatDist, flatDist)
+                local wantYaw = math.atan2(dvec.x, dvec.y)
+                local dyaw = (wantYaw - player.rotation:getYaw() + math.pi) % (2 * math.pi) - math.pi
+                player:sendEvent('fixPlayerControls', {
+                    forward = 0, side = 0, run = 0,
+                    yaw = math.max(-0.08, math.min(0.08, dyaw)),
+                    pitch = 0.65,
+                })
+                local capLift = player.position.z - baseCapZ
+                maxCapLift = math.max(maxCapLift, capLift)
+                if capLift > 5.0 then cap5Sec = cap5Sec + dt end
+                local ps = ragdoll.getState(player)
+                if ps then
+                    local mode = ps.controller and ps.controller.mode or ''
+                    local down = (mode == 'falling' or mode == 'fallen')
+                    if down and not wasDown then falls = falls + 1 end
+                    wasDown = down
+                    local lfLift = body(ps, 'left_foot').position.z - baseLFZ
+                    local rfLift = body(ps, 'right_foot').position.z - baseRFZ
+                    local bothLift = math.min(lfLift, rfLift)
+                    maxBothLift = math.max(maxBothLift, bothLift)
+                    if bothLift > 8.0 then
+                        air8Sec = air8Sec + dt
+                        curAir8 = curAir8 + dt
+                        if not inAir8 then
+                            inAir8 = true
+                            episodesAir8 = episodesAir8 + 1
+                        end
+                        if curAir8 > longestAir8 then longestAir8 = curAir8 end
+                    else
+                        inAir8 = false
+                        curAir8 = 0
+                    end
+                    if bothLift > 15.0 then air15Sec = air15Sec + dt end
+                end
+            end
+
+            while core.getSimulationTime() - tStart < 30.0 do
+                local rem = 30.0 - (core.getSimulationTime() - tStart)
+                if rem <= 0 then break end
+                waitSeconds(math.min(1.6, rem), watch)
+                rem = 30.0 - (core.getSimulationTime() - tStart)
+                if rem <= 0.7 then break end
+                local dvec = rat.position - player.position
+                local flatDist = util.vector3(dvec.x, dvec.y, 0):length()
+                if not hSpec.walkup and flatDist > 110 then
+                    local yaw = player.rotation:getYaw()
+                    local fwd = util.vector3(math.sin(yaw), math.cos(yaw), 0)
+                    rat:teleport(testArea.cell, player.position + fwd * hSpec.spawnDist,
+                        { onGround = true, rotation = util.transform.rotateZ(yaw + math.pi) })
+                    flatDist = hSpec.spawnDist
+                end
+                if flatDist < 120 then
+                    attacks = attacks + 1
+                    local s = strokes[(attacks - 1) % #strokes + 1]
+                    toppleWheelStroke(s[1], s[2], s[3], s[4], 0.35, 0.22, watch)
+                end
+                rem = 30.0 - (core.getSimulationTime() - tStart)
+                if rem > 0 then waitSeconds(math.min(1.2, rem), watch) end
+            end
+            player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+            print(string.format(
+                'TOPPLE07 case="%s" duration=%.1f attacks=%d falls=%d min_dist=%.1f max_cap_lift=%.1f max_both_foot_lift=%.1f air8_s=%.2f longest_air8_s=%.2f episodes_air8=%d air15_s=%.2f cap5_s=%.2f',
+                hSpec.label, core.getSimulationTime() - tStart, attacks, falls, minFlatDist,
+                maxCapLift, maxBothLift, air8Sec, longestAir8, episodesAir8, air15Sec, cap5Sec))
+        end)
+        player:sendEvent('fixPlayerControls', { forward = 0, side = 0, run = 0, stop = true })
+        ragdoll.setPlayerAlwaysHits(false)
+        player:sendEvent('fixPlayerHealth', nil)
+        ragdoll.injectMouseInput(0, 0, false, 1)
+        ragdoll.setPowered(player, false)
+        if rat and rat:isValid() then rat:remove() end
+        if not ok then error(message, 0) end
+    end)
+end
+
+-- TOPPLE-08: focused film of iron dagger and iron longsword hitting a person
+-- on the ground (4 confirmed-aim swings in 3rd person, reset before each swing).
+for dIdx, dSpec in ipairs({
+    { label = 'dagger downed', weapon = 'iron dagger', dist = 48, seed = 919581 },
+    { label = 'longsword downed', weapon = 'iron longsword', dist = 55, seed = 919582 },
+}) do
+    registerTest('TOPPLE-08 film ' .. dSpec.label, dSpec.seed, function()
+        local player = placePlayer()
+        local victim
+        local ok, message = pcall(function()
+            ragdoll.setPlayerAlwaysHits(true)
+            toppleEquipPlayer(player, dSpec.weapon, nil, 9580 + dIdx, false, 0.30)
+            cameraReadyMode = nil
+            player:sendEvent('fixPlayerCamera', false)
+            waitFor('TOPPLE-08 3p camera', function() return cameraReadyMode == false end, 8)
+            ragdoll.prepareMouseInput()
+
+            ragdoll.setAutomaticRecovery(false)
+            victim = spawnDummy('TOPPLE-08 downed', util.vector3(0, dSpec.dist + 25, 0), false)
+            victim:sendEvent('fixActorHealth', 5000)
+            powerAndStand(victim, 'TOPPLE-08 downed')
+            ragdoll.applyBlow(victim, 'left_calf', util.vector3(0, 1, 0), 1800, 2.4, 40)
+            victim:sendEvent('fixActorFatigue', -50)
+            pcall(waitFor, 'TOPPLE-08 fallen', function()
+                local st = ragdoll.getState(victim)
+                return st and st.controller and (st.controller.mode == 'fallen' or st.controller.mode == 'falling')
+            end, 4)
+            waitSeconds(1.2)
+
+            actorHits[victim.id] = 0
+            local aimed, hitSwings, falls = 0, 0, 0
+            local wasDown = false
+            local strokes = {
+                { 0, -HSC_WIND, 0, HSC_CUT },
+                { HSC_WIND, 0, -HSC_CUT, 0 },
+                { -HSC_WIND, 0, HSC_CUT, 0 },
+                { 0, -HSC_WIND, 0, HSC_CUT },
+            }
+            for i = 1, #strokes do
+                local vst = ragdoll.getState(victim)
+                local chest = vst and body(vst, 'spine2').position or victim.position
+                ragdoll.setPowered(player, false)
+                coroutine.yield()
+                player:teleport(testArea.cell, util.vector3(chest.x, chest.y - dSpec.dist, testArea.player.z),
+                    { onGround = true, rotation = util.transform.rotateZ(0) })
+                waitSeconds(0.12)
+                powerAndStand(player, 'TOPPLE-08 reset')
+                waitSeconds(0.18)
+                wasDown = false
+
+                local aimPos = body(ragdoll.getState(victim), 'spine2').position
+                contactAimReady = false
+                player:sendEvent('fixAimAt', aimPos)
+                if pcall(waitFor, 'TOPPLE-08 aim', function() return contactAimReady end, 4.0) then
+                    aimed = aimed + 1
+                    local before = actorHits[victim.id] or 0
+                    local floorZ = player.position.z
+                    local startY = player.position.y
+                    local minPelZ, minShZ, minHandZ, minTipZ, minGap, maxPelY = 999, 999, 999, 999, 999, -999
+                    local function watch()
+                        local ps = ragdoll.getState(player)
+                        local mode = ps and ps.controller and ps.controller.mode or ''
+                        local down = (mode == 'falling' or mode == 'fallen')
+                        if down and not wasDown then falls = falls + 1 end
+                        wasDown = down
+                        if ps then
+                            local pel = body(ps, 'pelvis').position
+                            local sh = body(ps, 'right_upper_arm').position
+                            local hd = body(ps, 'right_hand').position
+                            minPelZ = math.min(minPelZ, pel.z - floorZ)
+                            maxPelY = math.max(maxPelY, pel.y - startY)
+                            minShZ = math.min(minShZ, sh.z - floorZ)
+                            minHandZ = math.min(minHandZ, hd.z - floorZ)
+                            if ps.weapon and ps.weapon.bodyIndex and ps.bodies[ps.weapon.bodyIndex] then
+                                local b = ps.bodies[ps.weapon.bodyIndex]
+                                local tip = b.position + (b.rotation * util.vector3(0, 0, 1)):normalize() * (ps.weapon.length * 0.5)
+                                minTipZ = math.min(minTipZ, tip.z - floorZ)
+                                minGap = math.min(minGap, (tip - aimPos):length())
+                            end
+                        end
+                    end
+                    local s = strokes[i]
+                    toppleWheelStroke(s[1], s[2], s[3], s[4], 0.35, 0.22, watch)
+                    waitSeconds(0.6, watch)
+                    local hit = (actorHits[victim.id] or 0) > before
+                    if hit then hitSwings = hitSwings + 1 end
+                    print(string.format('TOPPLE08_SWING case="%s" i=%d hit=%s aim=%.1f,%.1f pelZ=%.1f pelDy=%.1f shZ=%.1f handZ=%.1f tipZ=%.1f gap=%.1f',
+                        dSpec.label, i, tostring(hit), aimPos.y - startY, aimPos.z - floorZ,
+                        minPelZ, maxPelY, minShZ, minHandZ, minTipZ, minGap))
+                else
+                    player:sendEvent('fixAimAt', false)
+                end
+            end
+            print(string.format('TOPPLE08 case="%s" aimed=%d hit_swings=%d total_hits=%d falls=%d',
+                dSpec.label, aimed, hitSwings, actorHits[victim.id] or 0, falls))
+        end)
+        player:sendEvent('fixAimAt', false)
+        ragdoll.setAutomaticRecovery(true)
+        ragdoll.setPlayerAlwaysHits(false)
+        player:sendEvent('fixPlayerHealth', nil)
+        ragdoll.injectMouseInput(0, 0, false, 1)
+        ragdoll.setPowered(player, false)
+        if victim and victim:isValid() then victim:remove() end
         if not ok then error(message, 0) end
     end)
 end

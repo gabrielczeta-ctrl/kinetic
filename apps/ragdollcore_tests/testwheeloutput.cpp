@@ -181,30 +181,47 @@ namespace
 
     TEST(WheelOutputTest, TheChestTurnsTowardAnAimedFoe)
     {
+        // NPCs turn their chest toward an aimed foe; the player has zero auto-turn.
         Rig rig;
+        rig.mActor.mPlayer = false;
         WheelAimInput aim;
+        aim.mPlayer = false;
         const float side = 15.0f * sPi / 180.0f;
         aim.mFoe = JPH::Vec3(60.0f * std::sin(side), 60.0f * std::cos(side), 0.0f);
         rig.mAim = aim;
-        rig.step(true);
+        rig.click();
+        for (int i = 0; i < 20 && rig.mPlanner.stage() == WheelStage::Wind; ++i)
+            rig.step(false);
+        const float twist = rig.mPlanner.trunk().mTwist - rig.mPlanner.lastPose()->mTwist;
+        EXPECT_GT(twist, 0.4f * side);
+
+        Rig playerRig;
+        WheelAimInput playerAim;
+        playerAim.mPlayer = true;
+        playerAim.mFoe = aim.mFoe;
+        playerRig.mAim = playerAim;
+        playerRig.step(true);
         for (int i = 0; i < 10; ++i)
         {
             WheelEvents events;
-            rig.mInput.mHeld = true;
-            rig.mInput.mDragUp = 40.0f;
-            rig.mPlanner.step(rig.mInput, rig.mStriker, rig.mActor, rig.mHooks, &*rig.mAim, events);
+            playerRig.mInput.mHeld = true;
+            playerRig.mInput.mDragUp = 40.0f;
+            playerRig.mPlanner.step(playerRig.mInput, playerRig.mStriker, playerRig.mActor, playerRig.mHooks,
+                &*playerRig.mAim, events);
         }
-        rig.mInput.mDragUp = 0.0f;
+        playerRig.mInput.mDragUp = 0.0f;
         for (int i = 0; i < 20; ++i)
-            rig.step(true);
-        ASSERT_EQ(rig.mPlanner.stage(), WheelStage::Wind);
-        const float twist = rig.mPlanner.trunk().mTwist - rig.mPlanner.lastPose()->mTwist;
-        EXPECT_NEAR(twist, side, 0.02f);
+            playerRig.step(true);
+        ASSERT_EQ(playerRig.mPlanner.stage(), WheelStage::Wind);
+        const float playerTwist = playerRig.mPlanner.trunk().mTwist - playerRig.mPlanner.lastPose()->mTwist;
+        EXPECT_NEAR(playerTwist, 0.0f, 1e-5f);
     }
 
     TEST(WheelOutputTest, OverADownedFoeTheBodyStoops)
     {
+        // An enemy standing over a downed foe stoops whether or not it is attacking.
         Rig rig;
+        rig.mActor.mPlayer = false;
         WheelAimInput aim;
         aim.mFoe = JPH::Vec3(0.0f, 50.0f, -60.0f);
         aim.mFoeDowned = true;
@@ -212,7 +229,27 @@ namespace
         for (int i = 0; i < 30; ++i)
             rig.step(false);
         EXPECT_NEAR(rig.mPlanner.trunk().mLow, 1.0f, 1e-5f);
-        EXPECT_NEAR(rig.mPlanner.trunk().mLean, -0.6f, 1e-4f);
+        EXPECT_NEAR(rig.mPlanner.trunk().mLean, -0.78f, 1e-4f);
+
+        // The player stays upright in guard, stoops only while winding or cutting,
+        // and never bends further forward than 0.48 rad.
+        Rig playerRig;
+        playerRig.mAim = aim;
+        for (int i = 0; i < 30; ++i)
+            playerRig.step(false);
+        EXPECT_NEAR(playerRig.mPlanner.trunk().mLow, 0.0f, 1e-5f);
+        playerRig.click();
+        float mostLow = 0.0f;
+        float mostLean = 0.0f;
+        for (int i = 0; i < 90; ++i)
+        {
+            playerRig.step(false);
+            mostLow = std::max(mostLow, playerRig.mPlanner.trunk().mLow);
+            mostLean = std::min(mostLean, playerRig.mPlanner.trunk().mLean);
+        }
+        EXPECT_GT(mostLow, 0.5f);
+        EXPECT_GE(mostLean, -0.48f - 1e-4f);
+        EXPECT_LT(mostLean, -0.3f);
     }
 
     TEST(WheelOutputTest, FirstPersonClearsTheCrosshair)

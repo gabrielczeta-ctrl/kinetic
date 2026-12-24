@@ -65,6 +65,9 @@ uniform float far;
 uniform float alphaRef;
 // Development injury visualization, neutral for every unaffected surface.
 uniform float anatomicalDamageTint;
+// A live touch-spell palm: rgb the spell's colour, a the blend. Zero for
+// every other surface.
+uniform vec4 spellHandTint;
 uniform float distortionStrength;
 uniform float alpha;
 uniform float actorFade;
@@ -74,6 +77,13 @@ uniform float actorFade;
 // of the screen, z = extra solid distance toward the centre (share of y).
 // Zero (the default everywhere else) = off.
 uniform vec3 nearDissolve;
+// The player's arms: solid at the hand, the body's dissolve further up.
+// x, y = distance from the wrist where the change starts and ends, z, w = the
+// hand's own near fade (gone, solid). Zero = off. The joints are in view space.
+uniform vec4 armFade;
+uniform vec3 armFadeWrist;
+uniform vec3 armFadeElbow;
+uniform vec3 armFadeShoulder;
 
 // WOUNDFX-01 FX1: wounded drawables are always lit per pixel.
 #define PER_PIXEL_LIGHTING (@normalMap || @specularMap || @forcePPL || @woundVolumes)
@@ -129,7 +139,7 @@ varying vec3 orthoDepthMapCoord;
 // clothing), 6 scratch or dent (on armour), whose woundInfo.w is the stroke
 // that made them (1 blunt, 2 slash, 3 stab, 4 chop), plus 8 on leather-like
 // armour (WoundFxSet::sSoftArmourFlag: a matte scuffed cut, no metal).
-#define WOUND_MAX 12
+#define WOUND_MAX 24
 varying vec3 woundBindPos;
 uniform int woundCount;
 uniform vec4 woundStart[WOUND_MAX]; // bind-space start of the stroke, half gape (a bruise's radius)
@@ -287,9 +297,9 @@ float woundSurfaceHeight(int i, int kind, float along, float len, float x, float
         float bowl = 1.0 - smoothstep(0.2, 1.0, rr);
         halo = 1.0 - smoothstep(0.0, 0.7, rr);
         core = smoothstep(0.88, 1.03, rr) * (1.0 - smoothstep(1.03, 1.32, rr));
-        float sink = (0.3 + 0.22 * severity) * radius;
+        float sink = (0.36 + 0.28 * severity) * radius;
         float fold = 0.0;
-        if (r > 0.6)
+        if (r > 0.56)
         {
             // Seven slots round the dent's middle (in the wound's frame, so
             // seams match); a fold in most, each its own length, bending a
@@ -300,22 +310,22 @@ float woundSurfaceHeight(int i, int kind, float along, float len, float x, float
                 + 0.3 * (woundNoise(vec3(cx, cy, depth) * (1.5 / radius) + woundInfo[i].y * 40.0) - 0.5);
             float slot = floor(turns);
             float pick = woundHash(vec3(slot + 17.0, woundInfo[i].y * 97.0, 5.0));
-            float inner = 0.7 + 0.15 * pick;
-            float outer = 1.1 + 0.2 * fract(pick * 7.13);
-            float creaseOn = step(0.3, pick) * smoothstep(inner, inner + 0.1, r)
+            float inner = 0.66 + 0.15 * pick;
+            float outer = 1.12 + 0.2 * fract(pick * 7.13);
+            float creaseOn = step(0.26, pick) * smoothstep(inner, inner + 0.1, r)
                 * (1.0 - smoothstep(outer - 0.12, outer, r));
-            float creaseHalf = (0.05 + 0.04 * severity) * radius * sqrt(creaseOn);
+            float creaseHalf = (0.055 + 0.045 * severity) * radius * sqrt(creaseOn);
             if (creaseHalf > 0.0)
             {
                 float arc = abs(fract(turns) - 0.5) * (6.28318531 / 7.0) * length(vec2(cx, cy));
                 line = vec2(arc - creaseHalf, creaseHalf);
                 // The fold's relief fades where a pixel covers it.
                 float fine = clamp(creaseHalf / max(1.5 * woundFootprint, 0.00001), 0.0, 1.0);
-                fold = (0.05 + 0.04 * severity) * radius * fine * creaseOn
+                fold = (0.06 + 0.05 * severity) * radius * fine * creaseOn
                     * (1.0 - smoothstep(0.0, 1.8 * creaseHalf, arc));
             }
         }
-        return -sink * bowl + 0.1 * sink * core - fold;
+        return -sink * bowl + 0.13 * sink * core - fold;
     }
     if (stroke == 1 || stroke == 3)
     {
@@ -336,8 +346,8 @@ float woundSurfaceHeight(int i, int kind, float along, float len, float x, float
                             : (woundNoise(q * 4.0) - 0.5) * 0.15;
         core = stroke == 3 ? 1.0 - smoothstep(0.1, 0.28, r + ragged) : 0.0;
         float rim = smoothstep(0.85, 1.0, r) * (1.0 - smoothstep(1.0, 1.35, r));
-        float sink = soft ? (stroke == 3 ? 0.2 : 0.05 + 0.05 * severity) * radius
-                          : (stroke == 3 ? 0.28 : 0.14 + 0.16 * severity) * radius;
+        float sink = soft ? (stroke == 3 ? 0.22 : 0.08 + 0.07 * severity) * radius
+                          : (stroke == 3 ? 0.28 : 0.16 + 0.18 * severity) * radius;
         return -sink * dish * dish + (soft ? 0.0 : 0.12 * sink * rim) - (soft ? 0.25 * radius * core : 0.0);
     }
     // An edge's scratch: a slab like a cut's, so it follows a curved plate.
@@ -451,19 +461,29 @@ float woundHeight(int i, vec3 p, out float across, out float reach, out float co
     float through = length(vec3(x, beyond, depth));
     if (kind == 1)
     {
-        // Bruise: blood under unbroken skin, a soft mottled blotch round the
-        // struck point fading to nothing, slightly swollen (WOUNDFX-01
-        // section 1). No depth slab: the far side is farther than the radius.
+        // Bruise / blunt trauma: swollen subdermal hematoma with uneven mottled
+        // spread; heavy blows also dimple the swollen center and graze/split
+        // the top layer of skin (stored in line.x = graze mask, line.y = capillary
+        // speckle) without ever turning the surface flat black or cartoon purple.
         float r = through / max(halfGape, 0.05);
         if (r > 1.5)
             return 0.0;
         reach = 1.0;
-        float mottle = (woundNoise(q * 0.8) - 0.5) * 0.45 + (woundNoise(q * 2.3) - 0.5) * 0.2;
+        float mottle = (woundNoise(q * 0.85) - 0.5) * 0.48 + (woundNoise(q * 2.4) - 0.5) * 0.24;
+        float fine = woundNoise(q * 6.5 + 3.1);
         across = r + 0.5 * mottle;
-        core = 1.0 - smoothstep(0.0, 0.7, r);
-        halo = (1.0 - smoothstep(0.3, 1.0, across)) * (0.7 + 0.3 * woundNoise(q * 1.4 + 7.0));
+        core = (1.0 - smoothstep(0.0, 0.68, across)) * (0.72 + 0.28 * fine);
+        halo = (1.0 - smoothstep(0.22, 1.15, across)) * (0.65 + 0.35 * woundNoise(q * 1.6 + 7.0));
+        // Localized split-skin / scraped abrasion inside severe blunt impacts.
+        float grazeNoise = woundNoise(q * 4.2 + 11.7) * 0.65 + woundNoise(q * 10.5 + 1.9) * 0.35;
+        float graze = smoothstep(0.50, 0.92, severity) * (1.0 - smoothstep(0.08, 0.56, r + 0.32 * mottle))
+            * smoothstep(0.38, 0.72, grazeNoise);
+        line = vec2(graze, fine);
         float swell = max(1.0 - r * r, 0.0);
-        return (0.03 + 0.06 * severity) * halfGape * swell * swell;
+        float crater = smoothstep(0.45, 0.95, severity) * max(1.0 - (r / 0.48) * (r / 0.48), 0.0);
+        return (0.045 + 0.095 * severity) * halfGape * swell * swell
+            - 0.03 * severity * halfGape * crater * crater
+            - 0.025 * halfGape * graze;
     }
     reach = 1.0 - smoothstep(0.7 * woundAxis[i].w, woundAxis[i].w, abs(depth));
     if (reach <= 0.0)
@@ -649,12 +669,31 @@ vec2 screenCoords = gl_FragCoord.xy / screenRes;
         float centre = 1.0 - clamp(length(screenCoords - 0.5) * 2.0, 0.0, 1.0);
         float solid = nearDissolve.y * (1.0 + nearDissolve.z * centre);
         float keep = smoothstep(nearDissolve.x, solid, length(passViewPos));
-        // 4x4 ordered dither: a screen-door fade with no sorting.
-        vec2 cell = floor(gl_FragCoord.xy);
-        vec2 half_ = floor(cell * 0.5);
-        float b2 = fract(dot(cell, vec2(0.5, cell.y * 0.75)));
-        float b4 = fract(dot(half_, vec2(0.5, half_.y * 0.75))) * 0.25 + b2;
-        if (b4 + 0.5 / 16.0 > keep)
+        if (armFade.y > 0.0)
+        {
+            // Measured on the arm's bone line, not on the surface: the near and
+            // the far side of one spot fade alike. By their own distances the far
+            // side was the more solid one and showed through with a hard edge.
+            vec3 fore = armFadeElbow - armFadeWrist;
+            vec3 upper = armFadeShoulder - armFadeElbow;
+            // The line goes on 7 units past the wrist, through the fist.
+            float a = clamp(dot(passViewPos - armFadeWrist, fore) / max(dot(fore, fore), 0.01),
+                -7.0 / max(length(fore), 0.1), 1.0);
+            float b = clamp(dot(passViewPos - armFadeElbow, upper) / max(dot(upper, upper), 0.01), 0.0, 1.0);
+            vec3 onFore = armFadeWrist + fore * a;
+            vec3 onUpper = armFadeElbow + upper * b;
+            bool isFore = distance(passViewPos, onFore) < distance(passViewPos, onUpper);
+            float eye = length(isFore ? onFore : onUpper);
+            float along = isFore ? length(fore) * a : length(fore) + length(upper) * b;
+            // The hand's near fade is given for its surface; the line lies
+            // about 3 units deeper, and a fist is one shape: fade it as one.
+            keep = mix(smoothstep(armFade.z + 2.0, armFade.w + 5.0, eye), smoothstep(nearDissolve.x, solid, eye),
+                smoothstep(armFade.x, armFade.y, along));
+        }
+        // A screen-door fade with no sorting. Gradient noise, not a 4x4 grid:
+        // the grid had 16 visible steps.
+        float noise = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+        if (noise >= keep)
             discard;
     }
 
@@ -715,6 +754,7 @@ vec2 screenCoords = gl_FragCoord.xy / screenRes;
     float woundWet = 0.0;
     float woundShine = 0.0; // FX3: bare metal in a scratch
     float woundMatte = 0.0; // FX3: a cut or scuff in leather: no highlight
+    if (woundCount > 0)
     {
         vec3 bindDx = dFdx(woundBindPos);
         vec3 bindDy = dFdy(woundBindPos);
@@ -724,10 +764,12 @@ vec2 screenCoords = gl_FragCoord.xy / screenRes;
         woundFootprint = footprint;
         vec2 slope = vec2(0.0);
         vec3 albedo = gl_FragData[0].xyz;
-        for (int i = 0; i < WOUND_MAX; ++i)
+        // Uniform-bounded loop so GLSL drivers (notably AMD LLVM) never
+        // statically unroll 24 iterations and stall for >1s on shader compile.
+        // GLSL 120 compatibility: avoid min(int, int) overload.
+        int woundLimit = woundCount < WOUND_MAX ? woundCount : WOUND_MAX;
+        for (int i = 0; i < woundLimit; ++i)
         {
-            if (i >= woundCount)
-                break;
             int kind = woundKind(i);
 #if @woundVolumes >= 2
             if (kind == 7)
@@ -790,18 +832,44 @@ vec2 screenCoords = gl_FragCoord.xy / screenRes;
                 }
             }
 #endif
-            float across, reach, core, halo;
-            float acrossX, reachX, coreX, haloX, acrossY, reachY, coreY, haloY;
-            vec2 line, lineX, lineY;
-            float height = woundHeight(i, woundBindPos, across, reach, core, halo, line);
+            // Single woundHeight() call site with dynamic 1-or-3 sample loop
+            // prevents 3x inlining blowup (~1.3s driver compile freeze on AMD)
+            // while computing pixel-identical finite-difference relief slopes.
+            float across = 100.0, reach = 0.0, core = 0.0, halo = 0.0;
+            vec2 line = vec2(0.0);
+            float height = 0.0;
+            float halfGape = woundStart[i].w;
+            float relief = 0.0;
+            int sampleCount = 1;
+            for (int s = 0; s < sampleCount; ++s)
+            {
+                vec3 samplePos = woundBindPos + (s == 1 ? bindDx : (s == 2 ? bindDy : vec3(0.0)));
+                float sAcross, sReach, sCore, sHalo;
+                vec2 sLine;
+                float h = woundHeight(i, samplePos, sAcross, sReach, sCore, sHalo, sLine);
+                if (s == 0)
+                {
+                    height = h;
+                    across = sAcross;
+                    reach = sReach;
+                    core = sCore;
+                    halo = sHalo;
+                    line = sLine;
+                    if (reach <= 0.0 || (kind != 6 && across > (kind == 4 ? 2.8 : 2.0) && halo <= 0.0))
+                        break;
+                    // Relief fades where one pixel covers the gape (an armour dent:
+                    // the dent): no shimmer far off.
+                    relief = clamp(woundReliefScale(i, kind, halfGape) / max(3.0 * footprint, 0.00001), 0.0, 1.0);
+                    if (relief > 0.001)
+                        sampleCount = 3;
+                }
+                else if (s == 1)
+                    slope.x += relief * (h - height);
+                else
+                    slope.y += relief * (h - height);
+            }
             if (reach <= 0.0 || (kind != 6 && across > (kind == 4 ? 2.8 : 2.0) && halo <= 0.0))
                 continue;
-            float halfGape = woundStart[i].w;
-            // Relief fades where one pixel covers the gape (an armour dent:
-            // the dent): no shimmer far off.
-            float relief = clamp(woundReliefScale(i, kind, halfGape) / max(3.0 * footprint, 0.00001), 0.0, 1.0);
-            slope += relief * vec2(woundHeight(i, woundBindPos + bindDx, acrossX, reachX, coreX, haloX, lineX) - height,
-                woundHeight(i, woundBindPos + bindDy, acrossY, reachY, coreY, haloY, lineY) - height);
             float severity = woundEnd[i].w;
             float age = max(osg_SimulationTime - woundInfo[i].x, 0.0);
             if (kind == 5)
@@ -848,12 +916,13 @@ vec2 screenCoords = gl_FragCoord.xy / screenRes;
                     vec3 scuffed = mix(albedo, vec3(lum), 0.45) * 1.12 + vec3(0.015);
                     if (stroke == 1 || stroke == 3)
                     {
-                        albedo *= 1.0 - (0.22 + 0.18 * severity) * halo;
-                        float ring = (1.0 - smoothstep(0.55, 1.05, across)) * (1.0 - halo);
-                        albedo = mix(albedo, scuffed, 0.35 * ring);
+                        float darken = clamp((0.28 + 0.22 * severity) * halo, 0.0, 0.56);
+                        albedo *= 1.0 - darken;
+                        float ring = (1.0 - smoothstep(0.50, 1.08, across)) * (1.0 - halo);
+                        albedo = mix(albedo, scuffed, 0.45 * ring);
                         float fibre = smoothstep(0.2, 0.4, core) * (1.0 - smoothstep(0.75, 1.0, core));
-                        albedo = mix(albedo, scuffed, 0.3 * fibre);
-                        albedo = mix(albedo, albedo * 0.18, 0.9 * smoothstep(0.75, 1.0, core));
+                        albedo = mix(albedo, scuffed, 0.35 * fibre);
+                        albedo = mix(albedo, albedo * 0.22, 0.88 * smoothstep(0.75, 1.0, core));
                         woundMatte = max(woundMatte, max(halo, core));
                         continue;
                     }
@@ -883,13 +952,14 @@ vec2 screenCoords = gl_FragCoord.xy / screenRes;
                     // the light, tightened by the shine); the dish a little
                     // darker, deep shade in its bottom, a slightly bright
                     // lip, dark creases round its edge.
-                    float bowl = 1.0 - smoothstep(0.75, 1.02, across);
-                    albedo *= 1.0 - (0.15 + 0.12 * woundBold) * bowl;
-                    albedo *= 1.0 - (0.45 + 0.18 * woundBold + (0.25 + 0.05 * woundBold) * severity) * halo;
-                    albedo = mix(albedo, metal, 0.3 * core);
+                    float bowl = 1.0 - smoothstep(0.72, 1.03, across);
+                    float dishShade = (1.0 - (0.18 + 0.12 * woundBold) * bowl)
+                        * (1.0 - clamp((0.46 + 0.18 * woundBold + (0.24 + 0.06 * woundBold) * severity) * halo, 0.0, 0.66));
+                    albedo *= max(dishShade, 0.34);
+                    albedo = mix(albedo, metal, 0.42 * core);
                     if (line.y > 0.0)
-                        albedo *= 1.0 - 0.6 * woundLine(line, footprint);
-                    woundShine = max(woundShine, max(0.55 * bowl * (1.0 - halo), 0.4 * core));
+                        albedo *= 1.0 - 0.68 * woundLine(line, footprint);
+                    woundShine = max(woundShine, max(0.62 * bowl * (1.0 - halo), 0.48 * core));
                     continue;
                 }
                 if (stroke == 1 || stroke == 3)
@@ -969,14 +1039,36 @@ vec2 screenCoords = gl_FragCoord.xy / screenRes;
 #endif
             if (kind == 1)
             {
-                // Bruise colour by age (WOUNDFX-01 section 1): red when fresh,
-                // purple within minutes (brown, green and yellow over days are
-                // FX5). A multiply over the skin colour, so dark skin, scales
-                // and fur show less of it; the middle darkest.
-                float purple = smoothstep(15.0, 180.0, age);
-                vec3 tint = mix(vec3(0.90, 0.52, 0.50), vec3(0.60, 0.42, 0.64), purple);
-                tint *= 1.0 - 0.18 * core * severity;
-                albedo *= mix(vec3(1.0), tint, halo * (0.4 + 0.45 * severity));
+                // Layered blunt trauma (hematoma + optional split-skin abrasion):
+                // fresh blows flush angry crimson-red with a deep maroon center,
+                // settling over minutes into dusky burgundy/plum-brown with a
+                // faint warm ochre rim. Multiplicative tint with a safe minimum
+                // luminance floor so stacked blows stay gritty and natural and
+                // never crush skin textures into flat black or neon purple.
+                float aged = smoothstep(18.0, 180.0, age);
+                float bruiseWeight = clamp(halo * (0.58 + 0.38 * severity), 0.0, 0.90);
+                float coreWeight = clamp(core * (0.52 + 0.48 * severity), 0.0, 0.88);
+                vec3 outerTint = mix(vec3(0.86, 0.42, 0.38), vec3(0.66, 0.44, 0.48), aged);
+                vec3 innerTint = mix(vec3(0.56, 0.19, 0.21), vec3(0.46, 0.24, 0.31), aged);
+                vec3 tint = mix(outerTint, innerTint, coreWeight);
+                // Subtle petechial/capillary grain breaks up uniform tinting.
+                float speckle = 0.88 + 0.24 * line.y;
+                tint = clamp(tint * speckle, vec3(0.38, 0.17, 0.18), vec3(1.0));
+                // Faint warm sallow outer ring on older contusions.
+                float rim = smoothstep(0.55, 0.95, across) * (1.0 - smoothstep(0.95, 1.25, across)) * aged;
+                tint = mix(tint, vec3(0.88, 0.78, 0.56), 0.28 * rim);
+                vec3 bruised = albedo * mix(vec3(1.0), tint, bruiseWeight);
+                // Preserve skin texture detail even under multiple stacked blows.
+                albedo = max(bruised, albedo * 0.36 + vec3(0.018, 0.007, 0.008));
+                // Heavy blunt strikes graze/split the skin over the swollen core.
+                float graze = clamp(line.x, 0.0, 1.0);
+                if (graze > 0.01)
+                {
+                    float fresh = exp(-age / 160.0);
+                    vec3 rawScrape = mix(vec3(0.24, 0.05, 0.045), vec3(0.40, 0.048, 0.042), fresh);
+                    albedo = mix(albedo, rawScrape, 0.68 * graze);
+                    woundWet = max(woundWet, 0.45 * graze * (0.35 + 0.65 * fresh));
+                }
                 continue;
             }
             float soft = clamp(footprint / max(halfGape, 0.015), 0.06, 0.5);
@@ -1120,6 +1212,14 @@ vec2 screenCoords = gl_FragCoord.xy / screenRes;
     // damage. A muted stain reads as injury instead of solid red paint.
     float injuryBlend = 0.35 * clamp(anatomicalDamageTint, 0.0, 1.0);
     gl_FragData[0].rgb = mix(gl_FragData[0].rgb, vec3(0.65, 0.08, 0.06), injuryBlend);
+    // The whole hand takes the spell's colour and glows by itself, in the
+    // dark too; the surface's own shading still shows through it.
+    if (spellHandTint.a > 0.0)
+    {
+        float shade = dot(gl_FragData[0].rgb, vec3(0.299, 0.587, 0.114));
+        vec3 glow = spellHandTint.rgb * (0.65 + 0.9 * shade);
+        gl_FragData[0].rgb = mix(gl_FragData[0].rgb, glow, clamp(spellHandTint.a, 0.0, 1.0));
+    }
     gl_FragData[0] = applyFogAtPos(gl_FragData[0], passViewPos, near, far);
 
 #if !defined(FORCE_OPAQUE) && @softParticles

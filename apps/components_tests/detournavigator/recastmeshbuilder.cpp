@@ -719,4 +719,43 @@ namespace
         expected.mMinY = 1;
         EXPECT_EQ(recastMesh->getHeightfields(), std::vector<Heightfield>({ expected }));
     }
+
+    TEST_F(DetourNavigatorRecastMeshBuilderTest, add_multi_subshape_compound_with_nonzero_com_preserves_positions)
+    {
+        // Multi-subshape StaticCompoundShape shifts each sub-shape's mPositionCOM by
+        // -compound.GetCenterOfMass(). RecastMeshBuilder must add GetCenterOfMass()
+        // back when descending into sub-shapes so triangles stay at world coordinates.
+        JPH::BoxShape boxA(JPH::Vec3(1.0f, 1.0f, 1.0f));
+        boxA.SetEmbedded();
+        JPH::BoxShape boxB(JPH::Vec3(1.0f, 1.0f, 1.0f));
+        boxB.SetEmbedded();
+
+        JPH::StaticCompoundShapeSettings compoundSettings;
+        compoundSettings.SetEmbedded();
+        compoundSettings.AddShape(JPH::Vec3(10.0f, 20.0f, 0.0f), JPH::Quat::sIdentity(), &boxA);
+        compoundSettings.AddShape(JPH::Vec3(14.0f, 20.0f, 0.0f), JPH::Quat::sIdentity(), &boxB);
+        const auto shape = compoundSettings.Create().Get();
+        ASSERT_EQ(shape->GetType(), JPH::EShapeType::Compound);
+        ASSERT_GT(shape->GetCenterOfMass().Length(), 1.0f);
+
+        mBounds.mMin = osg::Vec2f(0.0f, 0.0f);
+        mBounds.mMax = osg::Vec2f(40.0f, 40.0f);
+        RecastMeshBuilder builder(mBounds);
+        builder.addObject(*shape, osg::Matrixd::identity(), AreaType_ground, mSource, mObjectTransform);
+        const auto recastMesh = std::move(builder).create(mVersion);
+        const auto& verts = recastMesh->getMesh().getVertices();
+        ASSERT_FALSE(verts.empty());
+        float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+        for (std::size_t i = 0; i + 2 < verts.size(); i += 3)
+        {
+            minX = std::min(minX, verts[i]);
+            maxX = std::max(maxX, verts[i]);
+            minY = std::min(minY, verts[i + 1]);
+            maxY = std::max(maxY, verts[i + 1]);
+        }
+        EXPECT_NEAR(minX, 9.0f, 1e-3f);
+        EXPECT_NEAR(maxX, 15.0f, 1e-3f);
+        EXPECT_NEAR(minY, 19.0f, 1e-3f);
+        EXPECT_NEAR(maxY, 21.0f, 1e-3f);
+    }
 }

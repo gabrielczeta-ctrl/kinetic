@@ -61,6 +61,15 @@ namespace RagdollCore
         float mEdgeDistance = -1.0f; // ahead along the travel, -1 = no edge in the fan
     };
 
+    enum class SlopeSource : unsigned char
+    {
+        None = 0,
+        Foot,
+        Body,
+    };
+
+    const char* slopeSourceName(SlopeSource source);
+
     struct Situation
     {
         std::array<FootReading, 2> mFeet;
@@ -76,6 +85,7 @@ namespace RagdollCore
         float mGroundHeight = 0.0f;
         float mBodyAboveGround = 0.0f;
         float mSlopeDegrees = 0.0f; // under the body (the steeper foot when both stand)
+        SlopeSource mSlopeSource = SlopeSource::None;
         JPH::Vec3 mDownhill = JPH::Vec3::sZero();
         // An edge ahead of the body along its travel (or facing).
         bool mEdgeAhead = false;

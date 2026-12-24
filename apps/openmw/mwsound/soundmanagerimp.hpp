@@ -248,6 +248,8 @@ namespace MWSound
 
         void stopSound(Sound* sound) override;
         ///< Stop the given sound from playing
+
+        void setSoundLowpass(Sound* sound, float gain, float gainHF) override;
         /// @note no-op if \a sound is null
 
         void stopSound3D(const MWWorld::ConstPtr& reference, const ESM::RefId& soundId) override;

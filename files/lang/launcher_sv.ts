@@ -465,6 +465,49 @@ de ordinarie fonterna i Morrowind. Bocka denna ruta om du ändå föredrar ordin
     </message>
 </context>
 <context>
+    <name>Launcher::KineticPage</name>
+    <message>
+        <source>Physical combat and locomotion for Morrowind. A modified OpenMW: not an official OpenMW release.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Duel Arena</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Try the combat straight away: pick fighters, weapons and stages from the F8 menu. Your saves are not touched.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Start the Duel Arena</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Files and Links</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Read Me</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Game Log</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Saves Folder</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Project Page</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>KINETIC&apos;s own options are in the game: Options &gt; Scripts &gt; KINETIC.</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>Launcher::MainDialog</name>
     <message>
         <source>Close</source>
@@ -569,6 +612,26 @@ de ordinarie fonterna i Morrowind. Bocka denna ruta om du ändå föredrar ordin
     <message>
         <source>&lt;br&gt;&lt;b&gt;Could not create directory %0&lt;/b&gt;&lt;br&gt;&lt;br&gt;%1&lt;br&gt;</source>
         <translation>&lt;br&gt;&lt;b&gt;Kunde inte skapa katalog %0&lt;/b&gt;&lt;br&gt;&lt;br&gt;%1&lt;br&gt;</translation>
+    </message>
+    <message>
+        <source>KINETIC Launcher</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Launch KINETIC</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The Duel Arena, this version and its files</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Error starting the Duel Arena</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>&lt;br&gt;&lt;b&gt;Could not start %1&lt;/b&gt;&lt;br&gt;</source>
+        <translation type="unfinished"></translation>
     </message>
 </context>
 <context>

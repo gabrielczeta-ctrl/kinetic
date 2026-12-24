@@ -301,12 +301,34 @@ namespace RagdollCore
         // Each arm's own axis: the shared aim turned by the fall's spread
         // about world up, then bent toward what its probe found.
         const float variation = std::clamp(s.mVariation, 0.0f, 1.0f);
+        // Euphoria-style airborne flail / protective curl while flying high
+        // off the ground (e.g. blasted by magic or thrown off a ledge),
+        // smoothly yielding back to ground-brace reach as the floor nears.
+        const float airHeight = input.mHasHead ? std::max(0.0f, input.mHead.mZ - input.mFloorHeight) : 0.0f;
+        const float airFlail = (variation > 0.0f && input.mFallen && mPhase == FallPhase::Bracing && !input.mBodyContact)
+            ? std::clamp((airHeight - 75.0f) / 70.0f, 0.0f, 1.0f)
+            : 0.0f;
         for (std::size_t side = 0; side < 2; ++side)
         {
             const FallVec3 a = command.mArmDirection;
             const float angle = 0.15f * variation * mReachSpread[side];
             const float c = std::cos(angle), sn = std::sin(angle);
             FallVec3 axis{ a.mX * c - a.mY * sn, a.mX * sn + a.mY * c, a.mZ };
+            if (airFlail > 0.01f)
+            {
+                const float phase = mTime * 10.5f + (side == 0 ? 0.0f : 3.14159265f);
+                const float sideSign = side == 0 ? -1.0f : 1.0f;
+                const FallVec3 windmill = unit({
+                    axis.mX + sideSign * 0.55f * std::cos(phase),
+                    axis.mY + 0.55f * std::sin(phase),
+                    axis.mZ + 0.65f + 0.55f * std::sin(phase)
+                }, axis);
+                axis = unit({
+                    axis.mX * (1.0f - airFlail) + windmill.mX * airFlail,
+                    axis.mY * (1.0f - airFlail) + windmill.mY * airFlail,
+                    axis.mZ * (1.0f - airFlail) + windmill.mZ * airFlail
+                }, axis);
+            }
             const FallArmInput& arm = input.mArms[side];
             if (arm.mHasProbe && s.mProbeAim > 0.0f)
             {
@@ -329,11 +351,12 @@ namespace RagdollCore
         const float poseWeight = armWeight;
         const float bendSpread = 0.25f * variation * poseWeight;
         const bool backward = command.mKind == FallKind::Backward;
-        command.mHeadPitch = head * poseWeight + mBendSpread[3] * bendSpread;
-        command.mSpineCurl = spine * poseWeight + mBendSpread[0] * bendSpread;
+        const float airCurl = airFlail * 0.35f;
+        command.mHeadPitch = head * poseWeight + mBendSpread[3] * bendSpread + airCurl * 0.6f;
+        command.mSpineCurl = spine * poseWeight + mBendSpread[0] * bendSpread + airCurl;
         command.mKneeBend = (backward ? s.mKneeBendBackward : s.mKneeBend) * poseWeight
-            + std::abs(mBendSpread[2]) * bendSpread;
-        command.mHipBend = (backward ? s.mHipBendBackward : s.mHipBend) * poseWeight + mBendSpread[1] * bendSpread;
+            + std::abs(mBendSpread[2]) * bendSpread + airFlail * (0.35f + 0.25f * std::sin(mTime * 8.0f));
+        command.mHipBend = (backward ? s.mHipBendBackward : s.mHipBend) * poseWeight + mBendSpread[1] * bendSpread + airCurl * 1.1f;
         // A hand down: the head turns further from the ground over 0.15 s.
         const float touched = std::max(mArmTouchTime[0], mArmTouchTime[1]);
         if (s.mContactTuck > 0.0f && touched >= 0.0f && head != 0.0f)

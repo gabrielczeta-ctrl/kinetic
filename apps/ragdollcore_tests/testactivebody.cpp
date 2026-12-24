@@ -22,6 +22,24 @@ namespace
         return input;
     }
 
+    TEST(RagdollCoreActiveBody, pelvisHoldIsOffByDefault)
+    {
+        EXPECT_EQ(parsePelvisHold(nullptr), 0.0f);
+        EXPECT_EQ(parsePelvisHold("x"), 0.0f);
+        EXPECT_EQ(parsePelvisHold("-2"), 0.0f);
+        EXPECT_EQ(pelvisHoldScale(0.0f, 0.3f), 1.0f);
+    }
+
+    TEST(RagdollCoreActiveBody, pelvisHoldGivesBackTheDeficit)
+    {
+        const float k = parsePelvisHold("2");
+        EXPECT_EQ(k, 2.0f);
+        EXPECT_EQ(pelvisHoldScale(k, 1.0f), 1.0f); // strength back: no raise
+        EXPECT_NEAR(pelvisHoldScale(k, 0.5f), 2.0f, 1e-6f);
+        EXPECT_EQ(pelvisHoldScale(k, 0.0f), 3.0f); // times a zero cap: still nothing at a fall
+        EXPECT_EQ(pelvisHoldScale(k, 1.5f), 1.0f);
+    }
+
     TEST(RagdollCoreActiveBody, holdsUpperWeightExternallyWithoutRouting)
     {
         ActiveBodySettings settings;
@@ -141,6 +159,30 @@ namespace
         EXPECT_NEAR(x, 0.0f, 0.1f);
     }
 
+    TEST(RagdollCoreActiveBody, rampCrestOvershootKeepsDownwardBrakingWhenNotJumping)
+    {
+        ActiveBodySettings settings;
+        settings.mGroundRouting = 1.0f;
+        ActiveBodyInput input = standingBody();
+        // Feet briefly lost contact at a ramp crest while pelvis sits above
+        // target with leftover upward spring velocity (not a jump).
+        input.mParts[2].mGrounded = input.mParts[3].mGrounded = false;
+        input.mRootPosition = JPH::Vec3(0.0f, 0.0f, 20.0f);
+        input.mTargetPosition = JPH::Vec3::sZero();
+        input.mParts[0].mVelocity = JPH::Vec3(0.0f, 0.0f, 300.0f);
+        input.mParts[1].mVelocity = JPH::Vec3(0.0f, 0.0f, 300.0f);
+        input.mJumping = false;
+        const ActiveBodyOutput rampOut = computeActiveBodyWrench(settings, input);
+        ASSERT_TRUE(rampOut.mValid);
+        EXPECT_LT(rampOut.mNetForce.GetZ(), -1000.0f);
+
+        // During an actual jump, do not pull the jumping body back down.
+        input.mJumping = true;
+        const ActiveBodyOutput jumpOut = computeActiveBodyWrench(settings, input);
+        ASSERT_TRUE(jumpOut.mValid);
+        EXPECT_NEAR(jumpOut.mNetForce.GetZ(), 0.0f, 1.0f);
+    }
+
     TEST(RagdollCoreActiveBody, loadsSettingsFileAndReportsBadKeys)
     {
         const char* path = "activebody-test.cfg";
@@ -154,5 +196,41 @@ namespace
         EXPECT_FLOAT_EQ(settings.mGroundRouting, 0.75f);
         EXPECT_FLOAT_EQ(settings.mTiltCap, 12.0f);
         ASSERT_EQ(problems.size(), 1u);
+    }
+
+    // COMBAT_GROUNDING (guard-movement fix, cause 4; 11-25 review: guards in
+    // the leap pose over kerbs, PLAY_METRICS air=0.18).
+    TEST(CombatGroundingTest, ParsesAndUnsetIsAsBefore)
+    {
+        const CombatGroundingSettings off = parseCombatGrounding(nullptr);
+        EXPECT_FALSE(off.mOn);
+        const CombatGroundingSettings on = parseCombatGrounding("1,0.3,-200,24");
+        EXPECT_TRUE(on.mOn);
+        EXPECT_FLOAT_EQ(on.mLedgeTime, 0.3f);
+        EXPECT_FLOAT_EQ(on.mLedgeSpeed, -200.0f);
+        EXPECT_FLOAT_EQ(on.mReach, 24.0f);
+        EXPECT_FALSE(parseCombatGrounding("0,0.3,-200,24").mOn);
+    }
+
+    TEST(CombatGroundingTest, AKerbIsNoLedgeJumpForAFighter)
+    {
+        const CombatGroundingSettings on = parseCombatGrounding("1,0.3,-200,24");
+        // As before (not fighting, or the switch off): 0.15 s and -100 u/s.
+        EXPECT_TRUE(ledgeDropCounts(0.16f, -120.0f, 0.15f, false, on));
+        EXPECT_TRUE(ledgeDropCounts(0.16f, -120.0f, 0.15f, true, CombatGroundingSettings{}));
+        EXPECT_FALSE(ledgeDropCounts(0.10f, -120.0f, 0.15f, false, on));
+        // A fighter: a kerb's short, slow drop no longer counts; a real one does.
+        EXPECT_FALSE(ledgeDropCounts(0.16f, -120.0f, 0.15f, true, on));
+        EXPECT_FALSE(ledgeDropCounts(0.35f, -150.0f, 0.15f, true, on));
+        EXPECT_TRUE(ledgeDropCounts(0.35f, -260.0f, 0.15f, true, on));
+    }
+
+    TEST(CombatGroundingTest, TheLeapPoseGrowsWithTheFall)
+    {
+        const CombatGroundingSettings on = parseCombatGrounding("1,0.3,-200,24");
+        EXPECT_FLOAT_EQ(ledgeDropPoseScale(0.3f, on), 0.0f);
+        EXPECT_FLOAT_EQ(ledgeDropPoseScale(0.45f, on), 0.5f);
+        EXPECT_FLOAT_EQ(ledgeDropPoseScale(0.9f, on), 1.0f);
+        EXPECT_FLOAT_EQ(ledgeDropPoseScale(0.1f, CombatGroundingSettings{}), 1.0f);
     }
 }

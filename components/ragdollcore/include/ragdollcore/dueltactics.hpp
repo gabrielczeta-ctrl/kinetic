@@ -2,6 +2,7 @@
 #define OPENMW_RAGDOLLCORE_DUELTACTICS_H
 
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace RagdollCore
@@ -31,8 +32,10 @@ namespace RagdollCore
         float mSinceFast = 1.0e9f; // seconds since that was fast
         float mSinceBounce = 1.0e9f; // seconds since its weapon bounced or clashed
         bool mOffBalance = false; // stumbling
+        bool mBalanceStepping = false; // stumbling, balance stepping, stagger posture, or negative capture margin
         bool mDown = false; // falling, fallen, getting up
         bool mGettingBearings = false; // the bearings window after a blow is running
+        bool mStaggerPlanActive = false; // its stagger plan is stepping its feet now
         bool mArmed = false;
         float mWeaponReach = 0.0f; // its weapon's tip distance from the hand (0 unarmed)
         bool mWheel = false; // on the attack wheel (hand control)
@@ -48,9 +51,22 @@ namespace RagdollCore
         // AI-02 item 1a (OPENMW_RAGDOLL_AI_AIM): its wheel attack's stage, 0
         // guard/idle, 1 wind-up, 2 cut, 3 recover.
         int mWheelStage = 0;
+        // Recent consecutive blows thrown in one quick flurry, and remaining pause (s).
+        int mBurstBlows = 0;
+        float mBurstCooldown = 0.0f;
         // Its weapon tip across its own facing (units, + = to its right): the
         // side a cut comes from (NPC dodges, STEPPING audit item 19).
         float mTipSide = 0.0f;
+        // K2_GETUP_REACT: per-fall get-up reaction readiness and recent blow.
+        bool mGetUpReactArmed = false;
+        bool mGetUpLateReady = false;
+        bool mGetUpBlendBack = false;
+        bool mGetUpPostStand = false;
+        bool mGetUpRolling = false;
+        bool mGetUpStrikePending = false;
+        bool mGetUpRecentBlow = false;
+        float mGetUpBlowDirX = 0.0f;
+        float mGetUpBlowDirY = 0.0f;
     };
 
     struct DuelOpponentView
@@ -99,6 +115,19 @@ namespace RagdollCore
         float mSinceParryWon = 1.0e9f; // AI-02 item 5: seconds since it won a parry
         float mOwnClosing = 0.0f; // its own speed toward the opponent, u/s (K2_AI_ARRIVE)
         bool mStaggered = false; // a blow's stagger has its weapon arm (K2_AI_STAGGER_CUT)
+        // K2_THREAT: pure skill rank (0..1; 0 = exact legacy tactics) and own
+        // balance/stepping state so skilled fighters steady before attacking.
+        float mThreatRank = 0.0f;
+        float mThreatApex = 0.0f; // level 30..50 mastery step (0..1)
+        float mWeakFactor = 0.0f; // level <= 5 or low skill factor (0..1)
+        bool mOffBalance = false;
+        int mBurstBlows = 0; // blows already thrown in the current quick run (tactics + wheel)
+        float mBurstCooldown = 0.0f; // remaining post-flurry pause (s)
+        // K2_GETUP_REACT: one ordinary strike-back decided on an attack during get-up
+        // or the post-get-up rest window; the sole exception to mGetUpRest.
+        bool mGetUpStrike = false;
+        // Backed against a drop-off or tight rim where backpedaling/rolling off is refused.
+        bool mCornered = false;
     };
 
     // Duel aggression (user 11-07, the level-matched Skaal duel: 23 attacks in
@@ -278,6 +307,12 @@ namespace RagdollCore
         bool mStamina = false;
         float mStaminaPace = 1.5f;
         float mStaminaExploit = 0.3f;
+        // Live gameplay anti-deadlock: cap how long a fighter hides in Recover
+        // when stamina stays drained (0 = unlimited for legacy tests), and let
+        // tired fighters still throw spaced patience strikes below 0.45 stamina.
+        float mMaxRecoverTime = 0.0f;
+        float mRecoverCooldownTime = 5.0f;
+        float mNoPatienceBelowFatigue = 0.45f;
         // AI-02 item 5, riposte after its own parry (OPENMW_RAGDOLL_AI_RIPOSTE
         // = "window s, chance A0, A100, wind share", start 0.6,0.3,0.9,0.5):
         // a parry won less than mRiposteWindow ago, in reach, is answered
@@ -342,11 +377,14 @@ namespace RagdollCore
         // walking back through its attack, the step-out's back cut read, and
         // the current stagger's read.
         int mPressCount = 0;
+        float mBurstCooldown = 0.0f; // >= 0.8 s pause after a 3-blow quick run
         bool mBackCut = false;
         bool mBackCutting = false;
         bool mBackCutRead = false, mBackCutOut = false;
         bool mStaggerRead = false, mStaggerCutting = false;
         float mStaggerSeen = 0.0f;
+        float mRecoverCooldown = 0.0f;
+        float mInterceptCooldown = 0.0f; // >= 2.0 s between fast-approach intercepts
         std::uint32_t mSeed = 1;
     };
 
@@ -382,10 +420,145 @@ namespace RagdollCore
     DuelTacticsOutput stepDuelTactics(DuelTacticsState& state, const DuelSelfView& self,
         const DuelOpponentView& opponent, float duration, const DuelTacticsSettings& settings = {});
 
+    // Reset duel state on duel re-entry while unconditionally preserving
+    // fighter-scoped timers such as mInterceptCooldown.
+    inline void resetDuelTacticsState(DuelTacticsState& state)
+    {
+        const float interceptCooldown = state.mInterceptCooldown;
+        state = DuelTacticsState{};
+        state.mInterceptCooldown = interceptCooldown;
+    }
+
     // K2_AI_BEARINGS: a fighter getting its bearings after a blow neither runs
     // nor bursts into a dodge, and uses at most `pace` of its movement (0 = off).
     float duelBearingsPace(); // from the registry
     void limitToBearings(DuelTacticsOutput& out, bool gettingBearings, float pace);
+    // Guard-movement fix, cause 2 (OPENMW_RAGDOLL_RXN2_HOLD_CAPSULE, see
+    // staggerplan.hpp StaggerHoldSettings): while its stagger plan runs a
+    // fighting NPC is not moved by the AI - no forward, strafe, run or dodge
+    // (it was walked on at 0.35 pace while the plan's feet stepped and the
+    // body pitched flat, 11-25 review). It may still turn to face.
+    bool staggerHoldOn(); // the switch's "on"
+    void holdForStaggerPlan(DuelTacticsOutput& out, bool planActive, bool enabled);
+
+    // R3 order 3 (user 11-25: "make it so the enemies are more consistent on
+    // which attacks they'll do so they can be parried by the player - once a
+    // hit is thrown the combos can be chained and the player will have to
+    // guess"). Until then every NPC strike drew its type (weighted by damage),
+    // its wind-up (Morrowind's attack strength, 0..1) and its line afresh, so
+    // nothing about the first blow could be learned. An exchange now opens
+    // with a strike fixed for the fighter and its weapon: the same type, the
+    // same line and the same wind-up every time. What follows inside the
+    // exchange (a press, a riposte, a back or stagger cut, any strike soon
+    // after the last) draws as before.
+    struct StrikeOpenerSettings
+    {
+        // A strike opens a new exchange when it is the fighter's first of the
+        // engagement or none of its strikes has started for this many seconds.
+        // The duel's own rhythm sets the number: step-out 0.6 s + patience
+        // 1-3.5 s + the step-in put a fresh step-in's strike 2.5 s or more
+        // after the last; a press follow-up starts within about 1.3 s.
+        // OPENMW_RAGDOLL_STRIKE_OPENER (0 = off: every strike drawn as before).
+        float mExchangeGap = 2.0f;
+        // The opener's Morrowind attack strength (the vanilla draw an NPC's
+        // physical cut waits on before it starts): fixed, so the opener comes
+        // the same time after the step-in; today's mean of the random 0..1, so
+        // the attack rate stays. OPENMW_RAGDOLL_STRIKE_OPENER_WINDUP.
+        float mOpenerWindUp = 0.5f;
+        // The opener's physical wind-up lasts at least this (s); with the
+        // 0.15 s chamber hold and half the cut, about 0.5 s from first motion
+        // to contact (research 11-25: a spear thrust showed 0.3 s).
+        // OPENMW_RAGDOLL_STRIKE_OPENER_WIND (0 = the weapon's own).
+        float mOpenerMinWind = 0.3f;
+    };
+    StrikeOpenerSettings strikeOpenerSettings(); // from the registry
+
+    enum class StrikeRole : std::uint8_t
+    {
+        Free, // the rule is off: drawn as before
+        Opener,
+        FollowUp,
+    };
+    std::string_view strikeRoleName(StrikeRole role) noexcept;
+
+    struct StrikeExchangeState
+    {
+        float mSinceStrike = -1.0f; // since this fighter's last strike started (< 0: none yet)
+        int mInExchange = 0; // strikes thrown in the current exchange
+    };
+
+    void advanceStrikeExchange(StrikeExchangeState& state, float dt) noexcept;
+
+    // At a strike's start. `reply`: the strike answers the foe (a riposte, a
+    // press, a back or stagger cut): always a follow-up.
+    StrikeRole beginStrike(StrikeExchangeState& state, bool reply, const StrikeOpenerSettings& settings) noexcept;
+
+    // Each attack type's mean damage for the weapon (0 = it cannot).
+    struct AttackWeights
+    {
+        int mSlash = 0;
+        int mChop = 0;
+        int mThrust = 0;
+    };
+
+    // The draw as it was: weighted by damage, `roll` in [0, 1].
+    std::string_view weightedAttack(const AttackWeights& weights, float roll) noexcept;
+
+    // A stable key for a fighter and the weapon it holds (FNV-1a of both
+    // ids): the same across engagements, saves and duel seeds.
+    std::uint32_t fighterKey(std::string_view fighter, std::string_view weapon) noexcept;
+
+    // The opener for a key: weighted by damage as weightedAttack, with the
+    // roll fixed by the key, so different fighters open differently and each
+    // always the same way.
+    std::string_view openerAttack(const AttackWeights& weights, std::uint32_t key) noexcept;
+
+    // R3, lead 03:36 (Research anomalies 1-2, the 18:30 fight: guard-on-guard
+    // clashes 55 a minute, 8x the 12:19 rate, and 28% of the guards' blows
+    // landing on an ally or a bystander since the crowd change). A strike with
+    // someone other than its target inside its arc waits a little, then goes
+    // down a line away from them. The crowd's spacing is not touched.
+    struct AllyArcSettings
+    {
+        float mReachScale = 1.3f; // someone within this x the attack range ...
+        float mArc = 1.75f; // ... and this far (radians) either side of the line to the target
+        float mMaxWait = 0.6f; // the longest a strike waits for them to clear (s)
+    };
+    // OPENMW_RAGDOLL_STRIKE_ALLY_ARC "reach scale, arc degrees, wait s"
+    // ("1.3,100,0.6"; 0 = off: strikes as before).
+    std::optional<AllyArcSettings> allyArcSettings();
+
+    // The nearest someone in the arc, in the striker's frame facing its target
+    // (azimuth + = to its right).
+    struct AllyInArc
+    {
+        bool mFound = false;
+        float mAzimuth = 0.0f;
+        float mDistance = 0.0f;
+    };
+
+    // `right`, `forward`: the other actor's offset from the striker along its
+    // right and toward the target (units); `targetDistance`: to the target.
+    // In the arc: its body within reach and not past the target, or
+    // (`attacking`) its own strike under way within reach of the same target,
+    // where the two blades meet (trial attacks2 CROWD-01: 10 ally clashes with
+    // the three spaced ~120 deg round the player, every ally past the target).
+    void considerAllyInArc(AllyInArc& nearest, float right, float forward, float targetDistance, float range,
+        const AllyArcSettings& settings, bool attacking = false) noexcept;
+
+    enum class AllyArcAction : std::uint8_t
+    {
+        Clear, // strike as chosen
+        Wait, // hold the strike back
+        LineAway, // strike now, down a line away from them
+    };
+    std::string_view allyArcActionName(AllyArcAction action) noexcept;
+    AllyArcAction allyArcAction(const AllyInArc& ally, float waited, const AllyArcSettings& settings) noexcept;
+
+    // The wheel line away from someone at `azimuth`: the diagonal chop that
+    // comes down on the other side (pi/4 comes down to the left, 3pi/4 to the
+    // right, as HSC_CLICK_SIDE's bend).
+    float lineAwayFrom(float azimuth) noexcept;
 }
 
 #endif

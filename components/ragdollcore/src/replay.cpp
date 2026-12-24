@@ -264,6 +264,18 @@ namespace RagdollCore
                 if (body.mShape.mRollInertiaFloor > 0.0f)
                     hash.addFloat(body.mShape.mRollInertiaFloor);
             }
+            if (body.mShape.mType == ShapeType::ConvexPieces)
+            {
+                hash.addUnsigned(static_cast<std::uint64_t>(body.mShape.mPieces.size()));
+                for (const auto& piece : body.mShape.mPieces)
+                {
+                    hash.addUnsigned(static_cast<std::uint64_t>(piece.size()));
+                    for (const JPH::Vec3& point : piece)
+                        hash.addVector(point);
+                }
+                if (body.mShape.mBoundsInertia)
+                    hash.addUnsigned(std::uint64_t{ 1 });
+            }
             hash.addFloat(body.mMassFraction);
             hash.addVector(body.mCenterOfMass);
             hash.addFloat(body.mMaterial.mFriction);

@@ -23,12 +23,21 @@ namespace RagdollCore
         Direct,
     };
 
+    // The parry window: a contact this many physics steps (60 a second) or
+    // fewer after the guard rose is a parry, and the clash table's active
+    // parry. An NPC's is 0.15 s - its timed parry rises a tuned lead before
+    // the blade (AI_PARRY). The player's is 0.2 s (user 11-24: "lets widen
+    // the window"): the guard takes 0.12 s to rise, which left 0.03 s of the
+    // 0.15 with the blade in its place.
+    inline constexpr std::uint64_t sParryWindowSteps = 9;
+    inline constexpr std::uint64_t sPlayerParryWindowSteps = 12;
+
     struct PhysicalDefenseProfile final
     {
         float mMinimumNormalSpeed = 1.0f;
         float mMaximumGlancingAlignment = 0.35f;
         float mMinimumGuardFacingAlignment = 0.5f;
-        std::uint64_t mParryWindowSteps = 9;
+        std::uint64_t mParryWindowSteps = sParryWindowSteps;
         std::uint64_t mBlockWindowSteps = 36;
         // A guard held past the block window still blocks what it covers (the
         // right-click guard is held for seconds; the window was for the NPC's
@@ -75,6 +84,28 @@ namespace RagdollCore
 
     std::string_view physicalDefenseOutcomeName(PhysicalDefenseOutcome outcome) noexcept;
     std::string_view physicalContactDispositionName(PhysicalContactDisposition disposition) noexcept;
+
+    // Continuous RMB shield steering & roll around the body: maps unit-disk
+    // mouse steer (steerRight in [-1, 1], steerUp in [-1, 1]) to a wrap-around
+    // left-hand target (in arm-length units from the left shoulder), a forearm
+    // roll pole (unit vector in actor right/forward/up frame) that angles the
+    // strapped shield face, the shield's outward normal angles, and a subtle
+    // upper-spine brace turn/roll.
+    struct ShieldSteerPose final
+    {
+        float mHandRight = 0.28f;
+        float mHandForward = 0.56f;
+        float mHandUp = 0.03f;
+        float mPoleRight = -0.226f;
+        float mPoleForward = 0.0f;
+        float mPoleUp = -0.974f;
+        float mShieldAzimuth = 0.0f;
+        float mShieldElevation = 0.0f;
+        float mSpineTwist = 0.0f;
+        float mSpineRoll = 0.0f;
+    };
+
+    ShieldSteerPose computeShieldSteerPose(float steerRight, float steerUp) noexcept;
 }
 
 #endif

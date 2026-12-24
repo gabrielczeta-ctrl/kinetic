@@ -169,6 +169,10 @@ def write_generated_config(
             f"resolution y = {720 if args.video_directory else 480}\n"
             "fullscreen = false\n"
             f"framerate limit = {args.render_fps}\n"
+            # Silent, but sounds still "play": game logic asks whether they do,
+            # so --no-sound could change what a case measures.
+            "[Sound]\n"
+            "master volume = 0\n"
             "[Game]\n"
             "smooth animation transitions = true\n"
             "[Lua]\n"

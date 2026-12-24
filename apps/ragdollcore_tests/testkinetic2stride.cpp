@@ -207,6 +207,42 @@ namespace
         EXPECT_FALSE(stepStrideLead(fast, settings, state).mLeading);
     }
 
+    // R3 Movement (11-25): the speed cap has a band, so a guard walking at the
+    // cap no longer turns the lead on and off step by step; and the way off
+    // under 15 u/s is said like the others.
+    TEST(K2Stride, TheLegsLeadStartsUnderTheBandAndHoldsToTheCap)
+    {
+        StrideLeadSettings settings;
+        settings.mLead = { 1.0f, 0.0f, 0.45f, 10.0f };
+        settings.mGrip = { 0.6f, 0.25f, 150.0f };
+        StrideLeadState state;
+        const auto at = [](float speed) {
+            StrideLeadInput input = walkingLead(speed);
+            input.mRequest = JPH::Vec3(0.0f, speed, 0.0f);
+            return input;
+        };
+        EXPECT_FALSE(stepStrideLead(at(140.0f), settings, state).mLeading);
+        EXPECT_TRUE(stepStrideLead(at(130.0f), settings, state).mLeading);
+        EXPECT_TRUE(stepStrideLead(at(148.0f), settings, state).mLeading);
+        const StrideLeadResult off = stepStrideLead(at(152.0f), settings, state);
+        EXPECT_FALSE(off.mLeading);
+        EXPECT_TRUE(off.mChanged);
+        settings.mCapBand = 0.0f;
+        EXPECT_TRUE(stepStrideLead(at(140.0f), settings, state).mLeading);
+        const StrideLeadInput stopped = at(10.0f);
+        const StrideLeadResult stop = stepStrideLead(stopped, settings, state);
+        EXPECT_FALSE(stop.mLeading);
+        EXPECT_TRUE(stop.mChanged);
+    }
+
+    TEST(K2Stride, TheVerticalGateHoldsALeadThroughABob)
+    {
+        EXPECT_TRUE(strideLeadVerticalClosed(30.0f, false, 25.0f, 0.6f));
+        EXPECT_FALSE(strideLeadVerticalClosed(30.0f, true, 25.0f, 0.6f));
+        EXPECT_TRUE(strideLeadVerticalClosed(-41.0f, true, 25.0f, 0.6f));
+        EXPECT_TRUE(strideLeadVerticalClosed(30.0f, true, 25.0f, 0.0f));
+    }
+
     StrideSpringFoot swingingFoot()
     {
         StrideSpringFoot foot;
@@ -263,6 +299,110 @@ namespace
         input.mScoped = false;
         stepStrideSwingSpring(input, velocity);
         EXPECT_FLOAT_EQ(velocity[0].Length(), 0.0f);
+    }
+
+    TEST(K2Stride, AnUnscopedSwingSpringIsImplicitlyStableOnALightFoot)
+    {
+        StrideSpringInput input;
+        input.mScoped = false;
+        input.mScopedDt = sDt;
+        input.mPelvisMass = 10.5f;
+        input.mFrequency = 6.0f;
+        input.mFeet[0] = swingingFoot();
+        input.mFeet[0].mLegMass = 12.5f;
+        input.mFeet[0].mFootMass = 1.65f;
+        input.mFeet[0].mPhase = 1.0f;
+        input.mFeet[0].mFoot = { 0.0f, input.mFeet[0].mLanding.mY - 5.0f };
+        input.mFeet[0].mFootVelocity = { 0.0f, 0.0f };
+        std::array<JPH::Vec3, 2> velocity{ JPH::Vec3::sZero(), JPH::Vec3::sZero() };
+        float y = input.mFeet[0].mFoot.mY;
+        float vy = 0.0f;
+        int signFlips = 0;
+        float prevVy = 0.0f;
+        for (int i = 0; i < 30; ++i)
+        {
+            input.mFeet[0].mFoot.mY = y;
+            input.mFeet[0].mFootVelocity.mY = vy;
+            const auto out = stepStrideSwingSpring(input, velocity);
+            ASSERT_TRUE(out[0]);
+            vy += (out[0]->mFootForce.mY / input.mFeet[0].mFootMass) * sDt;
+            y += vy * sDt;
+            if (prevVy != 0.0f && vy * prevVy < 0.0f)
+                ++signFlips;
+            prevVy = vy;
+        }
+        EXPECT_LE(signFlips, 1);
+        EXPECT_NEAR(y, input.mFeet[0].mLanding.mY, 0.5f);
+    }
+
+    TEST(K2Stride, HighSpeedSwingSpringYieldsToHipRelativeFootfall)
+    {
+        StrideSpringInput input;
+        input.mScoped = false;
+        input.mScopedDt = sDt;
+        input.mPelvisMass = 10.5f;
+        input.mFrequency = 6.0f;
+        input.mFeet[0] = swingingFoot();
+        // Hip-relative landing sits ahead of the current pelvis while liftoff
+        // is far behind; at high speed, world-space easing would drag backward.
+        input.mFeet[0].mLiftOff = { 0.0f, -180.0f };
+        input.mFeet[0].mLanding = { 0.0f, 32.0f };
+        input.mFeet[0].mFoot = { 0.0f, -20.0f };
+        input.mFeet[0].mFootVelocity = { 0.0f, 450.0f };
+        input.mFeet[0].mPhase = 0.5f;
+        std::array<JPH::Vec3, 2> velocity{ JPH::Vec3::sZero(), JPH::Vec3::sZero() };
+
+        input.mHighSpeedRelativeBlend = 0.0f;
+        const auto full = stepStrideSwingSpring(input, velocity);
+        ASSERT_TRUE(full[0]);
+        EXPECT_LT(full[0]->mFootForce.mY, 0.0f);
+
+        // Mid-blend scales proportionally (1 - blend) while preserving exact internal force balance.
+        input.mHighSpeedRelativeBlend = 0.5f;
+        const auto mid = stepStrideSwingSpring(input, velocity);
+        ASSERT_TRUE(mid[0]);
+        EXPECT_NEAR(mid[0]->mFootForce.mY, 0.5f * full[0]->mFootForce.mY, 1e-2f);
+        EXPECT_NEAR(mid[0]->mFootForce.mY + mid[0]->mPelvisForce.mY, 0.0f, 1e-3f);
+
+        // At full hip-relative blend without mHighSpeedGoal, unscoped world-space spring yields completely.
+        input.mHighSpeedRelativeBlend = 1.0f;
+        const auto highOut = stepStrideSwingSpring(input, velocity);
+        EXPECT_FALSE(highOut[0]);
+
+        // With Footfall's analytical hip-relative goal/velocity, the spring pulls
+        // forward toward the hip-relative swing goal identically at any running speed
+        // (Galilean invariant: 500 u/s and 3000 u/s produce the exact same force).
+        input.mFeet[0].mFoot = { 0.0f, -10.0f };
+        input.mFeet[0].mFootVelocity = { 0.0f, 500.0f };
+        input.mFeet[0].mHighSpeedGoal = JPH::RVec3(0.0, 15.0, 0.0);
+        input.mFeet[0].mHighSpeedGoalVelocity = JPH::Vec3(0.0f, 700.0f, 0.0f);
+        const auto hs500 = stepStrideSwingSpring(input, velocity);
+        ASSERT_TRUE(hs500[0]);
+        EXPECT_GT(hs500[0]->mFootForce.mY, 0.0f);
+        EXPECT_NEAR(hs500[0]->mFootForce.mY + hs500[0]->mPelvisForce.mY, 0.0f, 1e-3f);
+
+        input.mFeet[0].mFootVelocity = { 0.0f, 3000.0f };
+        input.mFeet[0].mHighSpeedGoalVelocity = JPH::Vec3(0.0f, 3200.0f, 0.0f);
+        const auto hs3000 = stepStrideSwingSpring(input, velocity);
+        ASSERT_TRUE(hs3000[0]);
+        EXPECT_NEAR(hs3000[0]->mFootForce.mY, hs500[0]->mFootForce.mY, 1e-2f);
+        input.mFeet[0].mHighSpeedGoal.reset();
+        input.mFeet[0].mFoot = { 0.0f, -20.0f };
+        input.mFeet[0].mFootVelocity = { 0.0f, 450.0f };
+
+        // Held catch/balance steps and scoped recoveries still keep full spring authority.
+        input.mHighSpeedRelativeBlend = 1.0f;
+        input.mFeet[0].mTargetHeld = true;
+        const auto held = stepStrideSwingSpring(input, velocity);
+        ASSERT_TRUE(held[0]);
+        EXPECT_NEAR(held[0]->mFootForce.mY, full[0]->mFootForce.mY, 1e-3f);
+
+        input.mFeet[0].mTargetHeld = false;
+        input.mScoped = true;
+        input.mFeet[0].mGoal = JPH::RVec3(0.0, 20.0, 0.0);
+        input.mFeet[0].mGoalVelocity = JPH::Vec3(0.0f, 200.0f, 0.0f);
+        const auto scoped = stepStrideSwingSpring(input, velocity);
+        EXPECT_TRUE(scoped[0]);
     }
 
     TEST(K2Stride, ABracedBodyHoldsItsPelvisAndIsPushedOverItsFeet)
@@ -327,5 +467,88 @@ namespace
         EXPECT_FLOAT_EQ(state.mStillTime, 0.0f);
         EXPECT_EQ(state.mStillSteps, 0u);
         EXPECT_FALSE(stepStrideHealth(still, { 0.0f, 4.0f }, state)) << "grace 0 is off";
+    }
+
+    // LEGS_LEAD_COMBAT (guard-movement fix, cause 3; 11-25 review: guards'
+    // lead on for 0.13 s at a time).
+    TEST(LegsLeadCombatTest, ParsesAndUnsetIsAsBefore)
+    {
+        const LegsLeadCombatSettings off = parseLegsLeadCombat(nullptr);
+        EXPECT_FALSE(off.mOn);
+        EXPECT_FLOAT_EQ(off.mStrengthFloor, 0.98f);
+        EXPECT_FLOAT_EQ(off.mVertical, 25.0f);
+        EXPECT_FLOAT_EQ(off.mSlope, 10.0f);
+        EXPECT_FALSE(parseLegsLeadCombat("0,0.6,280,60,12").mOn);
+        const LegsLeadCombatSettings on = parseLegsLeadCombat("1,0.6,280,60,12");
+        EXPECT_TRUE(on.mOn);
+        EXPECT_FLOAT_EQ(on.mStrengthFloor, 0.6f);
+        EXPECT_FLOAT_EQ(on.mSpeedCap, 280.0f);
+        EXPECT_FLOAT_EQ(on.mVertical, 60.0f);
+        EXPECT_FLOAT_EQ(on.mSlope, 12.0f);
+        EXPECT_FALSE(on.mBracing);
+        EXPECT_TRUE(parseLegsLeadCombat("1,0.6,280,60,20,1").mBracing);
+        EXPECT_EQ(parseLegsLeadCombat("1,0.6,280,60,20,1").mAfterPlan, 0.0f);
+        EXPECT_FLOAT_EQ(parseLegsLeadCombat("1,0.6,280,60,20,1,1.5").mAfterPlan, 1.5f);
+        EXPECT_FALSE(off.mBracing);
+        // Never looser than before where that would be stricter: clamps.
+        const LegsLeadCombatSettings odd = parseLegsLeadCombat("1,1.5,280,5,2");
+        EXPECT_FLOAT_EQ(odd.mStrengthFloor, 0.98f);
+        EXPECT_FLOAT_EQ(odd.mVertical, 25.0f);
+        EXPECT_FLOAT_EQ(odd.mSlope, 8.0f);
+    }
+
+    TEST(LegsLeadCombatTest, TheSpeedCapRisesOnlyWhenOnAndCapped)
+    {
+        StrideLeadSettings base;
+        base.mGrip = { 0.6f, 0.25f, 150.0f };
+        EXPECT_FLOAT_EQ(combatStrideLead(base, LegsLeadCombatSettings{}).mGrip[2], 150.0f);
+        EXPECT_FLOAT_EQ(combatStrideLead(base, parseLegsLeadCombat("1,0.6,280")).mGrip[2], 280.0f);
+        EXPECT_FLOAT_EQ(combatStrideLead(base, parseLegsLeadCombat("1,0.6,100")).mGrip[2], 150.0f);
+        base.mGrip[2] = 0.0f; // no cap at all stays none
+        EXPECT_FLOAT_EQ(combatStrideLead(base, parseLegsLeadCombat("1,0.6,280")).mGrip[2], 0.0f);
+    }
+
+    // Up to 640 u/s the swing is the actor's own; past it the spring stiffens
+    // gently toward 10 Hz / cap 4.5 (at 900+ u/s) so fast bounding strides finish
+    // cleanly without kicking the pelvis, and never softens an agile actor.
+    TEST(RagdollCoreStride, swingSpringStiffensOnlyPastSpeed200)
+    {
+        for (const float speed : { 0.0f, 397.3f, 596.0f, 640.0f })
+        {
+            const SwingSpringSettings own = runSwingSpring(5.2f, speed);
+            EXPECT_FLOAT_EQ(own.mFrequency, 5.2f) << speed;
+            EXPECT_FLOAT_EQ(own.mCapLegWeights, 3.0f) << speed;
+        }
+        EXPECT_NEAR(runSwingSpring(5.2f, 770.0f).mFrequency, 7.6f, 1e-4f);
+        EXPECT_NEAR(runSwingSpring(5.2f, 770.0f).mCapLegWeights, 3.75f, 1e-4f);
+        for (const float speed : { 900.0f, 980.0f, 3000.0f })
+        {
+            EXPECT_FLOAT_EQ(runSwingSpring(5.2f, speed).mFrequency, 10.0f) << speed;
+            EXPECT_FLOAT_EQ(runSwingSpring(5.2f, speed).mCapLegWeights, 4.5f) << speed;
+        }
+        EXPECT_FLOAT_EQ(runSwingSpring(20.0f, 980.0f).mFrequency, 20.0f);
+    }
+
+    TEST(K2Stride, SwingFootworkDoesNotHijackActiveRunningWithBackwardStageCatch)
+    {
+        StandingBody body;
+        body.mFootfall.mCommandVelocity = JPH::Vec3(0.0f, 160.0f, 0.0f);
+        body.mInput.mBodyVelocity = JPH::Vec3(0.0f, 70.0f, 0.0f);
+        body.mInput.mRequestSpeed = 160.0f;
+        body.mInput.mSwingFootwork = true;
+        body.mInput.mFeet[1].mSwinging = true;
+        body.mInput.mFeet[1].mPhase = 0.4f;
+        body.mInput.mFeet[1].mDuration = 0.3f;
+        body.mInput.mFeet[1].mTarget = JPH::RVec3(8.0, 40.0, 3.0);
+
+        StrideCatchSettings settings;
+        settings.mCatchOnHit = true;
+        settings.mStandingCatch = false;
+        settings.mLanding = false;
+        StrideCatchState state;
+        const StrideCatchResult result = stepStrideCatches(body.mInput, settings, state);
+        EXPECT_FALSE(result.mSource);
+        EXPECT_FALSE(result.mCommand);
+        EXPECT_FALSE(state.mRecovering);
     }
 }

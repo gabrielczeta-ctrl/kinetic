@@ -135,6 +135,132 @@ namespace
         EXPECT_FLOAT_EQ(out->mFootForce[1].mX, 0.0f);
     }
 
+    TEST(RagdollCoreRecoveryControl, stanceForceMinimumLoadSharePreventsContactDipStall)
+    {
+        StanceForceInput input = standingOnTwoFeet();
+        input.mRequestVelocity = { 0.0f, 300.0f };
+        input.mVelocity = { 0.0f, 0.0f };
+        input.mFriction = 0.8f;
+        input.mFootLoad = { 2000.0f, 0.0f }; // brief 1-frame contact dip (~4% body weight)
+        input.mSettings.mFrictionShare = 0.9f;
+        input.mSettings.mGripMargin = 0.95f;
+        input.mSettings.mDamping = 14.0f;
+        const auto raw = computeStanceForce(input);
+        ASSERT_TRUE(raw);
+        input.mSettings.mMinimumLoadShare = 0.55f;
+        const auto floored = computeStanceForce(input);
+        ASSERT_TRUE(floored);
+        EXPECT_GT(floored->mBodyForce.mY, raw->mBodyForce.mY * 5.0f);
+        EXPECT_NEAR(floored->mFootForce[0].mY, -floored->mBodyForce.mY, 1e-2f);
+    }
+
+    TEST(RagdollCoreRecoveryControl, lateralFrictionShareTapersSharpCutPushWhileKeepingFullLongitudinalDrive)
+    {
+        StanceForceInput input = standingOnTwoFeet();
+        input.mSettings.mFrictionShare = 1.45f;
+        input.mSettings.mLateralFrictionShare = 0.90f;
+        input.mSettings.mDamping = 20.0f;
+
+        // Straight sprint acceleration & braking keep full 1.45 g.
+        input.mVelocity = { 0.0f, 240.0f };
+        input.mRequestVelocity = { 0.0f, 360.0f };
+        const auto sprintPush = computeStanceForce(input);
+        ASSERT_TRUE(sprintPush);
+        EXPECT_NEAR(sprintPush->mBodyForce.mY, 1.45f * input.mTotalMass * sGravity, 1.0f);
+
+        // Pure 90-degree lateral push at 320 u/s is capped to 0.90 g.
+        input.mVelocity = { 0.0f, 320.0f };
+        input.mRequestVelocity = { 320.0f, 320.0f };
+        const auto cutPush = computeStanceForce(input);
+        ASSERT_TRUE(cutPush);
+        EXPECT_NEAR(cutPush->mBodyForce.mX, 0.90f * input.mTotalMass * sGravity, 1.0f);
+        EXPECT_NEAR(cutPush->mBodyForce.mY, 0.0f, 1e-2f);
+    }
+
+    // Capture 12-04 15:27: a fighter asked 145 u/s, his weight 36-52 u past
+    // feet that had not stepped, the push still on its cap.
+    TEST(RagdollCoreRecoveryControl, leadTaperEasesThePushWhileTheBodyLeadsItsFeet)
+    {
+        StanceForceInput input = standingOnTwoFeet();
+        input.mSettings.mFrictionShare = 1.45f;
+        input.mSettings.mDamping = 20.0f;
+        input.mVelocity = { 0.0f, 60.0f };
+        input.mRequestVelocity = { 0.0f, 145.0f };
+        const float cap = 1.45f * sMass * sGravity;
+
+        // Off (the default): the cap whatever the lead.
+        input.mCenterOfMass = { 0.0f, 40.0f };
+        auto out = computeStanceForce(input);
+        ASSERT_TRUE(out);
+        EXPECT_NEAR(out->mBodyForce.mY, cap, 1.0f);
+
+        input.mSettings.mLeadTaperStart = 12.0f;
+        input.mSettings.mLeadTaperEnd = 30.0f;
+        input.mSettings.mLeadTaperFloor = 0.2f;
+        // Over the feet, or a little ahead: the whole push.
+        for (const float lead : { -20.0f, 0.0f, 12.0f })
+        {
+            input.mCenterOfMass = { 0.0f, lead };
+            out = computeStanceForce(input);
+            ASSERT_TRUE(out);
+            EXPECT_NEAR(out->mBodyForce.mY, cap, 1.0f) << lead;
+        }
+        // Halfway through the band: 60%; past it: the floor.
+        input.mCenterOfMass = { 0.0f, 21.0f };
+        out = computeStanceForce(input);
+        ASSERT_TRUE(out);
+        EXPECT_NEAR(out->mBodyForce.mY, 0.6f * cap, 1.0f);
+        EXPECT_TRUE(out->mCapped);
+        input.mCenterOfMass = { 0.0f, 45.0f };
+        out = computeStanceForce(input);
+        ASSERT_TRUE(out);
+        EXPECT_NEAR(out->mBodyForce.mY, 0.2f * cap, 1.0f);
+        // Still an internal pair.
+        EXPECT_NEAR(out->mFootForce[0].mY + out->mFootForce[1].mY, -out->mBodyForce.mY, 1e-2f);
+        // A lead across the push does not count.
+        input.mCenterOfMass = { 45.0f, 0.0f };
+        out = computeStanceForce(input);
+        ASSERT_TRUE(out);
+        EXPECT_NEAR(out->mBodyForce.mY, cap, 1.0f);
+    }
+
+    TEST(RagdollCoreRecoveryControl, leadTaperKeepsTheBrakeAndTheCruise)
+    {
+        StanceForceInput input = standingOnTwoFeet();
+        input.mSettings.mFrictionShare = 1.45f;
+        input.mSettings.mDamping = 20.0f;
+        input.mSettings.mLeadTaperStart = 12.0f;
+        input.mSettings.mLeadTaperEnd = 30.0f;
+        input.mSettings.mLeadTaperFloor = 0.2f;
+        input.mCenterOfMass = { 0.0f, 45.0f };
+        const float cap = 1.45f * sMass * sGravity;
+
+        // Too fast and ahead of the feet: the brake pushes against the lead, whole.
+        input.mVelocity = { 0.0f, 260.0f };
+        input.mRequestVelocity = { 0.0f, 145.0f };
+        auto out = computeStanceForce(input);
+        ASSERT_TRUE(out);
+        EXPECT_NEAR(out->mBodyForce.mY, -cap, 1.0f);
+
+        // Moving as asked: the little it asks is under the eased cap and kept.
+        input.mVelocity = { 0.0f, 140.0f };
+        out = computeStanceForce(input);
+        ASSERT_TRUE(out);
+        EXPECT_NEAR(out->mBodyForce.mY, 5.0f * 20.0f * sMass, 1.0f);
+        EXPECT_FALSE(out->mCapped);
+
+        // Standing (nothing asked): the pull back over the feet is not eased.
+        input.mVelocity = { 0.0f, 0.0f };
+        input.mRequestVelocity = { 0.0f, 0.0f };
+        input.mSettings.mLeadTaperStart = 0.0f;
+        const auto eased = computeStanceForce(input);
+        input.mSettings.mLeadTaperEnd = 0.0f;
+        const auto plain = computeStanceForce(input);
+        ASSERT_TRUE(eased);
+        ASSERT_TRUE(plain);
+        EXPECT_FLOAT_EQ(eased->mBodyForce.mY, plain->mBodyForce.mY);
+    }
+
     SwingSpringInput swingHalfway()
     {
         SwingSpringInput input;

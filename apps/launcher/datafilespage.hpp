@@ -55,7 +55,7 @@ namespace Launcher
 
     public:
         explicit DataFilesPage(const Files::ConfigurationManager& cfg, Config::GameSettings& gameSettings,
-            Config::LauncherSettings& launcherSettings, MainDialog* parent = nullptr);
+            Config::LauncherSettings& launcherSettings, const QString& kineticDataDir, MainDialog* parent = nullptr);
         ~DataFilesPage();
 
         QAbstractItemModel* profilesModel() const;
@@ -123,6 +123,7 @@ namespace Launcher
         TextInputDialog* mCloneProfileDialog;
 
         const Files::ConfigurationManager& mCfgMgr;
+        QString mKineticDataDir; ///< KINETIC's own scripts, which the game always loads; or empty
 
         Config::GameSettings& mGameSettings;
         Config::LauncherSettings& mLauncherSettings;

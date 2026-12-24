@@ -10,6 +10,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
+#include <tuple>
 #include <vector>
 
 namespace
@@ -111,6 +113,208 @@ namespace
         position = JPH::RVec3(0, 0, 70);
         dropRollRootPose(in, position, rotation);
         EXPECT_NEAR(position.GetZ(), 12.0, 1e-6);
+    }
+
+    TEST(K2DropRoll, SlowerWeightyRollCompletesCleanlyWithoutStalling)
+    {
+        const JPH::Vec3 axis = -JPH::Vec3::sAxisX();
+        DropRollState state;
+        state.mPhase = RootRollPhase::Absorb;
+        DropRollInput in;
+        in.mDt = sDt;
+        in.mAxis = axis;
+        in.mAlong = 180.0f;
+        in.mImpact = 180.0f;
+        in.mRateCap = 5.4f;
+        in.mFootSupported = true;
+        DropRollSettings settings;
+        settings.mRadius = 30.0f;
+        settings.mTimeout = 2.2f;
+        float theta = 0.0f;
+        const char* end = nullptr;
+        for (int i = 0; i < 220 && !end; ++i)
+        {
+            state.mPhaseTime += sDt;
+            state.mTotal += sDt;
+            theta += (state.mTarget - theta) * 0.45f;
+            in.mPelvisUp = upAt(theta);
+            in.mTorsoUp = state.mPhase == RootRollPhase::Rise ? JPH::Vec3::sAxisZ() : upAt(theta);
+            const DropRollStep step = stepDropRoll(state, in, settings);
+            end = step.mEnd;
+            if (end)
+                EXPECT_FALSE(step.mFall);
+        }
+        ASSERT_NE(end, nullptr);
+        EXPECT_STREQ(end, "stand");
+        EXPECT_GT(state.mTotal, 0.95f);
+        EXPECT_LT(state.mTotal, 2.2f);
+    }
+
+    TEST(K2DropRoll, AgilityAndAcrobaticsAccelerateCombatRollsForSpeedDemons)
+    {
+        RollAgilityInput novice;
+        novice.mAgility = 30.0f;
+        novice.mAcrobatics = 25.0f;
+        novice.mSpeed = 35.0f;
+        novice.mEncumbranceRatio = 0.70f;
+        const auto tNovice = evaluateRollAgilityTuning(novice);
+
+        RollAgilityInput mid;
+        mid.mAgility = 55.0f;
+        mid.mAcrobatics = 55.0f;
+        mid.mSpeed = 55.0f;
+        mid.mEncumbranceRatio = 0.35f;
+        const auto tMid = evaluateRollAgilityTuning(mid);
+
+        RollAgilityInput assassin80;
+        assassin80.mAgility = 82.0f;
+        assassin80.mAcrobatics = 82.0f;
+        assassin80.mSpeed = 80.0f;
+        assassin80.mEncumbranceRatio = 0.25f;
+        const auto tAssassin = evaluateRollAgilityTuning(assassin80);
+
+        RollAgilityInput khajiitDemon = assassin80;
+        khajiitDemon.mAgility = 92.0f;
+        khajiitDemon.mAcrobatics = 92.0f;
+        khajiitDemon.mSpeed = 95.0f;
+        khajiitDemon.mBeastRace = true;
+        const auto tDemon = evaluateRollAgilityTuning(khajiitDemon);
+
+        // Monotonic scaling across novice -> mid -> 80+ assassin -> Khajiit/Argonian speed demon
+        EXPECT_LT(tMid.mRiseTime, tNovice.mRiseTime);
+        EXPECT_LT(tAssassin.mRiseTime, tMid.mRiseTime);
+        EXPECT_LE(tDemon.mRiseTime, tAssassin.mRiseTime);
+        EXPECT_LT(tDemon.mRiseTime, 0.22f);
+
+        EXPECT_LT(tDemon.mAbsorbTime, 0.065f);
+        EXPECT_GT(tMid.mRateCap, tNovice.mRateCap);
+        EXPECT_GT(tAssassin.mRateCap, tMid.mRateCap);
+        EXPECT_GT(tDemon.mRateCap, 12.5f);
+        EXPECT_GT(tDemon.mMaxGroundSpeed, 420.0f);
+        EXPECT_GT(tDemon.mSpeedDemon, 0.85f);
+
+        // Beast races (Khajiit/Argonian) enter speed-demon tier earlier at 75/75 than non-beast races
+        RollAgilityInput human75{ 75.0f, 75.0f, 75.0f, 1.0f, 0.25f, false, false };
+        RollAgilityInput argonian75 = human75;
+        argonian75.mBeastRace = true;
+        EXPECT_GT(evaluateRollAgilityTuning(argonian75).mSpeedDemon, evaluateRollAgilityTuning(human75).mSpeedDemon);
+
+        // Simulate full Kimodo ForwardCombat roll for Novice vs Khajiit Speed Demon
+        const auto simulateRoll = [](const RollAgilityTuning& t) {
+            const JPH::Vec3 axis = -JPH::Vec3::sAxisX();
+            DropRollState state;
+            state.mPhase = RootRollPhase::Absorb;
+            DropRollInput in;
+            in.mDt = sDt;
+            in.mAxis = axis;
+            in.mAlong = t.mMinGroundSpeed;
+            in.mImpact = t.mMinGroundSpeed;
+            in.mRateCap = t.mRateCap;
+            in.mFootSupported = true;
+            DropRollSettings cfg;
+            cfg.mUseKimodoProfile = true;
+            cfg.mStyle = RollStyle::ForwardCombat;
+            cfg.mRiseTime = t.mRiseTime;
+            cfg.mAbsorbTime = t.mAbsorbTime;
+            cfg.mMinRateScale = t.mMinRateScale;
+            float theta = 0.0f;
+            const char* end = nullptr;
+            for (int i = 0; i < 200 && !end; ++i)
+            {
+                state.mPhaseTime += sDt;
+                state.mTotal += sDt;
+                theta += (state.mTarget - theta) * 0.55f;
+                in.mPelvisUp = upAt(theta);
+                in.mTorsoUp = state.mPhase == RootRollPhase::Rise ? JPH::Vec3::sAxisZ() : upAt(theta);
+                const auto step = stepDropRoll(state, in, cfg);
+                end = step.mEnd;
+                if (end)
+                    EXPECT_FALSE(step.mFall);
+            }
+            EXPECT_STREQ(end, "stand");
+            return state.mTotal;
+        };
+
+        const float noviceTime = simulateRoll(tNovice);
+        const float demonTime = simulateRoll(tDemon);
+        EXPECT_GT(noviceTime, 1.05f);
+        EXPECT_LT(demonTime, 0.78f);
+        EXPECT_LT(demonTime, noviceTime * 0.65f);
+    }
+
+    TEST(K2DropRoll, TheRiseIsTheRollsUntilTheBodyStands)
+    {
+        DropRollState state;
+        state.mPhase = RootRollPhase::Rise;
+        state.mTheta = state.mTarget = state.mThetaRawLast = 6.2f;
+        state.mTuck = 1.0f;
+        DropRollInput in;
+        in.mDt = sDt;
+        in.mAxis = -JPH::Vec3::sAxisX();
+        in.mPelvisUp = upAt(6.2f);
+        in.mTorsoUp = JPH::Vec3::sAxisZ(); // upright in the squat already, as in every combat roll
+        in.mFootSupported = true;
+        DropRollSettings settings;
+        settings.mRiseTime = 0.5f;
+        DropRollRootInput root;
+        root.mPhase = RootRollPhase::Rise;
+        root.mTarget = 6.2831853f;
+        root.mRiseZ = 22.0f;
+        root.mRiseTime = settings.mRiseTime;
+        const char* end = nullptr;
+        double height = 0.0, fastest = 0.0, last = 22.0;
+        for (int i = 0; i < 60 && !end; ++i)
+        {
+            state.mPhaseTime += sDt;
+            state.mTotal += sDt;
+            const DropRollStep step = stepDropRoll(state, in, settings);
+            end = step.mEnd;
+            EXPECT_FALSE(step.mFall);
+            root.mPhaseTime = state.mPhaseTime;
+            JPH::RVec3 position(0, 0, 66);
+            JPH::Quat rotation = JPH::Quat::sIdentity();
+            dropRollRootPose(root, position, rotation);
+            height = position.GetZ();
+            fastest = std::max(fastest, (height - last) / sDt);
+            last = height;
+            if (state.mPhaseTime < 0.25f)
+                EXPECT_FLOAT_EQ(state.mTuck, 1.0f); // the clip still has the legs
+        }
+        ASSERT_NE(end, nullptr);
+        EXPECT_STREQ(end, "stand");
+        EXPECT_GE(state.mPhaseTime, 0.5f - 1e-3f);
+        EXPECT_NEAR(height, 66.0, 0.5); // the standing root has nothing left to pull up
+        EXPECT_LT(fastest, 140.0);
+        EXPECT_LT(state.mTuck, 0.15f);
+    }
+
+    TEST(K2Upright, StrikeTorsoTargetUpAssistsSpineWithoutTiltingPelvis)
+    {
+        const float maxRad = 35.0f * 3.14159265f / 180.0f;
+        const JPH::Vec3 tilted60 = JPH::Vec3(0.0f, std::sin(1.0472f), std::cos(1.0472f)).Normalized();
+
+        // Blend 0 stays vertical; blend 1 clamps 60 deg down to 35 deg; blend 0.5 halves it smoothly.
+        EXPECT_NEAR(blendClampedTorsoTargetUp(tilted60, 0.0f, maxRad).GetZ(), 1.0f, 1e-5f);
+        const JPH::Vec3 full = blendClampedTorsoTargetUp(tilted60, 1.0f, maxRad);
+        EXPECT_NEAR(std::acos(std::clamp(full.GetZ(), -1.0f, 1.0f)), maxRad, 1e-3f);
+        const JPH::Vec3 half = blendClampedTorsoTargetUp(tilted60, 0.5f, maxRad);
+        EXPECT_NEAR(std::acos(std::clamp(half.GetZ(), -1.0f, 1.0f)), 0.5f * maxRad, 1e-3f);
+
+        // With mTorsoTargetUp pitched 30 deg forward (+Y), spine torque pushes the upright torso
+        // forward (negative X torque) to assist the bow, while pelvis torque stays zero on upright pelvis.
+        ActiveControllerProfile profile;
+        UprightControllerInput in;
+        in.mTargetPelvisHeight = 66.0f;
+        in.mPelvisHeight = 66.0f;
+        in.mTotalMass = 70.0f;
+        in.mTargetUp = JPH::Vec3::sAxisZ();
+        in.mPelvisUp = JPH::Vec3::sAxisZ();
+        in.mTorsoUp = JPH::Vec3::sAxisZ();
+        in.mTorsoTargetUp = blendClampedTorsoTargetUp(JPH::Vec3(0.0f, 0.5f, 0.8660254f), 1.0f, maxRad);
+        const auto out = calculateUprightControl(in, profile);
+        ASSERT_TRUE(out.has_value());
+        EXPECT_NEAR(out->mPelvisTorque.Length(), 0.0f, 1e-3f);
+        EXPECT_LT(out->mSpineTorque.GetX(), -1.0f);
     }
 
     TEST(K2FallProtect, TheSpineCurlCarriesTheHeadForward)
@@ -312,5 +516,426 @@ namespace
         EXPECT_TRUE(rebuildForRig(in));
         in.mBusy = true;
         EXPECT_FALSE(rebuildForRig(in));
+    }
+
+    // K2_REBUILD_QUIET (item 7, 11-24): a rig rebuild waits while the body
+    // staggers, is off balance or was just let go by a calm hold; a real
+    // equipment change waits at most the cap, a quality rebuild as long as
+    // it must.
+    TEST(K2Lifecycle, ARebuildWaitsForAQuietBody)
+    {
+        const RebuildQuietSettings settings;
+        RebuildInput in;
+        in.mUnready = true;
+        in.mStanding = true;
+        in.mRootKinematic = true;
+        EXPECT_TRUE(rebuildForRig(in, settings));
+        in.mStaggering = true;
+        EXPECT_STREQ(rebuildDeferral(in, settings), "stagger");
+        EXPECT_FALSE(rebuildForRig(in, settings));
+        in.mWaited = 10.0f;
+        EXPECT_FALSE(rebuildForRig(in, settings)); // a quality rebuild has no cap
+        in.mStaggering = false;
+        in.mOffBalance = true;
+        EXPECT_STREQ(rebuildDeferral(in, settings), "balance");
+        in.mOffBalance = false;
+        in.mSinceCalmLetGo = 0.5f;
+        EXPECT_STREQ(rebuildDeferral(in, settings), "calm");
+        in.mSinceCalmLetGo = 1.2f;
+        EXPECT_TRUE(rebuildForRig(in, settings));
+
+        RebuildInput rig;
+        rig.mRigChanged = true;
+        rig.mStanding = true;
+        rig.mRootKinematic = true;
+        rig.mOffBalance = true;
+        rig.mWaited = 1.0f;
+        EXPECT_FALSE(rebuildForRig(rig, settings));
+        rig.mWaited = 1.5f;
+        EXPECT_TRUE(rebuildForRig(rig, settings));
+        rig.mBusy = true; // the old gate still holds past the cap
+        EXPECT_FALSE(rebuildForRig(rig, settings));
+
+        RebuildQuietSettings off;
+        off.mOn = false;
+        in.mStaggering = true;
+        EXPECT_TRUE(rebuildForRig(in, off));
+    }
+
+    // Paralyze as a stiff fall (item 3): stiff from the step the effect is on
+    // a powered body until it ends; never for a dying or unpowered body, or
+    // with the setting off.
+    TEST(K2Lifecycle, AParalyzedBodyFallsStiffAndIsLetGoWhenItEnds)
+    {
+        const ParalyzeStiffSettings settings;
+        ParalyzeStiffState state;
+        ParalyzeStiffInput in;
+        in.mPowered = true;
+        EXPECT_FALSE(stepParalyzeStiff(in, settings, state, sDt).mStiff);
+        in.mParalyzed = true;
+        const auto began = stepParalyzeStiff(in, settings, state, sDt);
+        EXPECT_TRUE(began.mBegan);
+        EXPECT_TRUE(began.mStiff);
+        const auto held = stepParalyzeStiff(in, settings, state, sDt);
+        EXPECT_FALSE(held.mBegan);
+        EXPECT_TRUE(held.mStiff);
+        in.mParalyzed = false;
+        const auto ended = stepParalyzeStiff(in, settings, state, sDt);
+        EXPECT_TRUE(ended.mEnded);
+        EXPECT_FALSE(ended.mStiff);
+        EXPECT_FALSE(stepParalyzeStiff(in, settings, state, sDt).mEnded);
+
+        // Killed while stiff: the death takes the body.
+        in.mParalyzed = true;
+        stepParalyzeStiff(in, settings, state, sDt);
+        in.mDying = true;
+        EXPECT_TRUE(stepParalyzeStiff(in, settings, state, sDt).mEnded);
+        EXPECT_FALSE(stepParalyzeStiff(in, settings, state, sDt).mStiff);
+
+        ParalyzeStiffSettings off;
+        off.mOn = false;
+        ParalyzeStiffState offState;
+        ParalyzeStiffInput still;
+        still.mPowered = true;
+        still.mParalyzed = true;
+        EXPECT_FALSE(stepParalyzeStiff(still, off, offState, sDt).mStiff);
+
+        // The push: along the motion, else backward.
+        const JPH::Vec3 facing(0.0f, 1.0f, 0.0f);
+        const JPH::Vec3 back = paralyzePush(facing, JPH::Vec3::sZero(), 40.0f);
+        EXPECT_NEAR(back.GetY(), -40.0f, 1e-3f);
+        const JPH::Vec3 run = paralyzePush(facing, JPH::Vec3(100.0f, 0.0f, -50.0f), 40.0f);
+        EXPECT_NEAR(run.GetX(), 40.0f, 1e-3f);
+        EXPECT_NEAR(run.GetZ(), 0.0f, 1e-6f);
+    }
+
+    // The 11-24 day play's stuck hand (3:34.9-3:56.4): a weapon swap under
+    // back-to-back staggers. The engine's order per step - the rig rebuild
+    // (wanted by the old gate, deferred by the quiet gate, capped from the
+    // first deferral), then the ready rebuild - replayed: it ends with the
+    // two rebuilds a quiet swap gets, the first within 1.5 s.
+    TEST(K2Lifecycle, ASwapUnderStaggersGetsTheRebuildsOfAQuietSwap)
+    {
+        const RebuildQuietSettings quiet;
+        constexpr float readyAfter = 0.8f;
+        const auto run = [&](bool fix, bool staggers) {
+            RebuildWaitState wait;
+            bool rigMatches = false, builtReady = false;
+            float drawnFor = 0.0f;
+            int rebuilds = 0;
+            float firstAt = -1.0f;
+            for (int step = 0; step < 6 * 60; ++step)
+            {
+                const float t = step * sDt;
+                drawnFor += sDt;
+                // Staggers 0.35-1.0, 1.25-1.9, 2.2-2.9 s; a hit stun (the old
+                // gate) before the first and in each gap between them.
+                const bool stagger = staggers
+                    && ((t >= 0.35f && t < 1.0f) || (t >= 1.25f && t < 1.9f) || (t >= 2.2f && t < 2.9f));
+                const bool stun = staggers && (t < 0.35f || (t >= 1.0f && t < 1.25f) || (t >= 1.9f && t < 2.2f));
+                const bool readyNow = drawnFor >= readyAfter;
+                RebuildInput in;
+                in.mRigChanged = !rigMatches;
+                in.mUnready = rigMatches && readyNow && !builtReady;
+                in.mBusy = stun;
+                in.mStanding = true;
+                in.mRootKinematic = true;
+                in.mStaggering = stagger;
+                in.mWaited = wait.mWaited;
+                const bool wanted = rebuildForRig(in);
+                const char* deferred = wanted ? rebuildDeferral(in, quiet) : nullptr;
+                const bool pending = in.mRigChanged || in.mUnready;
+                if (!fix && !wanted)
+                    wait = RebuildWaitState{}; // the old reset
+                stepRebuildWait(wait, pending, deferred != nullptr, sDt);
+                if (wanted && !deferred)
+                {
+                    builtReady = rebuiltReady(readyNow, false, in.mRigChanged, wait.mDeferred, fix);
+                    rigMatches = true;
+                    wait = RebuildWaitState{}; // a fresh entry
+                    ++rebuilds;
+                    if (firstAt < 0.0f)
+                        firstAt = t;
+                }
+            }
+            return std::make_tuple(rebuilds, firstAt, builtReady);
+        };
+        // A quiet swap: rebuilt at once, then again once ready.
+        const auto [quietRebuilds, quietFirst, quietReady] = run(true, false);
+        EXPECT_EQ(quietRebuilds, 2);
+        EXPECT_LT(quietFirst, 0.05f);
+        EXPECT_TRUE(quietReady);
+        // Under staggers: the same two, the first by 1.5 s after it was
+        // first deferred (0.35 s), the hand ending built ready.
+        const auto [rebuilds, firstAt, ready] = run(true, true);
+        EXPECT_EQ(rebuilds, 2);
+        EXPECT_LE(firstAt, 0.35f + 1.5f + 0.05f);
+        EXPECT_TRUE(ready);
+        // The old rules: one late rebuild counted as ready, no ready rebuild.
+        const auto [oldRebuilds, oldFirst, oldReady] = run(false, true);
+        EXPECT_EQ(oldRebuilds, 1);
+        EXPECT_GT(oldFirst, 2.5f);
+        (void)oldReady;
+    }
+
+    TEST(K2Lifecycle, ReadyRebuildAndTwoHandedReseatThresholdsProtectOffhandGrip)
+    {
+        // Both player and NPCs under hand control trigger a ready rebuild once
+        // the weapon has been drawn long enough and the rig was built unready.
+        EXPECT_TRUE(needsReadyRebuild(true, true, false, true));
+        EXPECT_FALSE(needsReadyRebuild(false, true, false, true));
+        EXPECT_FALSE(needsReadyRebuild(true, false, false, true));
+        EXPECT_FALSE(needsReadyRebuild(true, true, true, true));
+        EXPECT_FALSE(needsReadyRebuild(true, true, false, false));
+
+        // A two-handed weapon keeps the 2H twist/hand-error thresholds (135 deg,
+        // 34 u) even when the support constraint is not yet attached, instead of
+        // false-triggering on 1H thresholds (90 deg, 20 u).
+        EXPECT_FALSE(reseatNeedsSupportRelease(true, 122.0f, 18.8f));
+        EXPECT_FALSE(reseatNeedsSupportRelease(true, 77.2f, 32.5f));
+        EXPECT_TRUE(reseatNeedsSupportRelease(true, 161.6f, 4.9f));
+        EXPECT_TRUE(reseatNeedsSupportRelease(true, 40.0f, 36.0f));
+        EXPECT_TRUE(reseatNeedsSupportRelease(false, 122.0f, 18.8f));
+        EXPECT_TRUE(reseatNeedsSupportRelease(false, 40.0f, 28.6f));
+
+        // Once the wrist unwinds after the initial 0.12 s release window,
+        // reseatTwistCleared lets the support grip re-latch early.
+        EXPECT_FALSE(reseatTwistCleared(0.05f, 15.0f, 5.0f));
+        EXPECT_FALSE(reseatTwistCleared(0.20f, 60.0f, 5.0f));
+        EXPECT_FALSE(reseatTwistCleared(0.20f, 20.0f, 22.0f));
+        EXPECT_TRUE(reseatTwistCleared(0.15f, 25.0f, 10.0f));
+    }
+
+    // Wide-grip spears and staves trapped behind the back form a closed two-handed
+    // barbell loop around the shoulders. Verify stepSupportBehindTrap breaks the
+    // grip quickly, routes the left arm around the outside until ahead of the chest,
+    // blocks re-latching behind the torso, and never fires during normal front poses.
+    TEST(K2Lifecycle, TwoHandedBehindBackTrapReleasesAndRoutesCleanly)
+    {
+        SupportBehindTrapState state;
+        SupportBehindTrapInput in;
+        in.mTwoHandWeapon = true;
+        in.mWideGrip = true;
+        in.mResting = true;
+        in.mSupportAttached = true;
+        in.mLeftHandDepth = 11.0f;
+        in.mRightHandDepth = 24.0f;
+        in.mSupportPointDepth = 11.0f;
+
+        // Normal front guard / swings never trigger release or routing.
+        for (int i = 0; i < 60; ++i)
+        {
+            const auto d = stepSupportBehindTrap(in, state, sDt);
+            EXPECT_FALSE(d.mReleaseGrip);
+            EXPECT_FALSE(d.mBlockAcquire);
+            EXPECT_FALSE(d.mRouteLeftArm);
+        }
+
+        // Barbell trap behind back (spear/staff across shoulder blades):
+        // breaks grip within <= 0.10 s when left hand is deep behind (-14 u),
+        // activates left-arm outside routing, and blocks re-acquisition.
+        in.mLeftHandDepth = -14.0f;
+        in.mRightHandDepth = -10.0f;
+        in.mSupportPointDepth = -14.0f;
+        bool released = false;
+        int releaseStep = -1;
+        for (int i = 0; i < 15; ++i)
+        {
+            const auto d = stepSupportBehindTrap(in, state, sDt);
+            if (d.mReleaseGrip && !released)
+            {
+                released = true;
+                releaseStep = i;
+                EXPECT_TRUE(d.mRouteLeftArm);
+                EXPECT_TRUE(d.mBlockAcquire);
+                in.mSupportAttached = false;
+            }
+        }
+        EXPECT_TRUE(released);
+        EXPECT_LE(releaseStep, 5);
+
+        // While left hand swings out around the shoulder (-4 -> +2), keep routing
+        // until clearly in front of the chest (>= 4 u).
+        in.mLeftHandDepth = 1.0f;
+        in.mRightHandDepth = 8.0f;
+        in.mSupportPointDepth = -4.0f;
+        auto mid = stepSupportBehindTrap(in, state, sDt);
+        EXPECT_TRUE(mid.mRouteLeftArm);
+        EXPECT_TRUE(mid.mBlockAcquire);
+
+        // Once left hand passes +4 u, routing stops, but acquisition stays blocked
+        // while the physical shaft grip point is still behind the torso (< -2 u).
+        in.mLeftHandDepth = 6.0f;
+        in.mSupportPointDepth = -4.0f;
+        auto waitShaft = stepSupportBehindTrap(in, state, sDt);
+        EXPECT_FALSE(waitShaft.mRouteLeftArm);
+        EXPECT_FALSE(waitShaft.mReleaseGrip);
+        EXPECT_TRUE(waitShaft.mBlockAcquire);
+
+        // Once the right arm brings the shaft forward (+10 u), re-latching opens.
+        in.mSupportPointDepth = 10.0f;
+        auto ready = stepSupportBehindTrap(in, state, sDt);
+        EXPECT_FALSE(ready.mRouteLeftArm);
+        EXPECT_FALSE(ready.mReleaseGrip);
+        EXPECT_FALSE(ready.mBlockAcquire);
+
+        // Post-knockdown / get-up detached state with shaft behind back blocks
+        // acquisition immediately on step 1 so mSupportGrip cannot weld behind back.
+        SupportBehindTrapState postFallState;
+        SupportBehindTrapInput postFall;
+        postFall.mTwoHandWeapon = true;
+        postFall.mWideGrip = true;
+        postFall.mResting = true;
+        postFall.mSupportAttached = false;
+        postFall.mLeftHandDepth = 5.0f;
+        postFall.mRightHandDepth = 2.0f;
+        postFall.mSupportPointDepth = -10.0f;
+        const auto pf = stepSupportBehindTrap(postFall, postFallState, sDt);
+        EXPECT_TRUE(pf.mBlockAcquire);
+        EXPECT_FALSE(pf.mRouteLeftArm);
+
+        // Panicked attack input (!mResting) while both hands are trapped behind back
+        // still breaks the closed loop quickly (<= 0.15 s).
+        SupportBehindTrapState activeState;
+        SupportBehindTrapInput activeIn;
+        activeIn.mTwoHandWeapon = true;
+        activeIn.mWideGrip = true;
+        activeIn.mResting = false;
+        activeIn.mSupportAttached = true;
+        activeIn.mLeftHandDepth = -12.0f;
+        activeIn.mRightHandDepth = -9.0f;
+        activeIn.mSupportPointDepth = -12.0f;
+        bool activeReleased = false;
+        for (int i = 0; i < 12; ++i)
+            activeReleased = activeReleased || stepSupportBehindTrap(activeIn, activeState, sDt).mReleaseGrip;
+        EXPECT_TRUE(activeReleased);
+
+        // Right arm routing or HSC reseat while behind torso releases immediately.
+        SupportBehindTrapState immediateState;
+        SupportBehindTrapInput routeIn;
+        routeIn.mTwoHandWeapon = true;
+        routeIn.mSupportAttached = true;
+        routeIn.mRightArmRouting = true;
+        routeIn.mLeftHandDepth = 2.0f;
+        EXPECT_TRUE(stepSupportBehindTrap(routeIn, immediateState, sDt).mReleaseGrip);
+
+        SupportBehindTrapState reseatState;
+        SupportBehindTrapInput reseatIn;
+        reseatIn.mTwoHandWeapon = true;
+        reseatIn.mSupportAttached = true;
+        reseatIn.mReseatActive = true;
+        reseatIn.mLeftHandDepth = -8.0f;
+        EXPECT_TRUE(stepSupportBehindTrap(reseatIn, reseatState, sDt).mReleaseGrip);
+
+        // Wall-pin timeout (> 2.5 s) clears left routing and enters cooldown cleanly.
+        SupportBehindTrapState pinState;
+        SupportBehindTrapInput pinIn;
+        pinIn.mTwoHandWeapon = true;
+        pinIn.mWideGrip = true;
+        pinIn.mResting = true;
+        pinIn.mSupportAttached = false;
+        pinIn.mLeftHandDepth = -12.0f;
+        pinIn.mSupportPointDepth = -12.0f;
+        for (int i = 0; i < 165; ++i)
+            (void)stepSupportBehindTrap(pinIn, pinState, sDt);
+        EXPECT_FALSE(pinState.mLeftRouting);
+        EXPECT_LT(pinState.mLeftBehindTime, 0.0f);
+        // Does not immediately re-enter routing on the very next frame while cooling down.
+        EXPECT_FALSE(stepSupportBehindTrap(pinIn, pinState, sDt).mRouteLeftArm);
+
+        // One-handed weapons are never affected.
+        SupportBehindTrapState oneHandState;
+        SupportBehindTrapInput oneHandIn = pinIn;
+        oneHandIn.mTwoHandWeapon = false;
+        const auto oh = stepSupportBehindTrap(oneHandIn, oneHandState, sDt);
+        EXPECT_FALSE(oh.mReleaseGrip);
+        EXPECT_FALSE(oh.mBlockAcquire);
+        EXPECT_FALSE(oh.mRouteLeftArm);
+    }
+
+    // K2_REBUILD_KEEPS_MOTION (round-2 play, "the guard planks"): a body
+    // rebuilt mid-run gets the old body's velocity back, capped; off = none.
+    TEST(K2Lifecycle, ABodyRebuiltWhileRunningKeepsItsMotion)
+    {
+        const JPH::Vec3 running(420.0f, 0.0f, -5.0f);
+        const JPH::Vec3 atRest(20.0f, 0.0f, 0.0f);
+        const JPH::Vec3 change = rebuildVelocityChange(running, atRest, 1000.0f);
+        EXPECT_NEAR((atRest + change - running).Length(), 0.0f, 1e-3f);
+        const JPH::Vec3 capped = rebuildVelocityChange(running, atRest, 100.0f);
+        EXPECT_NEAR(capped.Length(), 100.0f, 1e-3f);
+        EXPECT_GT(capped.GetX(), 0.0f);
+        EXPECT_TRUE(rebuildVelocityChange(running, atRest, 0.0f).IsNearZero());
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        EXPECT_TRUE(rebuildVelocityChange(JPH::Vec3(nan, 0.0f, 0.0f), atRest, 1000.0f).IsNearZero());
+    }
+
+    // The 11-24 rigid fall (01:08:15): a powered body on no root, still
+    // driven Standing, tipped over stiff with no fall decided. Tipped past
+    // the line for 0.2 s it falls; on a held root (the topple rule's), in a
+    // fall already decided, or getting up it does not.
+    TEST(K2Lifecycle, AStiffBodyTippingOnNoRootFalls)
+    {
+        const UnheldToppleSettings settings;
+        UnheldToppleInput in;
+        in.mPowered = true;
+        in.mRootKinematic = false;
+        in.mMode = ActiveControllerMode::Standing;
+        in.mKnown = true;
+        in.mTorsoUpDot = 0.3f;
+        float tipped = 0.0f;
+        int decidedAt = -1;
+        for (int step = 0; step < 30 && decidedAt < 0; ++step)
+            if (stepUnheldTopple(in, settings, tipped, sDt))
+                decidedAt = step;
+        EXPECT_GE(decidedAt, 10);
+        EXPECT_LE(decidedAt, 12);
+
+        const auto never = [&](UnheldToppleInput changed) {
+            float t = 0.0f;
+            for (int step = 0; step < 120; ++step)
+                if (stepUnheldTopple(changed, settings, t, sDt))
+                    return false;
+            return true;
+        };
+        UnheldToppleInput held = in;
+        held.mRootKinematic = true;
+        EXPECT_TRUE(never(held));
+        UnheldToppleInput upright = in;
+        upright.mTorsoUpDot = 0.8f;
+        EXPECT_TRUE(never(upright));
+        UnheldToppleInput falling = in;
+        falling.mMode = ActiveControllerMode::Falling;
+        EXPECT_TRUE(never(falling));
+        UnheldToppleInput decided = in;
+        decided.mSinceFallDecided = 0.5f;
+        EXPECT_TRUE(never(decided));
+        UnheldToppleInput rising = in;
+        rising.mRecoveryOwns = true;
+        EXPECT_TRUE(never(rising));
+        UnheldToppleInput jumping = in;
+        jumping.mAirborne = true;
+        EXPECT_TRUE(never(jumping));
+        // A tilt that comes and goes (a one-step release) starts over.
+        {
+            float t = 0.0f;
+            bool fell = false;
+            for (int step = 0; step < 120; ++step)
+            {
+                UnheldToppleInput flicker = in;
+                flicker.mTorsoUpDot = (step % 8) < 6 ? 0.3f : 0.9f;
+                fell = stepUnheldTopple(flicker, settings, t, sDt) || fell;
+            }
+            EXPECT_FALSE(fell);
+        }
+        UnheldToppleInput unknownMode = in;
+        unknownMode.mMode.reset();
+        EXPECT_TRUE(never(unknownMode));
+        UnheldToppleSettings off;
+        off.mSeconds = 0.0f;
+        float t = 0.0f;
+        bool any = false;
+        for (int step = 0; step < 120; ++step)
+            any = stepUnheldTopple(in, off, t, sDt) || any;
+        EXPECT_FALSE(any);
     }
 }

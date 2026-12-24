@@ -50,9 +50,12 @@ namespace MWSound
         Environment mListenerEnv;
 
         ALuint mWaterFilter;
+        ALuint mEqFilters[4];
         ALuint mWaterEffect;
         ALuint mDefaultEffect;
         ALuint mEffectSlot;
+
+        ALuint selectDirectFilter(bool useenv, float lowpassGainHF) const;
 
         struct StreamThread;
         std::unique_ptr<StreamThread> mStreamThread;

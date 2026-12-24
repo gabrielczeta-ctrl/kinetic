@@ -12,6 +12,7 @@
 #include <components/settings/values.hpp>
 
 #include "../mwbase/environment.hpp"
+#include "../mwmechanics/combat.hpp"
 #include "../mwbase/mechanicsmanager.hpp"
 #include "../mwbase/soundmanager.hpp"
 #include "../mwbase/windowmanager.hpp"
@@ -1352,6 +1353,35 @@ namespace MWMechanics
                     MWBase::Environment::get().getWindowManager()->messageBox("#{sMagicInvalidTarget}");
             }
             float magnitude = roll(effect);
+            // A harmful spell that lands on a powered body is a blow of its own
+            // kind (SPELL_BLOW; MAGIC-DESIGN.md): once, when the effect first
+            // applies, sized by the rolled magnitude after resistance (per
+            // second for a burn); a burn's later ticks move nothing.
+            // A weapon's cast-on-strike (an enchanted blade or arrow) is left
+            // as it was: its blow is the weapon's (MAGIC-DESIGN.md rule 10).
+            // God mode takes the damage away, not the push (the test arena's
+            // "can't die" setting still shows a spell's push on the player).
+            if (!(effect.mFlags & (ESM::ActiveEffect::Flag_Applied | ESM::ActiveEffect::Flag_Remove))
+                && (magicEffect->mData.mFlags & ESM::MagicEffect::Harmful) && !caster.isEmpty() && caster != target)
+            {
+                bool weaponStrike = false;
+                if (const ESM::RefNum item = spellParams.getItem(); item.isSet())
+                {
+                    const MWWorld::Ptr source = MWBase::Environment::get().getWorldModel()->getPtr(item);
+                    if (!source.isEmpty() && source.getType() == ESM::Weapon::sRecordId)
+                    {
+                        const ESM::RefId enchId = source.getClass().getEnchantment(source);
+                        const ESM::Enchantment* ench = !enchId.empty()
+                            ? MWBase::Environment::get().getESMStore()->get<ESM::Enchantment>().search(enchId)
+                            : nullptr;
+                        // Only skip Cast-on-Strike weapons; Cast-When-Used staves/weapons
+                        // still cast real spells and should produce spell blows.
+                        weaponStrike = !ench || ench->mData.mType == ESM::Enchantment::WhenStrikes;
+                    }
+                }
+                if (!weaponStrike)
+                    queueRagdollSpellBlow(target, caster, effect.mEffectId, magnitude);
+            }
             // Note that there's an early out for Flag_Applied AppliedOnce effects so we don't have to exclude them here
             effect.mMagnitude = magnitude;
             if (!(magicEffect->mData.mFlags

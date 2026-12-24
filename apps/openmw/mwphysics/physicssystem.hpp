@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -21,6 +23,7 @@
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Body/BodyID.h>
 
+#include <ragdollcore/aithreat.hpp>
 #include <ragdollcore/profile.hpp>
 #include <ragdollcore/weaponswing.hpp>
 #include <ragdollcore/balancemetrics.hpp>
@@ -28,7 +31,10 @@
 #include <ragdollcore/combatstate.hpp>
 #include <ragdollcore/controller.hpp>
 #include <ragdollcore/dueltactics.hpp>
+#include <ragdollcore/palmparry.hpp>
 #include <ragdollcore/physicaldefense.hpp>
+#include <ragdollcore/spellblow.hpp>
+#include <ragdollcore/swingstats.hpp>
 
 #include <osg/BoundingBox>
 #include <osg/Matrixf>
@@ -64,6 +70,11 @@ namespace osg
 namespace MWRender
 {
     class JoltDebugDrawer;
+}
+
+namespace RagdollCore
+{
+    class WeaponContactEvent;
 }
 
 namespace MWMechanics
@@ -103,6 +114,7 @@ namespace MWPhysics
     class PhysicsTaskScheduler;
     class Projectile;
     struct PassiveRagdollEntry;
+    struct KineticGameplayState;
     struct PassiveRagdollMotionHistory;
     struct PassiveRagdollReplayRecording;
     enum ScriptedCollisionType : char;
@@ -645,6 +657,19 @@ namespace MWPhysics
         // Blade contacts handled as clashes and as slides (CLASH-SLIDE); kicks
         // thrown and landed (KICK-01).
         std::uint64_t mClashes = 0, mClashSlides = 0, mKicks = 0, mKickHits = 0;
+        // Dodges asked for and given, those that were combat rolls, and the rolls that ended on the feet.
+        std::uint64_t mDodges = 0, mDodgeRolls = 0, mRollStands = 0;
+        // Per-attack NPC strike outcome counts (matching RAGDOLL_STRIKE_RESULT).
+        struct StrikeResultCounters
+        {
+            std::uint64_t mAttacks = 0;
+            std::uint64_t mTouched = 0;
+            std::uint64_t mGuarded = 0;
+            std::uint64_t mInterrupted = 0;
+            std::uint64_t mShort = 0;
+            std::uint64_t mNotMade = 0;
+        };
+        StrikeResultCounters mStrikeResults;
         // Head-blow daze left (s) and how deep the knees gave (units).
         float mDazeTime = 0, mDazeDrop = 0;
         std::uint64_t mDazeCount = 0;
@@ -709,6 +734,50 @@ namespace MWPhysics
         std::uint64_t mGuardStartPhysicsStep = 0;
         std::uint64_t mCombatReactionCount = 0;
         std::optional<RagdollCore::CombatReactionRecord> mLastCombatReaction;
+    };
+
+    // Lightweight snapshot for openmw.kinetic.hud(); reads published scalars under
+    // mSimulationMutex without running captureTelemetry() or OSG pose evaluation.
+    struct PassiveRagdollReticleHud
+    {
+        bool mHscActive = false;
+        int mHscStage = 0;
+        bool mFistHudActive = false;
+        bool mFistHudDrag = false;
+        std::array<float, 2> mFistHudCharge{ -1.0f, -1.0f };
+        std::array<int, 2> mFistHudKind{ 0, 0 };
+        float mHscStanceX = 0.0f, mHscStanceY = 0.0f;
+        float mHscAngle = 0.0f;
+        int mChamberLine = 0;
+        std::vector<osg::Vec3f> mHscTrajectory;
+        std::optional<osg::Vec3f> mHscMark;
+        bool mHscMarkHit = false;
+        float mHscMarkGap = 0.0f;
+        bool mGuardActive = false;
+        std::string mGuardZone = "middle";
+        float mBalanceRight = 0.0f, mBalanceForward = 0.0f, mBalanceTip = 0.0f;
+        float mBalanceRisk = 0.0f;
+        float mWeightRight = 0.0f, mWeightForward = 0.0f, mWeightEdge = 0.0f;
+        RagdollCore::BalanceSigil mBalanceSigil;
+        float mBalanceDaze = 0.0f;
+        float mAttackReady = 1.0f;
+    };
+
+    // Lightweight snapshot for openmw.kinetic.debugHud(); computed on demand only.
+    struct PassiveRagdollDebugHud
+    {
+        RagdollCore::BalanceSigil mSigil;
+        float mDaze = 0.0f;
+        float mVelocityRight = 0.0f, mVelocityForward = 0.0f;
+        float mAskedRight = 0.0f, mAskedForward = 0.0f;
+        const char* mSteps = "none";
+        float mReaction = 0.0f;
+        bool mPush = false;
+        int mSwingStage = 0;
+        float mSwingX = 0.0f, mSwingY = 0.0f, mSwingAngle = 0.0f, mSwingSpeed = 0.0f;
+        const char* mSwingBegan = "";
+        bool mHeldAttack = false, mHeldGuard = false;
+        std::uint64_t mStep = 0;
     };
 
     struct PassiveRagdollDebugCounters
@@ -871,10 +940,14 @@ namespace MWPhysics
         static bool guardBlowsEnabled();
         static bool clashV2Enabled();
         static bool crowdEnabled();
-        static float clashArmFactor(const MWWorld::Ptr& actor, bool guard);
+        static float clashArmFactor(const RagdollCore::SwingStats& swing, bool guard);
         static void payBlockFatigue(const MWWorld::Ptr& blocker, const MWWorld::Ptr& attacker, float attackStrength);
         float applyGuardBlow(PassiveRagdollEntry& side, const PassiveRagdollEntry& other, JPH::RVec3Arg point,
             JPH::Vec3Arg direction, float momentum, bool shield, bool beaten, bool blunt, std::uint64_t physicsStep);
+        // The clash's guard rules, shared with the bench's guard blow: a shield
+        // beaten by this momentum; a parry's guard broken (dropped, locked out).
+        static bool shieldGuardBeaten(const PassiveRagdollEntry& side, float momentum);
+        static void breakParryGuard(PassiveRagdollEntry& side, float lockout);
 #ifdef OPENMW_RAGDOLL_DEV_API
         // attacker (optional): the receipt names its powered body, the contact
         // weaponAlong of the way from its hand to its weapon's tip
@@ -889,6 +962,9 @@ namespace MWPhysics
         bool hasPassiveRagdoll(const MWWorld::ConstPtr& ptr) const;
         // World-space involuntary movement (magnitude 0..1) while a shove plays out.
         osg::Vec3f getPassiveRagdollStumble(const MWWorld::ConstPtr& ptr) const;
+        // Live pre-jump crouch/knee coil (0..1) driven by CharacterController jump charging.
+        void setPassiveRagdollJumpChargeCoil(const MWWorld::ConstPtr& ptr, float coil);
+        void notePassiveRagdollSmallHop(const MWWorld::ConstPtr& ptr);
         void updatePassiveRagdolls();
 
         /// Powers humanoid NPCs near the player and releases them again when
@@ -898,6 +974,21 @@ namespace MWPhysics
         // Bodies a script powered (the dev API: tests, duels): the population
         // never trades them away for its count, only when dead or far.
         std::set<const MWWorld::LiveCellRefBase*> mPinnedBodies;
+        // Distant humanoid targets promoted on arrow/spell impact so long-range
+        // snipes play full physical stagger/knockdown/death reactions (expiry in
+        // steady-clock seconds).
+        std::unordered_map<const MWWorld::LiveCellRefBase*, double> mSnipePromoted;
+        std::unordered_set<const MWWorld::LiveCellRefBase*> mFailedPoweredSkeletons;
+        struct DeferredSpellBlowPromotion
+        {
+            MWWorld::ConstPtr mTarget;
+            MWWorld::ConstPtr mCaster;
+            RagdollCore::SpellFamily mFamily = RagdollCore::SpellFamily::None;
+            float mMagnitude = 0.0f;
+        };
+        bool mInStage4Combat = false;
+        std::vector<DeferredSpellBlowPromotion> mDeferredSnipePromotions;
+        PassiveRagdollEntry* ensureSnipeRagdoll(const MWWorld::ConstPtr& target);
         // BOAT_START: character creation and the player still on the prison
         // ship (its hold, deck or plank); no body is powered until off it.
         bool playerOnChargenShip();
@@ -907,6 +998,9 @@ namespace MWPhysics
         // Powered actors unpowered while swimming, and the time each has been
         // back on dry ground since (steady clock seconds, -1 while wet).
         std::map<const MWWorld::LiveCellRefBase*, double> mSwimSuspended;
+        // CONTROLLER_SILENT: how often each actor's powered body was built
+        // again because its controller never spoke (root.inl).
+        std::map<const MWWorld::LiveCellRefBase*, int> mControllerSilentRebuilds;
         // NPC_STUCK: a powered NPC walking without getting anywhere (its
         // anchor and since when), and the ones on the vanilla capsule (where
         // they were let go, and since when they stand still; -1 walking).
@@ -925,6 +1019,15 @@ namespace MWPhysics
         std::map<std::string, RagdollCore::SkeletonDescriptor> mStandingFrameSkeletons;
         // LEGS_HEALTH: when each actor's body was last rebuilt for failing legs.
         std::map<const MWWorld::LiveCellRefBase*, double> mLegsHealthRebuilt;
+        // K2_FIRM_RISE: last firm standing spot per actor for bounded awning-trap rescue.
+        struct FirmSpot
+        {
+            osg::Vec3f mPosition;
+            const MWWorld::CellStore* mCell = nullptr;
+            bool mIsExterior = false;
+            unsigned mRescueStreak = 0;
+        };
+        std::map<const MWWorld::LiveCellRefBase*, FirmSpot> mFirmSpots;
         double mStrandedSince = -1.0; // the player's body apart from the player since (OPENMW_RAGDOLL_STRANDED)
 
         /// Dev harness (OPENMW_RAGDOLL_AUTO_DUEL): periodically pairs the two
@@ -946,13 +1049,34 @@ namespace MWPhysics
         void updateGuardThreats();
         void updateHscFoes();
         void strikeCapsuleActors(PassiveRagdollEntry& entry);
+        void updateCreatureEvades(PassiveRagdollEntry& entry);
+        void sweepWeaponAgainstRagdolls(PassiveRagdollEntry& entry);
+        void sweepFistsAgainstRagdolls(PassiveRagdollEntry& entry);
+
+        struct PhysicalCreatureBlockOutcome
+        {
+            bool mHandled = false;
+            bool mBlocked = false;
+            bool mParried = false;
+            float mDamageMultiplier = 1.0f;
+        };
+        PhysicalCreatureBlockOutcome evaluatePhysicalCreatureBlock(
+            const MWWorld::Ptr& attacker, const MWWorld::Ptr& defender, float attackStrength, float rawDamage);
+        static void setDefaultRagdollDir(const std::filesystem::path& dir);
+        static const std::filesystem::path& defaultRagdollDir();
+        static std::filesystem::path resolveRagdollDirectory();
         static void loadRagdollSettingsFile();
+        void loadRagdollCreatureConfigs() const;
         // NPCs raise their physical guard against an incoming swing (skill
         // and OPENMW_RAGDOLL_AI_GUARD scaled chance, once per enemy swing).
         void updateAiGuard(PassiveRagdollEntry& entry, const MWWorld::Ptr& actor);
         std::optional<PassiveRagdollBalanceState> getPassiveRagdollBalanceState(
             const MWWorld::ConstPtr& ptr) const;
         std::optional<PassiveRagdollDebugState> getPassiveRagdollDebugState(
+            const MWWorld::ConstPtr& ptr) const;
+        std::optional<PassiveRagdollReticleHud> getPassiveRagdollReticleHud(
+            const MWWorld::ConstPtr& ptr) const;
+        std::optional<PassiveRagdollDebugHud> getPassiveRagdollDebugHud(
             const MWWorld::ConstPtr& ptr) const;
         std::optional<osg::Vec3f> getPassiveRagdollCameraPosition(const MWWorld::ConstPtr& ptr) const;
         bool isPoweredRagdoll(const MWWorld::ConstPtr& ptr) const;
@@ -968,7 +1092,17 @@ namespace MWPhysics
         // AI-02 item 2: the AI holds this body's guard up for `seconds` (renewed while wanted).
         void requestRagdollAiGuard(const MWWorld::ConstPtr& ptr, float seconds);
         void requestRagdollAiRiposte(const MWWorld::ConstPtr& ptr);
+        void requestRagdollAiStrike(const MWWorld::ConstPtr& ptr, bool opener, std::uint32_t key, float minWind,
+            float awayLine, float targetGap = -1.0f, RagdollCore::ThreatStrikePlan strikePlan = {});
+        bool isRagdollAiStrikeBlocked(const MWWorld::ConstPtr& ptr) const;
         void requestRagdollAiFightThrough(const MWWorld::ConstPtr& ptr); // K2_AI_STAGGER_CUT
+        // K2_GETUP_REACT: per-fall get-up roll / strike-back / decline helpers.
+        bool canActorGetUpRoll(const MWWorld::ConstPtr& ptr, const osg::Vec3f& direction, bool allowAfterBlow) const;
+        bool beginActorGetUpRoll(const MWWorld::ConstPtr& ptr, const osg::Vec3f& direction, bool allowAfterBlow);
+        bool beginActorGetUpStrikeBack(const MWWorld::ConstPtr& ptr);
+        void clearActorGetUpStrikePending(const MWWorld::ConstPtr& ptr);
+        void markActorGetUpDeclined(const MWWorld::ConstPtr& ptr);
+        std::pair<float, float> drawActorGetUpReactRolls(const MWWorld::ConstPtr& ptr);
         // Tests (RIPOSTE-02): as if this body's parry had just won a clash.
         void markRagdollParryWon(const MWWorld::ConstPtr& ptr);
         PassiveRagdollDebugCounters getPassiveRagdollDebugCounters() const;
@@ -976,10 +1110,21 @@ namespace MWPhysics
         // hands go to that chest and the push lands through the blow reaction
         // when they get there. False: nobody in reach, on cooldown, or off.
         bool shovePassiveRagdoll(const MWWorld::ConstPtr& ptr);
+        bool tryRagdollShieldBlockProjectile(const MWWorld::ConstPtr& victim, const MWWorld::ConstPtr& attacker,
+            const osg::Vec3f& hitPos, float damage);
+        void applyRagdollProjectileBlow(const MWWorld::ConstPtr& victim, const MWWorld::ConstPtr& attacker,
+            const osg::Vec3f& hitPos, float damage);
         void updateNpcShoves();
+        // Temporarily hides transient corpse-linked world weapon copies during
+        // save serialization so save/reload never duplicates dead NPC weapons.
+        void prepareLinkedDroppedWeaponsForSave(std::vector<MWWorld::Ptr>& hiddenOut);
+        void restoreLinkedDroppedWeaponsAfterSave(const std::vector<MWWorld::Ptr>& hidden);
+        void clearLinkedDroppedWeapons();
         // KICK-01: a kick from the actor's leg at the body in front of it;
         // false when it cannot kick now (not standing, kicking, cooling down).
-        bool kickPassiveRagdoll(const MWWorld::ConstPtr& ptr);
+        // `right`: the leg asked for (unset: the free one). A press that cannot kick yet waits 0.4 s.
+        bool kickPassiveRagdoll(const MWWorld::ConstPtr& ptr, std::optional<bool> right = std::nullopt);
+        bool startKick(PassiveRagdollEntry& entry, std::optional<bool> right);
         // GRIP-05: the actor's long blade to its next grip; false when none.
         bool cycleRagdollGrip(const MWWorld::ConstPtr& ptr);
         // The dodge (OPENMW_RAGDOLL_DODGE): a committed step or, running, a
@@ -987,9 +1132,25 @@ namespace MWPhysics
         // movement keys when unset (else back). False when the actor has no
         // powered body.
         bool requestRagdollDodge(const MWWorld::ConstPtr& ptr, std::optional<osg::Vec3f> direction);
+        // K2_TARGET_LOCK: physical chest position and fallen/dying state for target tracking.
+        struct PassiveRagdollLockStatus
+        {
+            bool mDying = false;
+            bool mPassiveLimp = false;
+            bool mFallenOrFalling = false;
+        };
+        std::optional<osg::Vec3f> getPassiveRagdollChestPosition(const MWWorld::ConstPtr& ptr) const;
+        PassiveRagdollLockStatus getPassiveRagdollLockStatus(const MWWorld::ConstPtr& ptr) const;
         // TRAIL-01: each held weapon's blade, its last 40% (base) to the tip,
-        // world space, keyed by the actor.
-        std::vector<std::pair<const void*, std::pair<osg::Vec3f, osg::Vec3f>>> getWeaponBlades();
+        // world space, keyed by the actor, plus optional enchantment color.
+        struct WeaponBlade
+        {
+            const void* mKey = nullptr;
+            osg::Vec3f mBase, mTip;
+            bool mEnchanted = false;
+            osg::Vec3f mEnchantColor{ 1.0f, 1.0f, 1.0f };
+        };
+        std::vector<WeaponBlade> getWeaponBlades();
         // GRIP-05: the actors whose drawn weapon is turned in the hand (the
         // murder-stroke), with the turn in the hand's frame, plus those whose
         // turn just ended (none).
@@ -997,6 +1158,39 @@ namespace MWPhysics
         // REACT-02: a scripted blow through the blow reaction entry point.
         bool applyTestBlow(const MWWorld::ConstPtr& ptr, std::string_view bodyName, const osg::Vec3f& direction,
             float speed, float mass, float damage);
+        // Magic on the body (MAGIC-DESIGN.md, spellblow.hpp). Where a spell
+        // reached a body: a bolt's hit point and flight, or an area burst's
+        // centre and radius; read when the spell's effects land.
+        void noteSpellContact(const MWWorld::ConstPtr& target, const osg::Vec3f& point, const osg::Vec3f& travel,
+            bool isBolt = true);
+        void noteSpellBurst(const MWWorld::ConstPtr& target, const osg::Vec3f& centre, float radius);
+        // A harmful effect landed on `target` with this magnitude (after
+        // resistance): merged with the spell's other effects and applied as
+        // one blow at the next stepSimulation. False when it moves nothing
+        // (SPELL_BLOW off, an unpowered target, a family that does not move).
+        bool queueSpellBlow(const MWWorld::ConstPtr& target, const MWWorld::ConstPtr& caster,
+            RagdollCore::SpellFamily family, float magnitude);
+        // Bumped by every blow or fall that spoils a cast (SPELL_SPOIL).
+        std::optional<std::uint32_t> getCastSpoils(const MWWorld::ConstPtr& actor) const;
+        // SPELL_HAND: a bolt from the casting hand toward `aimPoint` (world):
+        // origin and unit direction, the aim thrown by the hand's error from
+        // its pose. Unset without a powered body or with the switch off.
+        std::optional<std::pair<osg::Vec3f, osg::Vec3f>> getSpellLaunch(
+            const MWWorld::ConstPtr& caster, const osg::Vec3f& aimPoint);
+        // SPELL_TOUCH: the actor a palm of `caster` reaches within `reach`
+        // units now (nearest), and the palm. The palm alone on a miss.
+        struct SpellTouch
+        {
+            MWWorld::Ptr mTarget; // empty on a miss
+            osg::Vec3f mPalm;
+            float mGap = 0.0f; // the touched actor's (or the nearest's) distance from the palm
+        };
+        std::optional<SpellTouch> getSpellTouch(
+            const MWWorld::ConstPtr& caster, float reach, bool logMiss = true, bool harmfulSpell = false);
+        // Round 4: a blocked hit through the game's applyGuardBlow (attacker:
+        // any actor with a ragdoll entry; beaten unset = the shield's rule).
+        bool applyTestGuardBlow(const MWWorld::ConstPtr& victim, const MWWorld::ConstPtr& attacker, bool shield,
+            std::optional<bool> beaten, const osg::Vec3f& direction, float momentum, bool blunt);
         bool applyPassiveRagdollImpulse(const MWWorld::ConstPtr& ptr, std::size_t bodyIndex,
             const osg::Vec3f& impulse, const std::optional<osg::Vec3f>& worldPoint = std::nullopt);
         // Melee contact: applies the impulse to the ragdoll body whose center
@@ -1017,6 +1211,32 @@ namespace MWPhysics
         // within maxDistance of the ray.
         std::optional<osg::Vec3f> pickPassiveRagdollAimPoint(const MWWorld::ConstPtr& ptr,
             const osg::Vec3f& rayFrom, const osg::Vec3f& rayDirection, float maxDistance) const;
+        std::optional<std::pair<osg::Vec3f, RagdollCore::AnatomicalRegion>> pickPassiveRagdollAimRegion(
+            const MWWorld::ConstPtr& ptr, const osg::Vec3f& rayFrom, const osg::Vec3f& rayDirection,
+            float maxDistance) const;
+        // Returns the fallen ragdoll torso/pelvis world position when the actor
+        // is knocked out or lying low on the ground so melee/H2H aiming targets
+        // the real fallen body rather than an empty standing capsule.
+        std::optional<osg::Vec3f> getPassiveRagdollDownedPosition(const MWWorld::ConstPtr& ptr) const;
+        struct BareHandDefenseQuery
+        {
+            bool mIncomingUnarmed = false;
+            bool mIncomingBodyShot = false;
+            bool mIncomingHeavy = false;
+            float mIncomingSpeed = 300.0f;
+            RagdollCore::PalmContactOutcome mPalmOutcome = RagdollCore::PalmContactOutcome::None;
+            float mPalmDamageScale = 1.0f;
+            float mPalmKnock = 0.0f;
+            float mPalmOpen = 0.0f;
+            float mWeaponWeight = 0.0f;
+            bool mTwoHanded = false;
+            std::optional<osg::Vec3f> mContactPoint;
+            std::optional<osg::Vec3f> mPushAsideDir;
+            std::uint64_t mPhysicsStep = 0;
+        };
+        RagdollCore::BareHandDefenseResult evaluateBareHandDefense(const MWWorld::ConstPtr& victim,
+            const MWWorld::ConstPtr& attacker, const BareHandDefenseQuery& query = {});
+        bool consumeH2hCounterBonus(const MWWorld::ConstPtr& attacker);
         // Manual range grab: picks the ragdoll body nearest the ray (within
         // 60 units) and, until released, pulls its center of mass toward
         // the anchor with a spring-damper force capped at maxForce every
@@ -1047,11 +1267,6 @@ namespace MWPhysics
         // The guard's zone (RMB_GUARD): mouse counts accumulated while the
         // guard is held (right, up); reset = the middle.
         bool drivePassiveRagdollGuardZone(const MWWorld::ConstPtr& ptr, float countsRight, float countsUp, bool reset);
-        // FIST-06 (K2_FIST_STEER): the right button as the left fist - held,
-        // the mouse counts since the last call; cancel = the press ended
-        // without a release (nothing is thrown).
-        bool drivePassiveRagdollLeftFist(
-            const MWWorld::ConstPtr& ptr, float countsRight, float countsUp, bool held, bool cancel);
         bool setPassiveRagdollGuard(const MWWorld::ConstPtr& ptr, bool active,
             const std::optional<osg::Vec3f>& worldFacing = std::nullopt);
         // Distance between the last requested point and the point the arm
@@ -1079,6 +1294,12 @@ namespace MWPhysics
         std::optional<float> driveRagdollWeaponSwing(const MWWorld::ConstPtr& ptr, bool rightArm,
             const osg::Vec3f& aimRight, const osg::Vec3f& aimForward, const osg::Vec3f& aimUp, float deltaRight,
             float deltaUp, bool held, float duration, bool playerInput = false, bool thrust = false);
+        // Queue a single quick-click tap pulse (< 500 ms undragged) without
+        // disturbing an in-flight swing or entering held Aim Wheel drag mode.
+        bool queueRagdollWeaponClickTap(const MWWorld::ConstPtr& ptr);
+        bool driveRagdollFistInput(const MWWorld::ConstPtr& ptr, bool rightHand, const osg::Vec3f& aimRight,
+            const osg::Vec3f& aimForward, const osg::Vec3f& aimUp, float deltaRight, float deltaUp, bool held,
+            bool tap);
         // What the actor is looking at while it swings: the crosshair ray in
         // world space. The physical swing picks the body part of a living
         // actor nearest that ray, within striking range, and points the stroke
@@ -1179,6 +1400,7 @@ namespace MWPhysics
         // head for feet.
         // Complete recovery without destroying the body; return its gameplay yaw.
         std::optional<float> finishPoweredRagdollRecovery(const MWWorld::Ptr& ptr);
+        bool consumePoweredRagdollRecoveryCancel(const MWWorld::ConstPtr& ptr);
         void failPoweredRagdollControl(const MWWorld::ConstPtr& ptr);
 #endif
 
@@ -1202,6 +1424,10 @@ namespace MWPhysics
         void updateScale(const MWWorld::Ptr& ptr);
         void updateRotation(const MWWorld::Ptr& ptr, osg::Quat rotate);
         void updatePosition(const MWWorld::Ptr& ptr);
+        // Drops a living actor's powered body and powers it again where the
+        // actor stands (after a placement the body did not follow). False
+        // when the actor has no powered body.
+        bool rebuildPoweredRagdoll(const MWWorld::Ptr& ptr);
 
         void addHeightField(const float* heights, int x, int y, int size, int verts, float minH, float maxH,
             const osg::Object* holdObject);
@@ -1226,6 +1452,14 @@ namespace MWPhysics
             const MWWorld::ConstPtr& ptr, int collisionGroup, int collisionMask) const;
         osg::Vec3f traceDown(const MWWorld::Ptr& ptr, const osg::Vec3f& position, float maxHeight);
         void optimize();
+
+        /// Zero-allocation fast surface raycast for ragdoll ground/ledge/footfall probes.
+        std::optional<std::pair<JPH::RVec3, JPH::Vec3>> castSurfaceRay(
+            JPH::RVec3Arg origin, JPH::Vec3Arg direction, float distance, bool terrain, bool waterWalk) const;
+
+        /// Shared NPC/creature ledge, wall and water safety probe along a flat horizontal lane.
+        bool isGroundLaneSafe(const MWWorld::ConstPtr& ptr, const osg::Vec3f& startPos, const osg::Vec3f& travelDir,
+            float distance, float halfWidth, bool checkWall) const;
 
         /// @param ignore Optional, a list of Ptr to ignore in the list of results. targets are actors to filter for,
         /// ignoring all other actors.
@@ -1326,14 +1560,43 @@ namespace MWPhysics
         void setNetActive(bool active);
         void receiveNetPoses(std::vector<MWWorld::NetPose> poses);
         void receiveNetBlows(std::vector<MWWorld::NetBlow> blows);
+        void receiveNetClashes(std::vector<MWWorld::NetClash> clashes);
+        void receiveNetWounds(std::vector<MWWorld::NetWound> wounds);
         std::vector<MWWorld::NetPose> takeNetPlayerPoses();
         std::vector<MWWorld::NetBlow> takeNetBlows();
+        std::vector<MWWorld::NetClash> takeNetClashes();
+        std::vector<MWWorld::NetWound> takeNetWounds();
+
+        // Active live-palm touch-spell contact window: keeps a released touch spell
+        // charged in the caster's reaching palm until it contacts a target body.
+        static void armLivePalmTouch(const MWWorld::Ptr& caster, const ESM::RefId& spellId, float duration = 0.65f,
+            bool isEnchantment = false, const std::string& sourceName = {},
+            const ESM::RefId& enchantmentId = {}, ESM::RefNum item = {});
+        static bool hasLivePalmTouch(const MWWorld::ConstPtr& caster);
 
     private:
         void updateWater();
         void updatePtrHolders();
 
         void prepareSimulation(bool willSimulate, std::vector<Simulation>& simulations);
+        void traceStepDiagnostics(const char* phase, float dt, unsigned int frameNumber, unsigned joltSteps);
+        void stepPrePhysicsEntryActuation(
+            const MWWorld::LiveCellRefBase* ref, PassiveRagdollEntry& entry, bool firstStepOfFrame);
+        void stepPrePhysicsPostApply();
+        void stepPostPhysicsWorldImpacts(PassiveRagdollEntry& entry);
+        void stepPostPhysicsContactSeparation(PassiveRagdollEntry& entry);
+        void stepPostPhysicsCorpseStrike(PassiveRagdollEntry& entry, PassiveRagdollEntry& corpse,
+            const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim,
+            const RagdollCore::WeaponContactEvent& strike, bool unarmedStrike);
+        bool resolveWeaponOrShieldClash(PassiveRagdollEntry& entry, PassiveRagdollEntry& defender,
+            const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim,
+            const RagdollCore::WeaponContactEvent& strike, bool unarmedStrike);
+        void resolveBodyStrikeContact(PassiveRagdollEntry& entry, PassiveRagdollEntry& victimEntry,
+            const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim,
+            const RagdollCore::WeaponContactEvent& strike, bool unarmedStrike);
+        void stepPostPhysicsEntryTelemetry(PassiveRagdollEntry& entry);
+        void recordManualDiagnosticsFrame();
+        void unlinkDroppedWeaponOnRemove(const MWWorld::Ptr& ptr);
         // A dying powered body's build, for its corpse (K2_DEATH_JOINTS): the
         // skeleton it was built from and its standing frames' key.
         struct LivingBuild
@@ -1357,16 +1620,8 @@ namespace MWPhysics
         void stepNetPuppet();
         void captureNetPlayerPose();
         void queueNetBlow(const RagdollCore::Blow& blow);
-
-        const MWWorld::LiveCellRefBase* mNetPuppetRef = nullptr;
-        std::uint64_t mNetPuppetSerial = 0;
-        bool mNetActive = false;
-        std::deque<MWWorld::NetPose> mNetPuppetPoses;
-        double mNetPlayback = -1;
-        bool mNetBodyCountWarned = false;
-        std::vector<MWWorld::NetBlow> mNetBlowsIn;
-        std::vector<MWWorld::NetPose> mNetPlayerPoses;
-        std::vector<MWWorld::NetBlow> mNetBlowsOut;
+        void queueNetClash(const MWWorld::NetClash& clash);
+        void queueNetWound(const MWWorld::NetWound& wound);
 
         JoltContactListener mContactListener;
         JoltBPLayerInterface mBPLayerInterface;
@@ -1375,7 +1630,7 @@ namespace MWPhysics
 
         JPH::PhysicsSystem mPhysicsSystem;
         std::unique_ptr<PhysicsTaskScheduler> mTaskScheduler;
-        std::unique_ptr<JPH::TempAllocatorImpl> mMemoryAllocator;
+        std::unique_ptr<JPH::TempAllocator> mMemoryAllocator;
         std::unique_ptr<JPH::JobSystem> mPhysicsJobSystem;
         std::unique_ptr<Resource::PhysicsShapeManager> mShapeManager;
         Resource::ResourceSystem* mResourceSystem;
@@ -1390,18 +1645,16 @@ namespace MWPhysics
         using PassiveRagdollMap
             = std::unordered_map<const MWWorld::LiveCellRefBase*, std::unique_ptr<PassiveRagdollEntry>>;
         PassiveRagdollMap mPassiveRagdolls;
-        // SHOVE-01: pushes waiting for the hands to arrive.
-        struct PendingShove
-        {
-            const MWWorld::LiveCellRefBase* mShover = nullptr;
-            const MWWorld::LiveCellRefBase* mTarget = nullptr;
-            float mLeft = 0.0f;
-            float mStrength = 1.0f;
-            int mExtraClicks = 0; // rapid right clicks after the double click
-        };
-        std::vector<PendingShove> mPendingShoves;
+        std::unique_ptr<KineticGameplayState> mGameplay;
+        static PhysicsSystem* sActiveInstance;
+        void flushSpellBlows();
+        void stepLivePalmTouches(float dt);
+        void stepLinkedDroppedWeapons(float dt);
+        void stepWeaponProjectileDeflect(float dt);
         void stepPendingShoves(float dt);
+        void stepBodyRams(float dt);
         void stepKicks(float dt);
+        void stepArmAbsTrace(float dt);
         using PassiveRagdollMotionMap
             = std::unordered_map<const MWWorld::LiveCellRefBase*, std::unique_ptr<PassiveRagdollMotionHistory>>;
         PassiveRagdollMotionMap mPassiveRagdollMotionHistory;
@@ -1443,6 +1696,7 @@ namespace MWPhysics
 
         using ProjectileMap = std::map<int, std::shared_ptr<Projectile>>;
         ProjectileMap mProjectiles;
+        std::set<int> mPhysicalProjectileIds;
 
         using HeightFieldMap = std::map<std::pair<int, int>, std::unique_ptr<HeightField>>;
         HeightFieldMap mHeightFields;
@@ -1465,6 +1719,7 @@ namespace MWPhysics
         osg::ref_ptr<osg::Group> mParentNode;
 
         float mPhysicsDt;
+        float mFrameDt = 0.0f; // the last frame's length: what once-a-frame timers count
 
         std::size_t mSimulationsCounter = 0;
         std::array<std::vector<Simulation>, 2> mSimulations;

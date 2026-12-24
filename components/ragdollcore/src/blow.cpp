@@ -13,6 +13,7 @@ namespace RagdollCore
             case BlowKind::Point: return "point";
             case BlowKind::Fist: return "fist";
             case BlowKind::Scripted: return "scripted";
+            case BlowKind::Magic: return "magic";
         }
         return "scripted";
     }

@@ -14,6 +14,10 @@ namespace RagdollCore
                 return "stagger";
             case StepSource::Dodge:
                 return "dodge";
+            case StepSource::Kick:
+                return "kick";
+            case StepSource::Shove:
+                return "shove";
             case StepSource::Stuck:
                 return "stuck";
             case StepSource::Landing:

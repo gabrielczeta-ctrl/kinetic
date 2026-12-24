@@ -77,9 +77,15 @@ namespace RagdollCore
             const std::string& style, float travelAngle, float speed, float legLength, float unitsPerMetre) const;
 
     private:
+        struct StyleDirections
+        {
+            std::vector<std::vector<FootfallGaitRow>> mRowSets;
+            // Sorted ascending by float angle in [-180, 180], indexing mRowSets.
+            std::vector<std::pair<float, std::size_t>> mDirections;
+        };
         float mSourceLegLength = 0.65f;
-        // style -> travel angle (degrees) -> rows sorted by speed
-        std::map<std::string, std::map<int, std::vector<FootfallGaitRow>>> mStyles;
+        // style -> precomputed sorted/mirrored directions (zero allocations in sample())
+        std::map<std::string, StyleDirections> mStyles;
     };
 }
 

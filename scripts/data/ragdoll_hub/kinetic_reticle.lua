@@ -67,6 +67,8 @@ local ui = require('openmw.ui')
 local util = require('openmw.util')
 
 local sigil = require('kinetic_sigil') -- the balance sigil (K2_BALANCE_SIGIL), fed and drawn with the reticle
+local okKinetic, kinetic = pcall(require, 'openmw.kinetic')
+local targetLockQuery = okKinetic and kinetic and kinetic.targetLock or nil
 
 local M = {}
 local GOLD = util.color.rgb(0.84, 0.70, 0.41)
@@ -82,8 +84,9 @@ local OPEN, CLOSED, SHOVED = 15, 9, 10 -- diamond radius, pixels
 local PARRY = 0.35 -- the parry window after a raise, s
 local EDGES = { high = { 'tl', 'tr' }, left = { 'tl', 'bl' }, right = { 'tr', 'br' }, low = { 'bl', 'br' },
     middle = { 'tl', 'tr', 'br', 'bl' } }
-local TRAIL = 24 -- swing path dots (the engine sends up to 32 points; every point drawn when fewer)
-local TRAIL_KEEP = 0.7 -- s the last path stays after the attack's cut, fading
+local TRAIL = 18 -- swing path dots (cleaner arc without cluttering crosshair)
+local TRAIL_KEEP = 0.42 -- s the last path stays after the attack's cut, fading
+local CLEAR_R = 24 -- px exclusion radius around crosshair centre so dots never block aim
 local ARROW_GAP, ARROW_LONG, ARROW_DOTS = 34, 32, 5 -- pivot below the diamond's edge, longest shaft (px), shaft dots
 local ARROW_FROM = 0.12 -- share of the tipping edge before the arrow shows
 
@@ -94,6 +97,7 @@ local function setting(key, low, high)
     return math.max(low, math.min(high, tonumber(hudSettings:get(key)) or 1))
 end
 local data, guard, zone, balance = nil, false, 'middle', nil
+local targetLocked = false
 local ready, readyAt = 1, -10
 local guardSince, now, radius, lastPress, shoveAt = -10, 0, OPEN, -10, -10
 local rmbWas = false
@@ -107,10 +111,10 @@ local GRAZE = 8 -- units into the body below which a hit only grazes
 -- made before the press was a drag), where the cut began in it, the cut's line
 -- (radians, the engine's angle: the wind-up's side) and its kind.
 local T = {
-    DOTS = 48, -- trace dots
-    SCALE = 0.04, FIT = 110, -- px per count, the farthest a point is drawn (px)
-    KEEP = 1.5, FADE = 0.5, -- s kept after the release, of which the last fading
-    CLAIM = 0, -- s after the press the mouse still turns the view (K2_HOLD_AIM: none; 0.16 before)
+    DOTS = 32, -- sleeker trace dots (less clutter during rapid combos)
+    SCALE = 0.04, FIT = 105, -- px per count, the farthest a point is drawn (px)
+    KEEP = 0.48, FADE = 0.25, -- s kept after release so spam clicks never pile up
+    CLAIM = 0, -- s after the press the mouse still turns the view
     points = nil, at = -10, held = false, pressAt = -10, x = 0, y = 0,
     cut = nil, angle = nil, line = nil,
 }
@@ -118,7 +122,7 @@ local T = {
 local function texture(name) return ui.texture { path = 'textures/' .. name .. '.png' } end
 local PIECES = { 'corners', 'centre', 'stance', 'edge_tl', 'edge_tr', 'edge_br', 'edge_bl', 'chev1', 'chev2', 'chev3',
     'weight_top', 'weight_right', 'weight_bottom', 'weight_left', 'cooldown', 'arrow_pivot', 'arrow_shadow', 'arrow_head',
-    'mark' }
+    'mark', 'mark_core' }
 for i = 1, ARROW_DOTS do PIECES[#PIECES + 1] = 'arrow_dot' .. i end
 local CHEVRONS = {}
 for k = 0, 7 do CHEVRONS[k] = texture('kinetic_brass_chevron_' .. k) end
@@ -144,12 +148,10 @@ local function create()
     content[#content + 1] = image('arrow_head', 'kinetic_brass_arrow_0', 18)
     for _, hand in ipairs({ 'left', 'right' }) do
         content[#content + 1] = image('fist_' .. hand, 'kinetic_brass_bar', 8)
-        content[#content + 1] = { name = 'fist_' .. hand .. '_label', type = ui.TYPE.Text,
-            props = { relativePosition = util.vector2(0.5, 0.5), anchor = util.vector2(0.5, 0.5),
-                text = '', textSize = 14, textColor = GOLD, alpha = 0 } }
     end
     for i = 1, TRAIL do content[#content + 1] = image('path' .. i, 'kinetic_brass_centre', 5) end
     content[#content + 1] = image('mark', 'kinetic_brass_corners', 16)
+    content[#content + 1] = image('mark_core', 'kinetic_brass_centre', 6)
     for i = 1, T.DOTS do content[#content + 1] = image('trace' .. i, 'kinetic_brass_centre', 4) end
     root = ui.create { layer = 'HUD', type = ui.TYPE.Widget,
         props = { relativeSize = util.vector2(1, 1) }, content = ui.content(content) }
@@ -161,6 +163,7 @@ function M.feed(event)
     local up = event.guard and true or false
     if up and not guard then guardSince = now end
     guard, zone = up, event.guardZone or 'middle'
+    if event.targetLocked ~= nil then targetLocked = event.targetLocked and true or false end
     balance = event.balance
     sigil.feed(balance)
     if data and data.trajectory and #data.trajectory >= 2 then
@@ -177,11 +180,12 @@ local function place(props, x, y)
 end
 
 -- The mouse trace: recorded while the attack button is held (not guarding),
--- drawn from the reticle's centre.
-local function drawTrace(c, drawn, stage, rmb, scale, opacity)
-    local held = drawn and data ~= nil and input.isMouseButtonPressed(1) and not rmb
-    -- FIST-12: the right button is the left fist, wound up by the mouse too.
-    if drawn and data and data.fistDrag then held = input.isMouseButtonPressed(1) ~= input.isMouseButtonPressed(3) end
+-- drawn from the reticle's centre. Bare fists use LMB = left hand, RMB = right hand!
+local function drawTrace(c, drawn, stage, rmb, bareDualFists, scale, opacity)
+    local attackBtn = bareDualFists
+        and (input.isMouseButtonPressed(1) or input.isMouseButtonPressed(3))
+        or (input.isMouseButtonPressed(1) and not rmb)
+    local held = drawn and data ~= nil and attackBtn and not guard
     if held and not T.held then
         T.points, T.x, T.y, T.cut, T.angle, T.line = { { 0, 0, true } }, 0, 0, nil, nil, nil
         T.pressAt = now
@@ -196,6 +200,14 @@ local function drawTrace(c, drawn, stage, rmb, scale, opacity)
         -- with it the crosshair the cut is aimed through).
         local view = now - T.pressAt < T.CLAIM
         if (T.x - last[1]) ^ 2 + (T.y - last[2]) ^ 2 >= 16 or (last[3] and not view) then
+            if #T.points >= 48 then
+                -- Decimate older samples so Chaikin subdivision stays bounded during long holds.
+                local kept = { T.points[1] }
+                for i = 2, #T.points - 1, 2 do kept[#kept + 1] = T.points[i] end
+                kept[#kept + 1] = T.points[#T.points]
+                T.points = kept
+                if T.cut then T.cut = math.max(1, math.min(#T.points, math.floor(T.cut / 2) + 1)) end
+            end
             T.points[#T.points + 1] = { T.x, T.y, view }
         end
         if stage == 2 and data.angle then
@@ -265,23 +277,30 @@ local function drawTrace(c, drawn, stage, rmb, scale, opacity)
         wPts, wLen, wSum = smooth(1, cutFrom or #T.points)
         if cutFrom then cPts, cLen, cSum = smooth(cutFrom, #T.points) end
     end
+    local clearPx = CLEAR_R * scale
     for i = 1, T.DOTS do
         local props = c['trace' .. i].props
         if show and i <= windDots then
             local x, y = at(wPts, wLen, wSum, (i - 1) / math.max(1, windDots - 1))
-            place(props, x * k, y * k)
-            props.size = util.vector2(3 * scale, 3 * scale)
+            local px, py = x * k, y * k
+            local dist = math.sqrt(px * px + py * py)
+            local ringFade = math.max(0, math.min(1, (dist - clearPx * 0.75) / (clearPx * 0.45)))
+            place(props, px, py)
+            props.size = util.vector2(2.2 * scale, 2.2 * scale)
             props.color = GOLD
-            props.alpha = 0.35 * fade
+            props.alpha = 0.28 * fade * ringFade
         elseif show and cutFrom and cSum > 0 then
             local u = (i - windDots - 1) / math.max(1, T.DOTS - windDots - 1)
             local x, y = at(cPts, cLen, cSum, u)
-            place(props, x * k, y * k)
+            local px, py = x * k, y * k
+            local dist = math.sqrt(px * px + py * py)
+            local ringFade = math.max(0, math.min(1, (dist - clearPx * 0.75) / (clearPx * 0.45)))
+            place(props, px, py)
             local swell = math.sin(math.pi * math.min(1, math.max(0, u)))
-            local size = (2 + 5 * swell) * scale
+            local size = (2 + 2.2 * swell) * scale
             props.size = util.vector2(size, size)
             props.color = TEAL
-            props.alpha = (0.35 + 0.6 * swell) * fade
+            props.alpha = (0.22 + 0.35 * swell) * fade * ringFade
         else
             props.alpha = 0
         end
@@ -296,7 +315,8 @@ function M.frame(dt)
     -- it again every frame, this runs after it).
     camera.showCrosshair(false)
     local drawn = types.Actor.getStance(self) == types.Actor.STANCE.Weapon
-    -- A double right click with the weapon out is a shove (mousemanager.cpp).
+    -- A double right click with weapons/shields is a shove (mousemanager.cpp);
+    -- bare-handed RMB drives the right fist instead.
     local rmb = input.isMouseButtonPressed(3)
     if rmb and not rmbWas and drawn and not (data and data.fists) then
         if now - lastPress < 0.3 then shoveAt, lastPress = now, -10 else lastPress = now end
@@ -320,12 +340,18 @@ function M.frame(dt)
     local size = r * 64 / 27 -- the diamond's corners sit 27 px from the centre of the 64 px texture
     c.centre.props.size = util.vector2(8 * scale, 8 * scale)
     c.stance.props.size = util.vector2(6 * scale, 6 * scale)
-    local colour = (stage == 2) and RED or GOLD
-    c.centre.props.alpha = drawn and 0.8 or 0.65
+    local locked = targetLocked
+    if targetLockQuery then
+        local tl = targetLockQuery()
+        if tl ~= nil then locked = tl.locked and true or false end
+    end
+    local baseColour = locked and TEAL or GOLD
+    local colour = (stage == 2) and RED or baseColour
+    c.centre.props.alpha = (drawn or locked) and 0.85 or 0.65
     c.centre.props.color = colour
     c.corners.props.size = util.vector2(size, size)
     c.corners.props.color = colour
-    c.corners.props.alpha = drawn and 0.85 or 0
+    c.corners.props.alpha = drawn and 0.85 or (locked and 0.65 or 0)
     -- the stance point, scaled so a full wind-up sits on the corners
     if drawn and data and data.x and not fists then
         local k, edge = r * 0.9 / FULL, 24 * scale
@@ -487,6 +513,9 @@ function M.frame(dt)
             eye = camera.getPosition()
             ahead = camera.viewportToWorldVector(util.vector2(0.5, 0.5)):normalize()
         end
+        local clearPx = CLEAR_R * scale
+        local windPreview = (stage == 1)
+        local arcFade = fade * (windPreview and 0.55 or 1.0)
         for i = 1, TRAIL do
             local props = c['path' .. i].props
             local p
@@ -497,71 +526,98 @@ function M.frame(dt)
             end
             if p and (p - eye):dot(ahead) > 5 then
                 local v = camera.worldToViewportVector(p)
+                local dx, dy = v.x - screen.x * 0.5, v.y - screen.y * 0.5
+                local ringFade = math.max(0, math.min(1, (math.sqrt(dx * dx + dy * dy) - clearPx * 0.75) / (clearPx * 0.45)))
                 local along = (i - 1) / (TRAIL - 1)
-                local s = (3 + 3 * along) * scale
+                local s = (2.2 + 2.0 * along) * scale
                 props.relativePosition = util.vector2(v.x / screen.x, v.y / screen.y)
                 props.position = util.vector2(0, 0)
                 props.size = util.vector2(s, s)
-                props.color = TEAL
-                props.alpha = (0.25 + 0.6 * along) * fade * opacity
+                props.color = markHit and TEAL or (mark and RED or TEAL)
+                props.alpha = (0.18 + 0.42 * along) * arcFade * opacity * ringFade
             else
                 props.alpha = 0
             end
         end
-        -- the mark: where the blade will first meet the foe (a hit), or its
-        -- closest pass (short or wide)
+        -- the mark: pure stylized geometry (zero text!) — solid-cored teal diamond
+        -- for a clean hit, amber hollow diamond for a graze, crimson hollow diamond
+        -- (wider for overshoot, tighter for short) + brief reticle corner flare on miss.
         local props = c.mark.props
+        local core = c.mark_core.props
         if count >= 2 and mark and (mark - eye):dot(ahead) > 5 then
             local v = camera.worldToViewportVector(mark)
-            props.relativePosition = util.vector2(v.x / screen.x, v.y / screen.y)
+            local rel = util.vector2(v.x / screen.x, v.y / screen.y)
+            props.relativePosition = rel
             props.position = util.vector2(0, 0)
+            core.relativePosition = rel
+            core.position = util.vector2(0, 0)
             if markHit then
                 local sure = markGap <= -GRAZE
                 props.resource = MARK_HIT
-                props.size = util.vector2((sure and 16 or 14) * scale, (sure and 16 or 14) * scale)
+                props.size = util.vector2((sure and 16 or 12) * scale, (sure and 16 or 12) * scale)
                 props.color = sure and TEAL or AMBER
-                props.alpha = (sure and 0.95 or 0.8) * fade
+                props.alpha = (sure and 0.94 or 0.80) * arcFade
+                core.size = util.vector2((sure and 5 or 3.5) * scale, (sure and 5 or 3.5) * scale)
+                core.color = sure and WHITE or AMBER
+                core.alpha = (sure and 0.90 or 0.45) * arcFade
             else
-                props.resource = MARK_SHORT
-                props.size = util.vector2(7 * scale, 7 * scale)
-                props.color = AMBER
-                props.alpha = 0.7 * fade
+                local overshoot = markGap > 18
+                local sz = (overshoot and 14 or 9) * scale
+                props.resource = MARK_HIT
+                props.size = util.vector2(sz, sz)
+                props.color = RED
+                props.alpha = (windPreview and 0.65 or 0.85) * fade
+                core.alpha = 0
+                if not windPreview then
+                    -- Subtle stylized crimson corner flare on the main reticle during miss fade
+                    local flare = (size + 5 * fade * scale)
+                    c.corners.props.size = util.vector2(flare, flare)
+                    c.corners.props.color = RED
+                end
             end
         else
             props.alpha = 0
+            core.alpha = 0
             if not path then mark = nil end
         end
     end
-    -- Both fist controls get their own charge feedback; RMB is a punch,
-    -- not a guard, here. These values come from the actual charge controller.
-    local names = { [0] = 'Straight', [1] = 'Hook', [2] = 'Uppercut', [3] = 'Body' }
+    -- Both fist controls get clean, zero-text twin charge bars flanking the diamond.
     for side, hand in ipairs({ 'left', 'right' }) do
         local value = fists and tonumber(data[hand .. 'Charge']) or -1
         local show = fists and not guard and value ~= nil and value >= 0
-        local bar, label = c['fist_' .. hand].props, c['fist_' .. hand .. '_label'].props
-        local x = (side == 1 and -85 or 85) * scale
-        bar.alpha, label.alpha = show and opacity or 0, show and opacity or 0
+        local bar = c['fist_' .. hand].props
+        local x = (side == 1 and -42 or 42) * scale
+        bar.alpha = show and opacity or 0
         if show then
             value = math.max(0, math.min(1, value))
-            bar.size = util.vector2(math.max(3, 64 * value) * scale, 5 * scale)
-            place(bar, x, -30 * scale)
+            bar.size = util.vector2(math.max(4, 34 * value) * scale, 4 * scale)
+            place(bar, x, -22 * scale)
             bar.color = value >= 0.99 and WHITE or TEAL
-            place(label, x, -48 * scale)
-            label.textSize = 14 * scale
-            label.text = (side == 1 and 'L: ' or 'R: ') .. (names[data[hand .. 'Punch']] or 'Straight')
-            label.textColor = value >= 0.99 and WHITE or GOLD
         end
     end
     -- A view movement is not a fist wind-up, so never draw it as a mouse stroke.
     if fists then T.points, T.held = nil, false end
-    drawTrace(c, drawn and not fists, stage,
-        (rmb and not (data and data.fistDrag)) or input.isMouseButtonPressed(2), scale, opacity)
+    local bareDualFists = drawn and data ~= nil and data.fists and data.fistDrag
+    drawTrace(c, drawn and not fists, stage, rmb or input.isMouseButtonPressed(2), bareDualFists, scale, opacity)
     for _, name in ipairs(PIECES) do
         local props = c[name].props
         props.alpha = props.alpha * opacity
     end
     sigil.frame(dt, opacity)
-    root:update()
+    -- Skip rebuilding 77 MyGUI widgets every frame when completely idle & sheathed.
+    local idleNow = (not drawn) and (not locked) and (T.points == nil) and (not path)
+        and (math.abs(radius - OPEN) < 0.05) and (shift:length() < 0.005)
+        and (now - shoveAt >= 0.35) and (now - readyAt >= 0.25)
+        and (tip < 0.02) and (risk < 0.02) and ((eased.risk or 0) < 0.02)
+        and ((eased.w_top or 0) < 0.02) and ((eased.w_bottom or 0) < 0.02)
+        and ((eased.w_left or 0) < 0.02) and ((eased.w_right or 0) < 0.02)
+        and (not sigil.isVisible or not sigil.isVisible())
+    if not idleNow or not M._wasIdle or scale ~= M._lastScale or opacity ~= M._lastOpacity then
+        root:update()
+        M._wasIdle = idleNow
+        M._lastScale = scale
+        M._lastOpacity = opacity
+    end
 end
 
 return M

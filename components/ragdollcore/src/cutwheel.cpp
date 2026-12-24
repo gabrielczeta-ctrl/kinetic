@@ -1,4 +1,5 @@
 #include <ragdollcore/cutwheel.hpp>
+#include <ragdollcore/swingstats.hpp>
 #include <ragdollcore/tuning.hpp>
 
 #include <Jolt/Math/Vec4.h>
@@ -41,13 +42,15 @@ namespace RagdollCore
                 = key(0.0f, { 8.0f, 24.0f, -8.0f }, { 0.05f, 0.75f, 0.66f }, { 0.3f, 0.1f, -0.95f }, 0.0f, { -0.5f, 0.3f, -0.8f });
             const JPH::Vec3 down(0.0f, 0.0f, -1.0f);
             return sorted(WheelLines{ {
-                // Chop from chamber D, straight down (Scheitelhau, fendente).
+                // Chop from chamber D, straight down (Scheitelhau, fendente):
+                // chamber stays forward of the brow (y = +7.5) so 2H claymores
+                // and swords never pull behind the head or block 1st-person view.
                 { "chop", 0.0f, 1.0f, "chop",
-                    { guard, key(0.5f, { 13.0f, 12.0f, 14.0f }, { 0.15f, -0.1f, 0.99f }, { 0.6f, 0.4f, 0.2f }, 22.0f),
-                        key(1.0f, { 11.0f, -5.0f, 23.0f }, { -0.1f, -0.45f, -0.89f }, { 0.5f, 0.45f, 0.75f }, 35.0f) },
-                    { key(0.0f, { 11.0f, -5.0f, 23.0f }, { -0.1f, -0.45f, -0.89f }, { 0.5f, 0.45f, 0.75f }, 35.0f),
-                        key(0.3f, { 9.0f, 8.0f, 28.0f }, { 0.0f, -0.3f, 0.95f }, { 0.4f, 0.6f, 0.6f }, 25.0f),
-                        key(0.5f, { 6.0f, 24.0f, 14.0f }, { 0.0f, 0.75f, 0.66f }, { 0.4f, 0.4f, -0.8f }, 10.0f),
+                    { guard, key(0.5f, { 13.0f, 14.0f, 13.0f }, { 0.14f, 0.08f, 0.99f }, { 0.58f, 0.42f, -0.20f }, 20.0f),
+                        key(1.0f, { 10.5f, 7.5f, 22.5f }, { 0.08f, -0.34f, 0.93f }, { 0.52f, 0.50f, 0.62f }, 28.0f) },
+                    { key(0.0f, { 10.5f, 7.5f, 22.5f }, { 0.08f, -0.34f, 0.93f }, { 0.52f, 0.50f, 0.62f }, 28.0f),
+                        key(0.3f, { 8.5f, 15.5f, 24.0f }, { 0.02f, 0.35f, 0.94f }, { 0.42f, 0.52f, 0.25f }, 20.0f),
+                        key(0.5f, { 6.0f, 25.0f, 13.0f }, { 0.0f, 0.78f, 0.63f }, { 0.4f, 0.4f, -0.8f }, 10.0f),
                         key(0.7f, { 4.0f, 32.0f, 2.0f }, { 0.0f, 0.95f, -0.3f }, { 0.3f, 0.1f, -0.95f }, 0.0f),
                         key(1.0f, { 3.0f, 22.0f, -14.0f }, { 0.05f, 0.6f, -0.8f }, { 0.25f, -0.1f, -0.96f }, -5.0f) } },
                 // Forehand slash, right to left at chest height; the tip swings
@@ -310,61 +313,223 @@ namespace RagdollCore
             return lines;
         }
 
-        // The fist's lines: punches from a boxer's guard at the chin; "blade"
-        // is the knuckle line, the pole the elbow. The straights end past
-        // the arm's reach on purpose (a punch is thrown through: FIST-01).
+        // Heavy two-handed battleaxes and warhammers (AxeTwoHand / BluntTwoClose):
+        // lower forward guard clear of the collarbone, committed overhead and diagonal
+        // cleaves driven through the shoulders/torso, and a compact two-handed shove
+        // for thrusts instead of sword wrist-flick arcs.
+        WheelLines makeHeavyAxeLines()
+        {
+            const ChamberKey guard = key(0.0f, { 10.0f, 22.0f, -13.0f }, { 0.16f, 0.62f, 0.77f },
+                { 0.35f, 0.15f, -0.92f }, 6.0f, { -0.45f, 0.35f, -0.82f });
+            const JPH::Vec3 down(0.0f, 0.0f, -1.0f);
+            return sorted(WheelLines{ {
+                // High overhead axe cleave: lifted cleanly above the right shoulder/head,
+                // then driven straight down with the full weight of the head.
+                { "chop", 0.0f, 1.0f, "chop",
+                    { guard, key(0.5f, { 13.0f, 14.0f, 10.0f }, { 0.12f, 0.10f, 0.99f }, { 0.55f, 0.45f, -0.30f }, 18.0f),
+                        key(1.0f, { 10.0f, 4.0f, 24.0f }, { 0.06f, -0.42f, 0.90f }, { 0.55f, 0.55f, 0.60f }, 28.0f) },
+                    { key(0.0f, { 10.0f, 4.0f, 24.0f }, { 0.06f, -0.42f, 0.90f }, { 0.55f, 0.55f, 0.60f }, 28.0f),
+                        key(0.28f, { 8.0f, 15.0f, 23.0f }, { 0.02f, 0.38f, 0.92f }, { 0.45f, 0.50f, 0.20f }, 18.0f),
+                        key(0.55f, { 5.0f, 28.0f, 9.0f }, { 0.0f, 0.92f, 0.38f }, { 0.35f, 0.25f, -0.90f }, 4.0f),
+                        key(0.80f, { 3.0f, 30.0f, -4.0f }, { 0.0f, 0.88f, -0.48f }, { 0.30f, 0.05f, -0.95f }, -8.0f),
+                        key(1.0f, { 2.0f, 22.0f, -15.0f }, { 0.04f, 0.55f, -0.83f }, { 0.25f, -0.10f, -0.96f }, -12.0f) } },
+                // Heavy forehand cleave: wide shoulder-driven right-to-left sweep with
+                // slight downward bite, keeping the haft extended clear of the chest.
+                { "forehand", 1.0f, 0.0f, "slash",
+                    { guard, key(0.5f, { 16.0f, 16.0f, 2.0f }, { 0.55f, 0.15f, 0.82f }, { 0.55f, 0.25f, -0.80f }, 24.0f),
+                        key(1.0f, { 20.0f, 6.0f, 10.0f }, { 0.65f, -0.58f, 0.49f }, { 0.45f, 0.40f, -0.79f }, 40.0f) },
+                    { key(0.0f, { 20.0f, 6.0f, 10.0f }, { 0.65f, -0.58f, 0.49f }, { 0.45f, 0.40f, -0.79f }, 40.0f),
+                        key(0.24f, { 18.0f, 18.0f, 8.0f }, { 0.82f, 0.52f, 0.24f }, { 0.40f, 0.35f, -0.85f }, 24.0f),
+                        key(0.52f, { 6.0f, 30.0f, 3.0f }, { -0.25f, 0.96f, 0.05f }, { 0.35f, 0.20f, -0.92f }, -2.0f),
+                        key(0.78f, { -6.0f, 28.0f, -4.0f }, { -0.78f, 0.58f, -0.22f }, { 0.25f, 0.05f, -0.97f }, -22.0f),
+                        key(1.0f, { -12.0f, 20.0f, -12.0f }, { -0.72f, 0.25f, -0.65f }, { 0.15f, -0.10f, -0.98f }, -34.0f) } },
+                // Heavy backhand cleave: anchored left-to-right arc driven by the hips,
+                // never pinning the haft horizontally across the collarbone.
+                { "backhand", -1.0f, 0.0f, "slash",
+                    { guard, key(0.5f, { 0.0f, 22.0f, -4.0f }, { -0.35f, 0.45f, 0.82f }, { 0.40f, 0.25f, -0.88f }, -18.0f),
+                        key(1.0f, { -10.0f, 16.0f, 10.0f }, { -0.68f, -0.42f, 0.60f }, { 0.35f, 0.25f, -0.90f }, -38.0f) },
+                    { key(0.0f, { -10.0f, 16.0f, 10.0f }, { -0.68f, -0.42f, 0.60f }, { 0.35f, 0.25f, -0.90f }, -38.0f),
+                        key(0.32f, { -2.0f, 28.0f, 5.0f }, { -0.45f, 0.87f, 0.18f }, { 0.35f, 0.20f, -0.91f }, -14.0f),
+                        key(0.65f, { 10.0f, 30.0f, -1.0f }, { 0.68f, 0.72f, -0.12f }, { 0.40f, 0.05f, -0.91f }, 12.0f),
+                        key(1.0f, { 16.0f, 22.0f, -10.0f }, { 0.72f, 0.28f, -0.63f }, { 0.35f, -0.10f, -0.93f }, 24.0f) } },
+                // Short two-handed axe/hammer jab (butt or head check forward).
+                { "thrust", 0.0f, -1.0f, "thrust",
+                    { guard, key(0.5f, { 12.0f, 15.0f, -10.0f }, { 0.08f, 0.88f, 0.46f }, { 0.35f, -0.20f, -0.91f }, 10.0f, down),
+                        key(1.0f, { 13.0f, 7.0f, -8.0f }, { 0.06f, 0.90f, 0.42f }, { 0.35f, -0.35f, -0.87f }, 22.0f, down) },
+                    { key(0.0f, { 13.0f, 7.0f, -8.0f }, { 0.06f, 0.90f, 0.42f }, { 0.35f, -0.35f, -0.87f }, 22.0f, down),
+                        key(0.40f, { 9.0f, 20.0f, -4.0f }, { 0.04f, 0.93f, 0.36f }, { 0.30f, -0.25f, -0.92f }, 6.0f, down),
+                        key(1.0f, { 4.0f, 32.0f, 2.0f }, { 0.0f, 0.94f, 0.34f }, { 0.30f, 0.05f, -0.95f }, -20.0f, down) } },
+                // High right-to-low-left diagonal axe cleave (signature battleaxe arc).
+                { "up-right", 0.7071f, 0.7071f, "chop",
+                    { guard, key(0.5f, { 15.0f, 14.0f, 8.0f }, { 0.35f, 0.05f, 0.93f }, { 0.55f, 0.35f, -0.55f }, 22.0f),
+                        key(1.0f, { 18.0f, 6.0f, 17.0f }, { 0.38f, -0.48f, 0.79f }, { 0.50f, 0.55f, -0.30f }, 36.0f) },
+                    { key(0.0f, { 18.0f, 6.0f, 17.0f }, { 0.38f, -0.48f, 0.79f }, { 0.50f, 0.55f, -0.30f }, 36.0f),
+                        key(0.32f, { 12.0f, 22.0f, 14.0f }, { 0.10f, 0.78f, 0.62f }, { 0.40f, 0.35f, -0.84f }, 16.0f),
+                        key(0.64f, { 0.0f, 31.0f, 0.0f }, { -0.48f, 0.82f, -0.30f }, { 0.30f, 0.10f, -0.95f }, -6.0f),
+                        key(1.0f, { -10.0f, 22.0f, -14.0f }, { -0.58f, 0.35f, -0.73f }, { 0.18f, -0.10f, -0.98f }, -28.0f) } },
+                // High left-to-low-right diagonal axe cleave.
+                { "up-left", -0.7071f, 0.7071f, "chop",
+                    { guard, key(0.5f, { 1.0f, 20.0f, 6.0f }, { -0.28f, 0.25f, 0.93f }, { 0.45f, 0.40f, -0.75f }, -18.0f),
+                        key(1.0f, { -6.0f, 14.0f, 17.0f }, { -0.42f, -0.42f, 0.80f }, { 0.50f, 0.45f, -0.50f }, -34.0f) },
+                    { key(0.0f, { -6.0f, 14.0f, 17.0f }, { -0.42f, -0.42f, 0.80f }, { 0.50f, 0.45f, -0.50f }, -34.0f),
+                        key(0.32f, { 0.0f, 26.0f, 13.0f }, { 0.22f, 0.78f, 0.58f }, { 0.40f, 0.35f, -0.85f }, -14.0f),
+                        key(0.64f, { 10.0f, 31.0f, 0.0f }, { 0.55f, 0.78f, -0.28f }, { 0.35f, 0.10f, -0.93f }, 10.0f),
+                        key(1.0f, { 17.0f, 22.0f, -12.0f }, { 0.58f, 0.35f, -0.73f }, { 0.30f, -0.10f, -0.95f }, 26.0f) } },
+                // Rising low-right to high-left under-cleave.
+                { "down-right", 0.7071f, -0.7071f, "slash",
+                    { guard, key(0.5f, { 14.0f, 18.0f, -14.0f }, { 0.35f, 0.35f, -0.87f }, { 0.40f, 0.0f, -0.92f }, 18.0f),
+                        key(1.0f, { 17.0f, 12.0f, -20.0f }, { 0.42f, -0.55f, -0.72f }, { 0.35f, -0.40f, -0.85f }, 28.0f) },
+                    { key(0.0f, { 17.0f, 12.0f, -20.0f }, { 0.42f, -0.55f, -0.72f }, { 0.35f, -0.40f, -0.85f }, 28.0f),
+                        key(0.36f, { 10.0f, 24.0f, -7.0f }, { -0.15f, 0.85f, -0.50f }, { 0.35f, 0.10f, -0.93f }, 12.0f),
+                        key(0.68f, { 1.0f, 30.0f, 7.0f }, { -0.55f, 0.75f, 0.36f }, { 0.35f, 0.15f, -0.92f }, -4.0f),
+                        key(1.0f, { -8.0f, 24.0f, 17.0f }, { -0.48f, 0.42f, 0.77f }, { 0.65f, 0.10f, 0.25f }, -22.0f) } },
+                // Rising low-left to high-right under-cleave.
+                { "down-left", -0.7071f, -0.7071f, "slash",
+                    { guard, key(0.5f, { 2.0f, 22.0f, -12.0f }, { -0.60f, 0.55f, -0.58f }, { 0.45f, 0.15f, -0.88f }, -18.0f),
+                        key(1.0f, { -2.0f, 18.0f, -19.0f }, { -0.50f, -0.20f, -0.84f }, { 0.60f, 0.0f, -0.80f }, -24.0f) },
+                    { key(0.0f, { -2.0f, 18.0f, -19.0f }, { -0.50f, -0.20f, -0.84f }, { 0.60f, 0.0f, -0.80f }, -24.0f),
+                        key(0.36f, { 0.0f, 26.0f, -6.0f }, { 0.25f, 0.85f, -0.46f }, { 0.40f, 0.20f, -0.90f }, -12.0f),
+                        key(0.68f, { 8.0f, 30.0f, 7.0f }, { 0.58f, 0.74f, 0.34f }, { 0.35f, 0.10f, -0.93f }, 8.0f),
+                        key(1.0f, { 16.0f, 24.0f, 18.0f }, { 0.48f, 0.40f, 0.78f }, { 0.75f, -0.20f, 0.30f }, 22.0f) } },
+            } });
+        }
+
+        // Two-handed greatswords and claymores (LongBladeTwoHand): poised forward
+        // two-handed guard, decisive overhead chops, and sweeps whose follow-through
+        // finishes in front of the torso/hips so both hands stay in ergonomic reach
+        // without hanging limp behind the hip or pulling the spine backward.
+        WheelLines makeGreatswordLines()
+        {
+            const ChamberKey guard = key(0.0f, { 8.5f, 23.0f, -9.5f }, { 0.08f, 0.70f, 0.71f },
+                { 0.32f, 0.12f, -0.94f }, 4.0f, { -0.48f, 0.32f, -0.82f });
+            const JPH::Vec3 down(0.0f, 0.0f, -1.0f);
+            return sorted(WheelLines{ {
+                // Overhead Scheitelhau / Zornhau chop: crisp chamber forward of the
+                // brow, driving down into a poised forward longpoint/plow finish.
+                { "chop", 0.0f, 1.0f, "chop",
+                    { guard, key(0.5f, { 11.5f, 15.0f, 11.0f }, { 0.10f, 0.12f, 0.99f }, { 0.52f, 0.44f, -0.25f }, 16.0f),
+                        key(1.0f, { 9.5f, 9.0f, 22.0f }, { 0.06f, -0.30f, 0.95f }, { 0.50f, 0.50f, 0.58f }, 24.0f) },
+                    { key(0.0f, { 9.5f, 9.0f, 22.0f }, { 0.06f, -0.30f, 0.95f }, { 0.50f, 0.50f, 0.58f }, 24.0f),
+                        key(0.28f, { 7.5f, 17.5f, 22.5f }, { 0.02f, 0.38f, 0.92f }, { 0.42f, 0.50f, 0.22f }, 16.0f),
+                        key(0.54f, { 5.0f, 28.5f, 10.0f }, { 0.0f, 0.88f, 0.47f }, { 0.36f, 0.28f, -0.89f }, 6.0f),
+                        key(0.78f, { 4.0f, 32.0f, -1.0f }, { 0.02f, 0.94f, -0.34f }, { 0.30f, 0.08f, -0.95f }, -2.0f),
+                        key(1.0f, { 3.5f, 25.0f, -7.5f }, { 0.04f, 0.78f, -0.62f }, { 0.26f, -0.06f, -0.96f }, -8.0f) } },
+                // Forehand Mittelhau sweep: shoulder-driven right-to-left cut that
+                // finishes poised forward-left in front of the ribs (never behind hip).
+                { "forehand", 1.0f, 0.0f, "slash",
+                    { guard, key(0.5f, { 15.0f, 16.0f, 3.0f }, { 0.48f, 0.08f, 0.87f }, { 0.55f, 0.28f, -0.78f }, 20.0f),
+                        key(1.0f, { 18.0f, 8.0f, 8.0f }, { 0.52f, -0.68f, 0.51f }, { 0.40f, 0.42f, -0.81f }, 34.0f) },
+                    { key(0.0f, { 18.0f, 8.0f, 8.0f }, { 0.52f, -0.68f, 0.51f }, { 0.40f, 0.42f, -0.81f }, 34.0f),
+                        key(0.24f, { 16.5f, 18.0f, 6.5f }, { 0.82f, 0.52f, 0.22f }, { 0.38f, 0.35f, -0.86f }, 20.0f),
+                        key(0.52f, { 5.0f, 31.0f, 3.5f }, { -0.30f, 0.95f, 0.06f }, { 0.34f, 0.20f, -0.92f }, 0.0f),
+                        key(0.78f, { -5.0f, 29.0f, -1.5f }, { -0.74f, 0.64f, -0.20f }, { 0.26f, 0.06f, -0.96f }, -18.0f),
+                        key(1.0f, { -9.5f, 23.5f, -5.5f }, { -0.68f, 0.52f, -0.51f }, { 0.18f, -0.06f, -0.98f }, -26.0f) } },
+                // Backhand Mittelhau sweep: anchored left-to-right cut keeping both
+                // hands comfortably in front of the sternum throughout.
+                { "backhand", -1.0f, 0.0f, "slash",
+                    { guard, key(0.5f, { -0.5f, 21.0f, -1.0f }, { -0.32f, 0.42f, 0.85f }, { 0.40f, 0.26f, -0.88f }, -16.0f),
+                        key(1.0f, { -9.0f, 17.5f, 8.0f }, { -0.58f, -0.56f, 0.59f }, { 0.34f, 0.24f, -0.91f }, -34.0f) },
+                    { key(0.0f, { -9.0f, 17.5f, 8.0f }, { -0.58f, -0.56f, 0.59f }, { 0.34f, 0.24f, -0.91f }, -34.0f),
+                        key(0.32f, { -2.5f, 27.5f, 4.5f }, { -0.48f, 0.86f, 0.16f }, { 0.35f, 0.20f, -0.92f }, -12.0f),
+                        key(0.66f, { 8.5f, 31.5f, 1.0f }, { 0.68f, 0.72f, -0.10f }, { 0.38f, 0.04f, -0.92f }, 8.0f),
+                        key(1.0f, { 12.5f, 25.0f, -5.0f }, { 0.68f, 0.52f, -0.51f }, { 0.32f, -0.06f, -0.95f }, 18.0f) } },
+                // Two-handed longpoint thrust: coiled beside the right ribs with the
+                // pommel clear of the hip, then driven straight into longpoint.
+                { "thrust", 0.0f, -1.0f, "thrust",
+                    { guard, key(0.5f, { 11.5f, 15.5f, -8.5f }, { 0.04f, 0.94f, 0.34f }, { 0.35f, -0.24f, -0.90f }, 10.0f, down),
+                        key(1.0f, { 12.5f, 7.5f, -6.5f }, { 0.02f, 0.96f, 0.28f }, { 0.35f, -0.40f, -0.85f }, 20.0f, down) },
+                    { key(0.0f, { 12.5f, 7.5f, -6.5f }, { 0.02f, 0.96f, 0.28f }, { 0.35f, -0.40f, -0.85f }, 20.0f, down),
+                        key(0.36f, { 9.0f, 19.5f, -3.5f }, { 0.0f, 0.96f, 0.28f }, { 0.28f, -0.42f, -0.86f }, 8.0f, down),
+                        key(1.0f, { 4.0f, 36.0f, 3.0f }, { -0.04f, 0.92f, 0.39f }, { 0.30f, 0.0f, -0.95f }, -22.0f, down) } },
+                // Oberhau from the right shoulder down-across to poised low-left Pflug.
+                { "up-right", 0.7071f, 0.7071f, "chop",
+                    { guard, key(0.5f, { 14.0f, 14.0f, 9.0f }, { 0.32f, 0.02f, 0.95f }, { 0.56f, 0.38f, -0.58f }, 18.0f),
+                        key(1.0f, { 16.0f, 6.5f, 17.5f }, { 0.30f, -0.56f, 0.77f }, { 0.46f, 0.62f, -0.40f }, 28.0f) },
+                    { key(0.0f, { 16.0f, 6.5f, 17.5f }, { 0.30f, -0.56f, 0.77f }, { 0.46f, 0.62f, -0.40f }, 28.0f),
+                        key(0.34f, { 10.5f, 23.0f, 13.5f }, { -0.22f, 0.76f, 0.61f }, { 0.40f, 0.38f, -0.83f }, 14.0f),
+                        key(0.66f, { 0.5f, 31.5f, 1.0f }, { -0.54f, 0.80f, -0.26f }, { 0.30f, 0.10f, -0.95f }, -4.0f),
+                        key(1.0f, { -8.0f, 24.0f, -7.5f }, { -0.56f, 0.54f, -0.63f }, { 0.18f, -0.08f, -0.98f }, -22.0f) } },
+                // Oberhau from the left shoulder down-across to poised low-right Pflug.
+                { "up-left", -0.7071f, 0.7071f, "chop",
+                    { guard, key(0.5f, { 1.5f, 20.0f, 7.5f }, { -0.24f, 0.24f, 0.94f }, { 0.42f, 0.45f, -0.76f }, -15.0f),
+                        key(1.0f, { -4.0f, 15.5f, 16.5f }, { -0.36f, -0.50f, 0.79f }, { 0.48f, 0.48f, -0.62f }, -28.0f) },
+                    { key(0.0f, { -4.0f, 15.5f, 16.5f }, { -0.36f, -0.50f, 0.79f }, { 0.48f, 0.48f, -0.62f }, -28.0f),
+                        key(0.34f, { 0.5f, 26.5f, 12.5f }, { 0.32f, 0.75f, 0.58f }, { 0.40f, 0.38f, -0.83f }, -12.0f),
+                        key(0.66f, { 9.0f, 31.5f, 1.0f }, { 0.56f, 0.78f, -0.26f }, { 0.35f, 0.10f, -0.93f }, 8.0f),
+                        key(1.0f, { 14.5f, 24.0f, -7.5f }, { 0.56f, 0.54f, -0.63f }, { 0.30f, -0.08f, -0.95f }, 20.0f) } },
+                // Rising Unterhau from right Nebenhut to high-left Ochs.
+                { "down-right", 0.7071f, -0.7071f, "slash",
+                    { guard, key(0.5f, { 13.0f, 19.0f, -12.0f }, { 0.32f, 0.42f, -0.85f }, { 0.40f, 0.02f, -0.92f }, 15.0f),
+                        key(1.0f, { 15.5f, 13.5f, -18.5f }, { 0.32f, -0.62f, -0.72f }, { 0.34f, -0.44f, -0.83f }, 22.0f) },
+                    { key(0.0f, { 15.5f, 13.5f, -18.5f }, { 0.32f, -0.62f, -0.72f }, { 0.34f, -0.44f, -0.83f }, 22.0f),
+                        key(0.35f, { 9.5f, 24.0f, -6.5f }, { -0.22f, 0.84f, -0.49f }, { 0.35f, 0.10f, -0.93f }, 12.0f),
+                        key(0.66f, { 1.5f, 30.5f, 8.0f }, { -0.56f, 0.73f, 0.39f }, { 0.35f, 0.12f, -0.93f }, -2.0f),
+                        key(1.0f, { -7.5f, 24.5f, 18.5f }, { -0.48f, 0.40f, 0.78f }, { 0.66f, 0.10f, 0.28f }, -18.0f) } },
+                // Rising Unterhau from left forward Alber to high-right Ochs.
+                { "down-left", -0.7071f, -0.7071f, "slash",
+                    { guard, key(0.5f, { 2.5f, 22.0f, -9.5f }, { -0.64f, 0.56f, -0.52f }, { 0.46f, 0.18f, -0.87f }, -15.0f),
+                        key(1.0f, { 0.5f, 19.5f, -18.0f }, { -0.46f, -0.22f, -0.86f }, { 0.62f, 0.0f, -0.78f }, -18.0f) },
+                    { key(0.0f, { 0.5f, 19.5f, -18.0f }, { -0.46f, -0.22f, -0.86f }, { 0.62f, 0.0f, -0.78f }, -18.0f),
+                        key(0.35f, { -1.0f, 25.5f, -5.5f }, { 0.28f, 0.84f, -0.46f }, { 0.40f, 0.20f, -0.90f }, -12.0f),
+                        key(0.66f, { 7.0f, 30.5f, 8.0f }, { 0.58f, 0.72f, 0.38f }, { 0.35f, 0.10f, -0.93f }, 6.0f),
+                        key(1.0f, { 16.5f, 25.0f, 19.5f }, { 0.48f, 0.38f, 0.79f }, { 0.78f, -0.24f, 0.28f }, 20.0f) } },
+            } });
+        }
+
+        // The fist's lines: grounded brawler/boxing punches from a compact chin/cheek
+        // guard; "blade" is the knuckle line, the pole the elbow, and spine twists
+        // stay within anatomical shoulder-hip rotation (±24-32 deg) so punches
+        // converge cleanly on the crosshair without twisting or folding the torso.
         WheelLines makeFistLines()
         {
-            const ChamberKey guard = key(0.0f, { 6.0f, 14.0f, 13.0f }, { 0.1f, 0.55f, 0.83f }, { 0.35f, -0.2f, -0.9f }, 0.0f);
+            const ChamberKey guard = key(0.0f, { 6.0f, 13.0f, 11.0f }, { 0.08f, 0.58f, 0.81f }, { 0.30f, -0.22f, -0.93f }, 0.0f);
             const auto k = [](float u, JPH::Vec3 hand, JPH::Vec3 knuckles, JPH::Vec3 elbow, float twist) {
                 return key(u, hand, knuckles.Normalized(), elbow.Normalized(), twist);
             };
-            // K2_FIST_WOUND's third value: the uppercut's wind-up this many
-            // units higher (0 = at -4). Read once, when the lines are made.
             std::array<float, 3> wound{ 0.0f, 0.0f, 0.0f };
             tuningList("OPENMW_RAGDOLL_K2_FIST_WOUND", wound);
-            const float low = -4.0f + (std::isfinite(wound[2]) ? std::clamp(wound[2], 0.0f, 20.0f) : 0.0f);
+            const float low = -1.0f + (std::isfinite(wound[2]) ? std::clamp(wound[2], 0.0f, 20.0f) : 0.0f);
             return sorted(WheelLines{ {
                 { "cross", 0.0f, -1.0f, "thrust",
-                    { guard, k(1.0f, { 9.0f, 6.0f, 12.0f }, { 0.0f, 0.6f, 0.8f }, { 0.5f, -0.4f, -0.75f }, 0.0f) },
-                    { k(0.0f, { 9.0f, 6.0f, 12.0f }, { 0.0f, 0.6f, 0.8f }, { 0.5f, -0.4f, -0.75f }, 0.0f),
-                        k(0.5f, { 5.0f, 28.0f, 14.0f }, { -0.1f, 0.95f, 0.3f }, { 0.6f, -0.1f, -0.75f }, -40.0f),
-                        k(1.0f, { 0.0f, 56.0f, 15.0f }, { -0.05f, 1.0f, 0.05f }, { 0.7f, 0.0f, -0.7f }, -85.0f) } },
+                    { guard, k(1.0f, { 10.0f, 8.0f, 10.5f }, { -0.06f, 0.70f, 0.71f }, { 0.34f, -0.32f, -0.88f }, 10.0f) },
+                    { k(0.0f, { 10.0f, 8.0f, 10.5f }, { -0.06f, 0.70f, 0.71f }, { 0.34f, -0.32f, -0.88f }, 10.0f),
+                        k(0.48f, { 4.5f, 32.0f, 11.5f }, { -0.04f, 0.97f, 0.20f }, { 0.38f, -0.10f, -0.92f }, -14.0f),
+                        k(1.0f, { 1.0f, 54.0f, 12.2f }, { -0.04f, 1.0f, 0.02f }, { 0.42f, 0.02f, -0.91f }, -28.0f) } },
                 { "overhand", 0.0f, 1.0f, "chop",
-                    { guard, k(1.0f, { 16.0f, 2.0f, 24.0f }, { 0.2f, 0.2f, 0.95f }, { 0.8f, -0.3f, 0.5f }, -20.0f) },
-                    { k(0.0f, { 16.0f, 2.0f, 24.0f }, { 0.2f, 0.2f, 0.95f }, { 0.8f, -0.3f, 0.5f }, -20.0f),
-                        k(0.5f, { 10.0f, 26.0f, 24.0f }, { -0.1f, 0.9f, 0.4f }, { 0.8f, 0.1f, 0.6f }, -60.0f),
-                        k(1.0f, { 2.0f, 50.0f, 12.0f }, { -0.1f, 0.9f, -0.4f }, { 0.75f, 0.2f, 0.6f }, -90.0f) } },
+                    { guard, k(1.0f, { 16.0f, 3.0f, 20.0f }, { 0.18f, 0.30f, 0.94f }, { 0.72f, -0.30f, 0.32f }, 12.0f) },
+                    { k(0.0f, { 16.0f, 3.0f, 20.0f }, { 0.18f, 0.30f, 0.94f }, { 0.72f, -0.30f, 0.32f }, 12.0f),
+                        k(0.5f, { 7.0f, 30.0f, 19.0f }, { -0.08f, 0.93f, 0.34f }, { 0.72f, 0.05f, 0.42f }, -14.0f),
+                        k(1.0f, { 0.0f, 52.0f, 13.0f }, { -0.08f, 0.96f, -0.24f }, { 0.68f, 0.15f, 0.40f }, -32.0f) } },
                 { "hook", 1.0f, 0.0f, "slash",
-                    { guard, k(1.0f, { 22.0f, 8.0f, 13.0f }, { 0.4f, 0.7f, 0.6f }, { 0.9f, -0.4f, -0.1f }, -10.0f) },
-                    { k(0.0f, { 22.0f, 8.0f, 13.0f }, { 0.4f, 0.7f, 0.6f }, { 0.9f, -0.4f, -0.1f }, -10.0f),
-                        k(0.45f, { 18.0f, 30.0f, 14.0f }, { -0.5f, 0.85f, 0.1f }, { 0.95f, 0.0f, 0.3f }, -80.0f),
-                        k(1.0f, { -6.0f, 34.0f, 14.0f }, { -0.95f, 0.3f, 0.0f }, { 0.6f, 0.4f, 0.7f }, -90.0f) } },
+                    { guard, k(1.0f, { 18.5f, 10.0f, 12.0f }, { 0.35f, 0.72f, 0.58f }, { 0.78f, -0.25f, -0.35f }, 10.0f) },
+                    { k(0.0f, { 18.5f, 10.0f, 12.0f }, { 0.35f, 0.72f, 0.58f }, { 0.78f, -0.25f, -0.35f }, 10.0f),
+                        k(0.48f, { 11.5f, 34.0f, 13.5f }, { -0.38f, 0.91f, 0.12f }, { 0.88f, 0.0f, 0.15f }, -12.0f),
+                        k(1.0f, { -1.0f, 48.0f, 14.0f }, { -0.82f, 0.56f, 0.0f }, { 0.62f, 0.32f, 0.45f }, -28.0f) } },
                 { "backfist", -1.0f, 0.0f, "slash",
-                    { guard, k(1.0f, { -6.0f, 12.0f, 14.0f }, { -0.6f, 0.2f, 0.75f }, { 0.4f, -0.5f, -0.75f }, 30.0f) },
-                    { k(0.0f, { -6.0f, 12.0f, 14.0f }, { -0.6f, 0.2f, 0.75f }, { 0.4f, -0.5f, -0.75f }, 30.0f),
-                        k(0.5f, { 4.0f, 32.0f, 15.0f }, { 0.2f, 0.95f, 0.2f }, { 0.3f, -0.2f, -0.93f }, 60.0f),
-                        k(1.0f, { 20.0f, 36.0f, 14.0f }, { 0.9f, 0.4f, 0.1f }, { 0.2f, -0.3f, -0.93f }, 80.0f) } },
+                    { guard, k(1.0f, { -4.0f, 12.0f, 13.0f }, { -0.55f, 0.30f, 0.75f }, { 0.35f, -0.45f, -0.82f }, -12.0f) },
+                    { k(0.0f, { -4.0f, 12.0f, 13.0f }, { -0.55f, 0.30f, 0.75f }, { 0.35f, -0.45f, -0.82f }, -12.0f),
+                        k(0.5f, { 2.0f, 32.0f, 14.0f }, { 0.20f, 0.95f, 0.20f }, { 0.30f, -0.20f, -0.93f }, 10.0f),
+                        k(1.0f, { 10.0f, 46.0f, 14.0f }, { 0.78f, 0.60f, 0.10f }, { 0.25f, -0.28f, -0.92f }, 26.0f) } },
                 { "uppercut", 1.0f, -1.0f, "thrust",
-                    { guard, k(1.0f, { 12.0f, 10.0f, low }, { 0.1f, 0.4f, 0.9f }, { 0.4f, -0.4f, -0.8f }, 70.0f) },
-                    { k(0.0f, { 12.0f, 10.0f, low },{ 0.1f, 0.4f, 0.9f }, { 0.4f, -0.4f, -0.8f }, 70.0f),
-                        k(0.5f, { 7.0f, 24.0f, 8.0f }, { 0.0f, 0.3f, 0.95f }, { 0.3f, -0.1f, -0.95f }, 80.0f),
-                        k(1.0f, { 3.0f, 30.0f, 22.0f }, { -0.1f, 0.1f, 1.0f }, { 0.3f, 0.2f, -0.93f }, 85.0f) } },
+                    { guard, k(1.0f, { 11.0f, 9.0f, low }, { 0.10f, 0.45f, 0.88f }, { 0.38f, -0.38f, -0.84f }, 12.0f) },
+                    { k(0.0f, { 11.0f, 9.0f, low }, { 0.10f, 0.45f, 0.88f }, { 0.38f, -0.38f, -0.84f }, 12.0f),
+                        k(0.5f, { 5.0f, 29.0f, 9.0f }, { 0.0f, 0.45f, 0.89f }, { 0.32f, -0.10f, -0.94f }, -10.0f),
+                        k(1.0f, { 0.0f, 46.0f, 22.0f }, { -0.06f, 0.32f, 0.94f }, { 0.32f, 0.18f, -0.93f }, -26.0f) } },
                 { "body", -1.0f, -1.0f, "thrust",
-                    { guard, k(1.0f, { 10.0f, 6.0f, 4.0f }, { 0.0f, 0.7f, 0.7f }, { 0.5f, -0.5f, -0.7f }, 0.0f) },
-                    { k(0.0f, { 10.0f, 6.0f, 4.0f }, { 0.0f, 0.7f, 0.7f }, { 0.5f, -0.5f, -0.7f }, 0.0f),
-                        k(0.5f, { 6.0f, 26.0f, -2.0f }, { -0.1f, 0.95f, 0.1f }, { 0.6f, -0.1f, -0.8f }, -45.0f),
-                        k(1.0f, { 2.0f, 52.0f, -8.0f }, { -0.05f, 1.0f, -0.1f }, { 0.7f, 0.0f, -0.7f }, -85.0f) } },
+                    { guard, k(1.0f, { 9.0f, 7.0f, 4.0f }, { 0.0f, 0.72f, 0.69f }, { 0.45f, -0.45f, -0.77f }, 8.0f) },
+                    { k(0.0f, { 9.0f, 7.0f, 4.0f }, { 0.0f, 0.72f, 0.69f }, { 0.45f, -0.45f, -0.77f }, 8.0f),
+                        k(0.5f, { 4.0f, 29.0f, 0.0f }, { -0.06f, 0.97f, 0.12f }, { 0.55f, -0.10f, -0.83f }, -12.0f),
+                        k(1.0f, { 0.0f, 50.0f, -3.0f }, { -0.04f, 1.0f, -0.06f }, { 0.60f, 0.0f, -0.80f }, -26.0f) } },
                 { "long cross", 1.0f, 1.0f, "thrust",
-                    { guard, k(1.0f, { 12.0f, 2.0f, 16.0f }, { 0.2f, 0.4f, 0.9f }, { 0.6f, -0.5f, -0.6f }, 0.0f) },
-                    { k(0.0f, { 12.0f, 2.0f, 16.0f }, { 0.2f, 0.4f, 0.9f }, { 0.6f, -0.5f, -0.6f }, 0.0f),
-                        k(0.5f, { 6.0f, 28.0f, 17.0f }, { -0.1f, 0.95f, 0.3f }, { 0.7f, -0.1f, -0.7f }, -45.0f),
-                        k(1.0f, { 0.0f, 60.0f, 17.0f }, { -0.05f, 1.0f, 0.05f }, { 0.7f, 0.0f, -0.7f }, -85.0f) } },
+                    { guard, k(1.0f, { 11.0f, 4.0f, 13.0f }, { 0.15f, 0.50f, 0.85f }, { 0.52f, -0.45f, -0.72f }, 12.0f) },
+                    { k(0.0f, { 11.0f, 4.0f, 13.0f }, { 0.15f, 0.50f, 0.85f }, { 0.52f, -0.45f, -0.72f }, 12.0f),
+                        k(0.5f, { 5.0f, 31.0f, 14.5f }, { -0.06f, 0.96f, 0.25f }, { 0.58f, -0.10f, -0.81f }, -14.0f),
+                        k(1.0f, { 0.0f, 55.0f, 15.0f }, { -0.04f, 1.0f, 0.04f }, { 0.62f, 0.0f, -0.78f }, -30.0f) } },
                 { "overhand hook", -1.0f, 1.0f, "chop",
-                    { guard, k(1.0f, { 20.0f, 4.0f, 22.0f }, { 0.4f, 0.3f, 0.85f }, { 0.9f, -0.3f, 0.3f }, -20.0f) },
-                    { k(0.0f, { 20.0f, 4.0f, 22.0f }, { 0.4f, 0.3f, 0.85f }, { 0.9f, -0.3f, 0.3f }, -20.0f),
-                        k(0.5f, { 14.0f, 28.0f, 20.0f }, { -0.4f, 0.85f, 0.2f }, { 0.9f, 0.1f, 0.5f }, -70.0f),
-                        k(1.0f, { -4.0f, 36.0f, 12.0f }, { -0.9f, 0.3f, -0.2f }, { 0.6f, 0.4f, 0.7f }, -90.0f) } },
+                    { guard, k(1.0f, { 15.0f, 9.0f, 17.0f }, { 0.35f, 0.35f, 0.87f }, { 0.80f, -0.25f, 0.22f }, 12.0f) },
+                    { k(0.0f, { 15.0f, 9.0f, 17.0f }, { 0.35f, 0.35f, 0.87f }, { 0.80f, -0.25f, 0.22f }, 12.0f),
+                        k(0.5f, { 10.0f, 32.0f, 16.5f }, { -0.35f, 0.88f, 0.20f }, { 0.82f, 0.08f, 0.38f }, -14.0f),
+                        k(1.0f, { -1.0f, 47.0f, 13.0f }, { -0.80f, 0.55f, -0.18f }, { 0.60f, 0.32f, 0.48f }, -30.0f) } },
             } });
         }
     }
@@ -398,6 +563,42 @@ namespace RagdollCore
     const WheelLines& fistLines()
     {
         static const WheelLines lines = makeFistLines();
+        return lines;
+    }
+
+    const AttackLine& fistJabLine()
+    {
+        static const AttackLine line = [] {
+            const auto k = [](float u, JPH::Vec3 hand, JPH::Vec3 knuckles, JPH::Vec3 elbow, float twist) {
+                return key(u, hand, knuckles.Normalized(), elbow.Normalized(), twist);
+            };
+            // Snappy zero-telegraph lead jab (right-hand canonical sense; mirrored
+            // for left lead): shoots directly out of guard with tight 14 deg shoulder
+            // pop so the rear cross stays coiled behind it for an instant 1-2!
+            const ChamberKey guard
+                = k(0.0f, { 6.8f, 14.5f, 10.2f }, { -0.14f, 0.66f, 0.74f }, { 0.26f, -0.20f, -0.94f }, 0.0f);
+            const ChamberKey launch
+                = k(1.0f, { 7.0f, 15.0f, 10.5f }, { -0.10f, 0.76f, 0.64f }, { 0.26f, -0.16f, -0.95f }, 3.0f);
+            return AttackLine{
+                "jab", 0.0f, -1.0f, "thrust",
+                { guard, launch },
+                { k(0.0f, { 7.0f, 15.0f, 10.5f }, { -0.10f, 0.76f, 0.64f }, { 0.26f, -0.16f, -0.95f }, 3.0f),
+                    k(0.45f, { 3.5f, 34.0f, 11.2f }, { -0.04f, 0.98f, 0.16f }, { 0.32f, -0.06f, -0.95f }, -7.0f),
+                    k(1.0f, { 1.0f, 51.5f, 11.8f }, { -0.04f, 1.0f, 0.02f }, { 0.36f, 0.02f, -0.93f }, -14.0f) },
+            };
+        }();
+        return line;
+    }
+
+    const WheelLines& heavyAxeLines()
+    {
+        static const WheelLines lines = makeHeavyAxeLines();
+        return lines;
+    }
+
+    const WheelLines& greatswordLines()
+    {
+        static const WheelLines lines = makeGreatswordLines();
         return lines;
     }
 
@@ -541,6 +742,15 @@ namespace RagdollCore
         // support grip, GRIP-01), the player x1.15 / x1.05 (HSC_PLAYER_SPEED).
         const float playerSpeed = input.mPlayer ? (input.mTwoHanded ? 1.05f : 1.15f) : 1.0f;
         Pace pace;
+        const float rawSkillScale = weaponSkillCadenceScale(input.mSkill);
+        // Skill and fatigue slow ONLY post-swing recovery for the next attack,
+        // never the actual swing speed (mAttackSpeed / mWind / mCut stay crisp).
+        const float skillScale = input.mPlayer
+            ? rawSkillScale
+            : (0.68f + 0.32f * std::clamp((rawSkillScale - 0.46f) / 0.54f, 0.0f, 1.0f));
+        const float fatigueScale = fatigueCadenceScale(input.mFatigue);
+        const float cadenceScale = std::clamp(skillScale * fatigueScale, 0.34f, 1.0f);
+        const float recoverySlow = 1.0f + 2.2f * (1.0f - cadenceScale);
         const float response = std::clamp(input.mResponse, 0.25f, 4.0f);
         pace.mAttackSpeed = (input.mTwoHanded ? 1.3f : 1.5f) * playerSpeed * response;
         pace.mCarried = std::clamp(input.mWeight * 0.08f, 0.4f, 4.0f);
@@ -550,28 +760,44 @@ namespace RagdollCore
         const float flow = std::clamp(input.mChainFlowGain, 0.0f, 1.0f);
         const float combo = (input.mPlayerRiposte ? 0.5f : 1.0f) * (1.0f - 0.4f * flow);
         // NPCs open (NPC_PACE 1.6, 0.15, 0.7, 1.5); a riposte winds up
-        // AI_RIPOSTE[3] (0.5) as long and holds no chamber.
-        const float npcWind = input.mPlayer ? 1.0f : 1.6f * (input.mNpcRiposte ? 0.5f : 1.0f);
+        // AI_RIPOSTE[3] (0.5) as long and holds no chamber. When winded
+        // (< 10% fatigue), NPC swings become slightly heavier/telegraphed
+        // (+18% windup) so desperate attacks stay dangerous yet readable.
+        const float windedNpcTelegraph = (!input.mPlayer && !input.mNpcRiposte && input.mFatigue < 0.10f)
+            ? (1.0f + 0.18f * std::clamp((0.10f - std::max(0.0f, input.mFatigue)) / 0.10f, 0.0f, 1.0f))
+            : 1.0f;
+        const float npcWindScale = input.mPlayer ? 1.0f : std::clamp(input.mNpcWindScale, 0.5f, 1.5f);
+        const float npcChamberScale = input.mPlayer ? 1.0f : std::clamp(input.mNpcChamberHoldScale, 0.0f, 1.5f);
+        const float npcCutScale = input.mPlayer ? 1.0f : std::clamp(input.mNpcCutTimeScale, 0.6f, 1.4f);
+        const float npcReleaseHoldScale = input.mPlayer ? 1.0f : std::clamp(input.mNpcReleaseHoldScale, 0.35f, 1.5f);
+        const float npcWind = input.mPlayer
+            ? 1.0f
+            : 1.6f * (input.mNpcRiposte ? 0.5f : 1.0f) * windedNpcTelegraph * npcWindScale;
         // The player's fists and daggers (HSC_SHORT_PACE 0.12, 0.15, 0.35, 0.5).
         const bool playerShort = input.mShort && input.mPlayer;
         pace.mWind = combo * (playerShort ? 0.12f / (playerSpeed * response) : 0.35f * weightPace * npcWind);
-        pace.mCut = playerShort ? 0.15f / (playerSpeed * response) : 0.25f * weightPace;
-        pace.mChamberHold = !input.mPlayer && !input.mNpcRiposte ? 0.15f : 0.0f;
+        pace.mCut = (playerShort ? 0.15f / (playerSpeed * response) : 0.25f * weightPace) * npcCutScale;
+        pace.mChamberHold = !input.mPlayer && !input.mNpcRiposte ? 0.15f * npcChamberScale : 0.0f;
+        const float exhaustedHold = input.mFatigue < 0.30f
+            ? 0.20f * std::clamp((0.30f - std::max(0.0f, input.mFatigue)) / 0.30f, 0.0f, 1.0f)
+            : 0.0f;
         pace.mReleaseHold
-            = std::max(input.mShort ? 0.35f : input.mTwoHanded ? 1.0f : 0.3f, input.mPlayer ? 0.0f : 0.7f);
+            = std::max(input.mShort ? 0.35f : input.mTwoHanded ? 1.0f : 0.3f,
+                  input.mPlayer ? 0.0f : 0.7f * npcReleaseHoldScale)
+            + exhaustedHold;
         // HSC_RETURN 0.4 / 0.6, x1.5 for NPCs, up to x1.2 at no control
-        // (HSC_RETURN_SKILL 0.2).
+        // (HSC_RETURN_SKILL 0.2), stretched by recoverySlow for lower skill/fatigue.
         const float loss = std::clamp((1.0f - input.mControl) / 0.8f, 0.0f, 1.0f);
         pace.mReturn = (input.mShort ? 0.5f : input.mTwoHanded ? 0.6f : 0.4f) * (input.mPlayer ? 1.0f : 1.5f)
-            * (1.0f + 0.2f * loss) / response;
+            * (1.0f + 0.2f * loss) * recoverySlow / response;
         pace.mWindHaste = 1.0f / std::max(0.2f, combo);
         // K2_DAGGER_THRUST (bookmark 11-05: "almost not even cap how fast").
         if (input.mDaggerThrust && input.mPlayer)
         {
             pace.mWind = combo * 0.04f / response;
             pace.mCut = 0.07f / response;
-            pace.mReturn = 0.16f / response;
-            pace.mReleaseHold = 0.08f;
+            pace.mReturn = 0.16f * recoverySlow / response;
+            pace.mReleaseHold = 0.08f * recoverySlow + exhaustedHold;
             // Not the route's haste: at 3x (9x its acceleration) a held wind-up's
             // hand chattered round its target (play 11-06: "the hand starts
             // vibrating"; the commanded tip reversed on 45% of wind-up steps
@@ -583,8 +809,8 @@ namespace RagdollCore
         {
             pace.mWind = std::min(pace.mWind, combo * input.mSpearThrustWind / response);
             pace.mCut = std::min(pace.mCut, std::max(0.05f, input.mSpearThrustCut) / response);
-            pace.mReturn = std::min(pace.mReturn, std::max(0.05f, input.mSpearThrustReturn) / response);
-            pace.mReleaseHold = std::min(pace.mReleaseHold, 0.2f);
+            pace.mReturn = std::min(pace.mReturn, std::max(0.05f, input.mSpearThrustReturn) * recoverySlow / response);
+            pace.mReleaseHold = std::min(pace.mReleaseHold, 0.2f * recoverySlow + exhaustedHold);
         }
         // K2_MOMENTUM_WIND: the body moving along the coming cut.
         const float haste = std::isfinite(input.mMomentumHaste) ? std::clamp(input.mMomentumHaste, 1.0f, 3.0f) : 1.0f;

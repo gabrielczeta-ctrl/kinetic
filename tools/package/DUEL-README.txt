@@ -1,33 +1,29 @@
-KINETIC duel - 1v1 with a friend (experimental)
-================================================
+KINETIC DUEL — Online PvP (NET-02)
+===================================
 
-Both of you need this KINETIC folder (the same build) and your own Morrowind.
+Play 1v1 physics-driven duels online with friends or via Quick Match.
+No port forwarding or Tailscale required when using the KINETIC DUEL Online
+launcher/relay (direct LAN / Tailscale still works via KINETIC-Duel.cmd).
 
-1. Connect your PCs
-   Same house: nothing to do, use the LAN address (ipconfig).
-   Over the internet: both install Tailscale (https://tailscale.com, free), sign in,
-   and share your machine with your friend (or both join the same tailnet).
-   The host's address is then "tailscale ip -4" (a 100.x.y.z number).
-   Without Tailscale the host must forward UDP port 27015 on the router.
+1. Online Launcher (Room Codes & Quick Match)
+   - Run Launch-Kinetic-Duel.cmd in the KINETIC DUEL Online launcher's folder
+   - Sign in as Guest or register an account to track ELO & wins/losses
+   - Click "Find Opponent" (Quick Match) or "Create Room" / enter a 4-letter Room Code
+   - When both fighters click Ready Up, KINETIC DUEL launches automatically via UDP Relay
+     and upgrades to direct P2P via NAT hole-punching whenever your routers allow.
 
-2. Start
-   Host:  run KINETIC-Duel.cmd, choose 1, type your name.
-   Guest: run KINETIC-Duel.cmd, choose 2, type the host's address and your name.
-   Both start on a flat test floor, facing each other, with a steel longsword
-   and the same stats. The bar at the top shows the connection, the score, the
-   opponent's health and the ping.
+2. In-Game Controls
+   - F8 : Open Loadout & Appearance menu (14 playstyles, Light/Medium/Heavy/None armor,
+          materials, spells, and fighter appearance — synced to opponent's puppet)
+   - R  : Ready Up (in lobby) / Request Rematch (after match end)
+   - F  : Draw weapon / Ready spell
+   - LMB: Drag to steer / click to strike (or cast / shoot)
+   - RMB: Guard / Shield block
+   - Alt: Dodge / Dodge-roll
 
-3. Fight
-   Draw (F), then fight as in KINETIC: hold the left button and move the mouse
-   to steer the blade, click to swing, right button to guard.
-   A round ends when someone drops to 1 health; after 4 seconds both are healed
-   and put back. Nobody dies.
-
-How it works: each game runs its own fighter at full speed; the opponent is a
-copy of their body, replayed about 0.1 s behind. Your game decides your hits on
-them and sends the damage and the push; theirs decides theirs on you.
-
-Known limits of this first version: one weapon (steel longsword); the copy's
-blade blocks and clashes with yours, but a parry only knocks back the body of
-the player whose game saw it; no wound marks on the copy; the copy looks like
-your own character, not your friend's.
+3. What's Synced in NET-02
+   - Full-body physics pose replay (~100 ms jitter buffer)
+   - Synced weapon & shield clashes (recoil, parry knock, guard-break, sparks, clang)
+   - Synced localized wound marks & blood bursts
+   - Synced magic bolts & arrows/projectiles (dodgeable and shield-blockable on victim)
+   - Full Best-of-N match flow (3-2-1 countdown, round resets, match victory, rematch)

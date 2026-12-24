@@ -7,6 +7,7 @@ set(LAUNCHER
     textslotmsgbox.cpp
     importpage.cpp
     settingspage.cpp
+    kineticpage.cpp
 
     utils/cellnameloader.cpp
     utils/profilescombobox.cpp
@@ -25,6 +26,7 @@ set(LAUNCHER_HEADER
     textslotmsgbox.hpp
     importpage.hpp
     settingspage.hpp
+    kineticpage.hpp
 
     utils/cellnameloader.hpp
     utils/profilescombobox.hpp

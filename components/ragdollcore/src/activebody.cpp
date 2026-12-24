@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -101,8 +102,11 @@ namespace RagdollCore
             (error - up * errorUp) * kh + (velocityError - up * velocityErrorUp) * dh,
             s.mHorizontalCap * g * strength, saturated) * std::clamp(in.mHorizontalScale, 0.0f, 1.0f);
         float vertical = errorUp * kv + velocityErrorUp * dv;
+        const bool rampOvershoot
+            = !in.mJumping && errorUp < -2.0f && velocity.Dot(up) > in.mTargetVelocity.Dot(up) + 20.0f;
         const float upCap = s.mUpCap * std::max(1.0f, in.mUpCapScale) * g * strength * support;
-        const float downCap = s.mDownCap * std::max(1.0f, in.mUpCapScale) * g * strength;
+        const float downCapBase = rampOvershoot ? std::max(s.mDownCap, s.mUpCap) : s.mDownCap;
+        const float downCap = downCapBase * std::max(1.0f, in.mUpCapScale) * g * strength;
         if (vertical > upCap || vertical < -downCap)
         {
             vertical = std::clamp(vertical, -downCap, upCap);
@@ -140,8 +144,14 @@ namespace RagdollCore
             if (grounded == 0)
             {
                 // In the air the routed share has nothing to push against.
+                // Exception: when non-jumping ramp climb overshoot lifts the
+                // pelvis above its target with upward velocity, keep downward
+                // braking so the soft root does not catapult the body off crests.
                 const float forceUp = force.Dot(up);
-                force = (force - up * forceUp) * (1.0f - routingSide) + up * (forceUp * (1.0f - routingUp));
+                const float keepUp = (rampOvershoot && vertical < 0.0f)
+                    ? (correction.Dot(up) * part.mMass + weight.Dot(up) * part.mMass * (1.0f - routingUp))
+                    : (forceUp * (1.0f - routingUp));
+                force = (force - up * forceUp) * (1.0f - routingSide) + up * keepUp;
             }
             out.mForces[i] = force;
             upperTotal += force;
@@ -274,5 +284,62 @@ namespace RagdollCore
                 problems.push_back(path + ":" + std::to_string(number) + ": bad setting '" + key + "'");
         }
         return problems;
+    }
+
+    float parsePelvisHold(const char* text)
+    {
+        if (text == nullptr)
+            return 0.0f;
+        std::istringstream parse(text);
+        float value = 0.0f;
+        if (!(parse >> value) || !std::isfinite(value))
+            return 0.0f;
+        return std::clamp(value, 0.0f, 20.0f);
+    }
+
+    float pelvisHoldScale(float gain, float strength)
+    {
+        if (!(gain > 0.0f) || !std::isfinite(strength))
+            return 1.0f;
+        return 1.0f + gain * (1.0f - std::clamp(strength, 0.0f, 1.0f));
+    }
+
+    CombatGroundingSettings parseCombatGrounding(const char* text)
+    {
+        CombatGroundingSettings settings;
+        if (!text)
+            return settings;
+        float on = 0.0f, time = settings.mLedgeTime, speed = settings.mLedgeSpeed, reach = 0.0f;
+        const int read = std::sscanf(text, "%f,%f,%f,%f", &on, &time, &speed, &reach);
+        if (read < 1 || !std::isfinite(on) || on < 0.5f)
+            return settings;
+        settings.mOn = true;
+        if (read >= 2 && std::isfinite(time) && time > 0.0f)
+            settings.mLedgeTime = std::min(time, 2.0f);
+        if (read >= 3 && std::isfinite(speed) && speed < 0.0f)
+            settings.mLedgeSpeed = std::max(speed, -2000.0f);
+        if (read >= 4 && std::isfinite(reach) && reach > 0.0f)
+            settings.mReach = std::min(reach, 48.0f);
+        return settings;
+    }
+
+    bool ledgeDropCounts(
+        float airTime, float verticalSpeed, float baseTime, bool combat, const CombatGroundingSettings& settings)
+    {
+        float time = baseTime;
+        float speed = -100.0f;
+        if (combat && settings.mOn)
+        {
+            time = std::max(time, settings.mLedgeTime);
+            speed = std::min(speed, settings.mLedgeSpeed);
+        }
+        return airTime >= time && verticalSpeed < speed;
+    }
+
+    float ledgeDropPoseScale(float airTime, const CombatGroundingSettings& settings)
+    {
+        if (!settings.mOn || !(settings.mLedgeTime > 0.0f))
+            return 1.0f;
+        return std::clamp((airTime - settings.mLedgeTime) / settings.mLedgeTime, 0.0f, 1.0f);
     }
 }

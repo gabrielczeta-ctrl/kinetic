@@ -1,7 +1,7 @@
 #ifndef OPENMW_COMPONENTS_RAGDOLLCORE_HITREACTION_H
 #define OPENMW_COMPONENTS_RAGDOLLCORE_HITREACTION_H
 
-#include "referencegait.hpp"
+#include "locomotionsteering.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -72,7 +72,7 @@ namespace RagdollCore
             mKnockdownAccumulator *= keep;
         }
 
-        HitReactionBand band(bool stunActive, const ReferenceGaitProfile& gait) const
+        HitReactionBand band(bool stunActive, const LocomotionSteeringProfile& gait) const
         {
             if (!stunActive)
                 return HitReactionBand::None;

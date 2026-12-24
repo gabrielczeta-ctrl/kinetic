@@ -1,8 +1,10 @@
 #include "maindialog.hpp"
 
+#include <QActionGroup>
 #include <QCloseEvent>
 #include <QDir>
 #include <QMessageBox>
+#include <QProcess>
 #include <QStringList>
 #include <QTime>
 
@@ -20,6 +22,7 @@
 #include "datafilespage.hpp"
 #include "graphicspage.hpp"
 #include "importpage.hpp"
+#include "kineticpage.hpp"
 #include "settingspage.hpp"
 
 namespace
@@ -39,9 +42,12 @@ void cfgError(const QString& title, const QString& msg)
     msgBox.exec();
 }
 
-Launcher::MainDialog::MainDialog(const Files::ConfigurationManager& configurationManager, QWidget* parent)
+Launcher::MainDialog::MainDialog(const Files::ConfigurationManager& configurationManager,
+    const Files::ConfigurationManager& settingsConfiguration, const std::filesystem::path& kineticDir, QWidget* parent)
     : QMainWindow(parent)
     , mCfgMgr(configurationManager)
+    , mSettingsCfgMgr(settingsConfiguration)
+    , mKineticDir(kineticDir)
     , mGameSettings(mCfgMgr)
 {
     setupUi(this);
@@ -73,12 +79,30 @@ Launcher::MainDialog::MainDialog(const Files::ConfigurationManager& configuratio
 
     createIcons();
 
+    if (!mKineticDir.empty())
+    {
+        setWindowTitle(tr("KINETIC Launcher"));
+        setWindowIcon(QIcon(":/images/kinetic.png"));
+        buttonBox->button(QDialogButtonBox::Ok)->setText(tr("Launch KINETIC"));
+
+        mKineticAction = new QAction(QIcon(":/images/kinetic.png"), QStringLiteral("KINETIC"), this);
+        mKineticAction->setToolTip(tr("The Duel Arena, this version and its files"));
+        mKineticAction->setCheckable(true);
+        connect(mKineticAction, &QAction::triggered, this, &MainDialog::enableKineticPage);
+        toolBar->addAction(mKineticAction);
+
+        // One page button is down at a time, whichever function changes the page.
+        auto* pages = new QActionGroup(this);
+        for (QAction* action : { dataAction, graphicsAction, settingsAction, importAction, mKineticAction })
+            pages->addAction(action);
+    }
+
     QWidget* spacer = new QWidget();
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     toolBar->addWidget(spacer);
 
     QLabel* logo = new QLabel(this);
-    logo->setPixmap(QIcon(":/images/openmw-header.png").pixmap(QSize(294, 64)));
+    logo->setPixmap(QIcon(mKineticDir.empty() ? ":/images/openmw-header.png" : ":/images/kinetic-header.png").pixmap(QSize(294, 64)));
     toolBar->addWidget(logo);
     toolBar->setStyleSheet(toolBarStyle);
 }
@@ -118,7 +142,8 @@ void Launcher::MainDialog::createPages()
     if (pagesWidget->count() != 0)
         return;
 
-    mDataFilesPage = new DataFilesPage(mCfgMgr, mGameSettings, mLauncherSettings, this);
+    mDataFilesPage = new DataFilesPage(mCfgMgr, mGameSettings, mLauncherSettings,
+        mKineticDir.empty() ? QString() : Files::pathToQString(mKineticDir / "data"), this);
     mGraphicsPage = new GraphicsPage(this);
     mImportPage = new ImportPage(mCfgMgr, mGameSettings, mLauncherSettings, this);
     mSettingsPage = new SettingsPage(mCfgMgr, mGameSettings, this);
@@ -128,6 +153,12 @@ void Launcher::MainDialog::createPages()
     pagesWidget->addWidget(mGraphicsPage);
     pagesWidget->addWidget(mSettingsPage);
     pagesWidget->addWidget(mImportPage);
+    if (!mKineticDir.empty())
+    {
+        mKineticPage = new KineticPage(mKineticDir, this);
+        connect(mKineticPage, &KineticPage::arenaRequested, this, &MainDialog::playArena);
+        pagesWidget->addWidget(mKineticPage);
+    }
 
     // Select the first page
     dataAction->setChecked(true);
@@ -216,6 +247,9 @@ void Launcher::MainDialog::setVersionLabel()
     versionLabel->setToolTip(tr("Compiled on %1 %2")
                                  .arg(QLocale::system().toString(compileDate, QLocale::LongFormat),
                                      QLocale::system().toString(compileTime, QLocale::ShortFormat)));
+
+    if (!mKineticDir.empty())
+        versionLabel->setText(KineticPage::readVersion(mKineticDir) + QStringLiteral(" - ") + versionLabel->text());
 }
 
 bool Launcher::MainDialog::setup()
@@ -308,6 +342,13 @@ void Launcher::MainDialog::enableImportPage()
     graphicsAction->setChecked(false);
     settingsAction->setChecked(false);
     importAction->setChecked(true);
+}
+
+void Launcher::MainDialog::enableKineticPage()
+{
+    pagesWidget->setCurrentWidget(mKineticPage);
+    mImportPage->resetProgressBar();
+    mKineticAction->setChecked(true);
 }
 
 bool Launcher::MainDialog::setupLauncherSettings()
@@ -440,7 +481,7 @@ bool Launcher::MainDialog::setupGraphicsSettings()
     Settings::Manager::clear(); // Ensure to clear previous settings in case we had already loaded settings.
     try
     {
-        Settings::Manager::load(mCfgMgr);
+        Settings::Manager::load(mSettingsCfgMgr);
         return true;
     }
     catch (std::exception& e)
@@ -514,9 +555,10 @@ bool Launcher::MainDialog::writeSettings()
     file.close();
 
     // Graphics settings
-    const auto settingsPath = mCfgMgr.getUserConfigPath() / "settings.cfg";
+    const auto settingsPath = mSettingsCfgMgr.getUserConfigPath() / "settings.cfg";
     try
     {
+        std::filesystem::create_directories(settingsPath.parent_path());
         Settings::Manager::saveUser(settingsPath);
     }
     catch (std::exception& e)
@@ -594,8 +636,43 @@ void Launcher::MainDialog::play()
 
     // Launch the game detached
 
-    if (mGameInvoker->startProcess(QLatin1String("openmw"), true))
+    QStringList arguments;
+    if (!mKineticDir.empty())
+    {
+        // What KINETIC.cmd passes, so both play the same saves and settings.
+        const std::filesystem::path userData = mKineticDir / "userdata";
+        std::error_code ec;
+        std::filesystem::create_directories(userData, ec);
+        arguments << QLatin1String("--config=") + Files::pathToQString(mKineticDir / "config")
+                  << QLatin1String("--user-data=") + Files::pathToQString(userData);
+        if (std::filesystem::is_directory(userData / "data", ec))
+            arguments << QLatin1String("--data=") + Files::pathToQString(userData / "data");
+        if (!qEnvironmentVariableIsSet("OPENMW_KINETIC_SWITCHES"))
+            qputenv("OPENMW_KINETIC_SWITCHES", Files::pathToQString(mKineticDir / "kinetic-switches.cfg").toLocal8Bit());
+    }
+
+    if (mGameInvoker->startProcess(QLatin1String("openmw"), arguments, true))
         return qApp->quit();
+}
+
+void Launcher::MainDialog::playArena()
+{
+    if (!writeSettings())
+        return qApp->quit();
+
+    // The arena's own starter: it knows the arena's content files.
+    const QString script = QDir::toNativeSeparators(Files::pathToQString(mKineticDir / "KINETIC-Arena.cmd"));
+    QProcess arena;
+    arena.setProgram(qEnvironmentVariable("ComSpec", "cmd.exe"));
+#ifdef Q_OS_WIN
+    // /s with a second pair of quotes: the folder may have spaces and brackets.
+    arena.setNativeArguments(QStringLiteral("/d /s /c \"\"%1\"\"").arg(script));
+#endif
+    arena.setWorkingDirectory(Files::pathToQString(mKineticDir));
+    if (arena.startDetached())
+        return qApp->quit();
+
+    cfgError(tr("Error starting the Duel Arena"), tr("<br><b>Could not start %1</b><br>").arg(script));
 }
 
 void Launcher::MainDialog::help()

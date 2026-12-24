@@ -610,7 +610,7 @@ local function feedAim()
             balance = { x = ps.balanceRight or 0, y = ps.balanceForward or 0, tip = ps.balanceTip or 0,
             shiftX = ps.weightRight or 0, shiftY = ps.weightForward or 0, edge = ps.weightEdge or 0,
                 risk = ps.balanceRisk or 0, sigil = ps.balanceSigil },
-            ready = ps.attackReady or 1 })
+            ready = ps.attackReady or 1, targetLocked = ps.targetLocked and true or false })
     end
 end
 local function update(dt)

@@ -1,0 +1,4 @@
+MENU: menu.lua
+GLOBAL: fight_global.lua
+PLAYER: fight_player.lua
+CUSTOM: fight_guard.lua

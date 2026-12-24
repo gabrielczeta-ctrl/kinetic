@@ -52,6 +52,16 @@ namespace RagdollProfile
         // written). K2_CALM_DRAW: a held NPC is drawn as its animation.
         void setAnimationShare(float share);
 
+        // Optional per-body animation shares (0..1) blended in parent-relative
+        // local space so unbothered free locomotion arms stay attached to the
+        // physical torso while cleanly tracking the vanilla run swing.
+        void setBodyAnimationShares(std::span<const float> shares);
+
+        // Optional per-body additive model-space rotations applied around each
+        // body's pivot after parent-relative blending (children automatically
+        // ride along). Used for true-1P H2H pitch tracking and high guard.
+        void setBodyPostRotations(std::span<const JPH::Quat> rotations);
+
         // Captures evaluated model-space transforms in profile body order,
         // including configured leg target normalization. Does not change the
         // skeleton or install a callback.
@@ -85,6 +95,8 @@ namespace RagdollProfile
         std::unique_ptr<Impl> mImpl;
 
         friend SkeletonSnapshotResult snapshotSkeleton(const RagdollCore::RagdollProfile&, SceneUtil::Skeleton&);
+        friend struct GenericCreatureRagdollResult buildGenericCreatureRagdoll(
+            const RagdollCore::RagdollProfile&, SceneUtil::Skeleton&, std::string_view, float, float);
     };
 
     struct SkeletonSnapshotIssue
@@ -108,6 +120,20 @@ namespace RagdollProfile
     // plain Jolt/STL core representation. The returned data owns no OSG nodes.
     SkeletonSnapshotResult snapshotSkeleton(
         const RagdollCore::RagdollProfile& profile, SceneUtil::Skeleton& skeleton);
+
+    // Phase C: Auto-generate a valid passive death ragdoll profile, skeleton
+    // snapshot, and pose binding directly from any non-humanoid creature NIF
+    // skeleton (Guar, Kagouti, Mudcrab, Cliff Racer, Centurion, Daedroth, etc.).
+    struct GenericCreatureRagdollResult
+    {
+        std::unique_ptr<RagdollCore::RagdollProfile> mProfile;
+        SkeletonSnapshotResult mSnapshot;
+
+        bool isValid() const { return mProfile != nullptr && mSnapshot.isValid(); }
+    };
+
+    GenericCreatureRagdollResult buildGenericCreatureRagdoll(const RagdollCore::RagdollProfile& templateProfile,
+        SceneUtil::Skeleton& skeleton, std::string_view creatureId, float boundingRadius, float halfHeight);
 }
 
 #endif

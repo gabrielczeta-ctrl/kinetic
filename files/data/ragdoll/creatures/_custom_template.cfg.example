@@ -1,0 +1,74 @@
+# ==============================================================================
+# KINETIC Custom Creature Combat Profile Template (Modder Guide)
+# ==============================================================================
+# Any creature mod ALREADY works automatically in KINETIC out of the box via
+# KINETIC's automatic fallback (by ESM creature type, blood type, flight flag,
+# collision radius, and level).
+#
+# Use this config system whenever you want to give custom creatures tailored
+# physical material hardness, sparks/bone-crack/ethereal rules, natural
+# deflections, poise, hyper-armor, or reactive evades!
+#
+# HOW TO USE:
+#   Option A (Bundled with an OpenMW mod — recommended):
+#     Put your `.cfg` file inside your mod's `data=` folder at:
+#       <YourMod>/ragdoll/creatures/<your_mod>.cfg
+#     OpenMW's VFS loads all `ragdoll/creatures/*.cfg` files automatically in
+#     alphabetical order (and later `data=` folders override same-named files).
+#
+#   Option B (Local KINETIC installation override):
+#     Drop a `.cfg` file directly into:
+#       <KINETIC>/ragdoll/creatures/<my_creatures>.cfg
+#
+# PRECEDENCE:
+#   1. Exact `id =` rules (checked last-loaded first).
+#   2. Substring `match =` rules (matched against lowercased "record_id mesh_path",
+#      checked last-loaded first).
+#   3. KINETIC's built-in Morrowind/Tribunal/Bloodmoon + generic ESM fallback.
+#
+# AVAILABLE FIELDS:
+#   id               = comma-separated exact ESM creature record IDs (optional)
+#   match            = comma-separated case-insensitive substrings (id or mesh)
+#   creature_type    = optional filter: 0=Creature, 1=Daedra, 2=Undead, 3=Humanoid
+#   blood_type       = optional filter: 0=Red, 1=Skeleton/Bone, 2=Metal/Sparks
+#   flies            = optional filter: true | false
+#   material         = flesh | hide | chitin | bone | stone | metal | ethereal | flame
+#   defense          = none | carapace | horn_and_hide | claw_swat | brass_guard | agile_evade | aerial_swoop
+#   base_hardness    = 0.0..1.0 (unarmored / flank hardness; ~0.10 flesh, ~0.35 hide, ~0.60 stone, ~0.80 metal)
+#   armored_hardness = 0.0..1.0 (shell / brow / armored frontal zone hardness)
+#   mass_kg          = 8..500 (optional; omit to derive from creature collision radius)
+#   poise            = 80..1400 (impulse to stagger; ~160 rat, ~350 nix-hound, ~600 bear/ogrim, ~800 centurion)
+#   deflect_strength = 0..1500 (momentum a natural deflect turns; 0 = never deflects)
+#   deflect_cooldown = seconds between active deflections (default 1.6)
+#   evade_cooldown   = seconds between agile hops/swoops (default 2.2)
+#   evade_impulse    = horizontal evade burst in u/s (e.g. 190..235)
+#   hyper_armor      = true | false (resists stagger mid-charge/heavy swing)
+#   shock_feedback   = true | false (Storm Atronach metallic strike shock recoil)
+#   fire_feedback    = true | false (Flame Atronach close-strike ember burst)
+# ==============================================================================
+
+# Rename this file to `<your_mod>.cfg` (removing `.example`) to activate!
+
+# [example_armored_beetle]
+# match = mymod_beetle, mymod_scarab
+# material = chitin
+# defense = carapace
+# base_hardness = 0.40
+# armored_hardness = 0.72
+# mass_kg = 85
+# deflect_strength = 460
+# poise = 340
+# deflect_cooldown = 1.9
+
+# [example_named_boss]
+# id = mymod_iron_warden_boss
+# material = metal
+# defense = brass_guard
+# base_hardness = 0.74
+# armored_hardness = 0.88
+# mass_kg = 300
+# deflect_strength = 860
+# poise = 720
+# deflect_cooldown = 1.6
+# hyper_armor = true
+# shock_feedback = true

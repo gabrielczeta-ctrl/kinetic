@@ -195,6 +195,9 @@ namespace MWBase
         virtual void stopSound(Sound* sound) = 0;
         ///< Stop the given sound from playing
 
+        virtual void setSoundLowpass(Sound* /*sound*/, float /*gain*/, float /*gainHF*/) {}
+        ///< Apply per-voice EFX low-pass EQ filtering (gain and high-frequency gain in [0, 1]).
+
         virtual void stopSound3D(const MWWorld::ConstPtr& reference, const ESM::RefId& soundId) = 0;
         ///< Stop the given object from playing the given sound.
 

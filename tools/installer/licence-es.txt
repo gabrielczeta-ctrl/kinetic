@@ -1,0 +1,16 @@
+KINETIC es software libre con la Licencia Pública General de GNU, versión 3.
+Es una versión modificada de OpenMW (https://openmw.org). No es una versión
+oficial de OpenMW y el proyecto OpenMW no la respalda. No contiene datos del
+juego Morrowind.
+
+Puedes usarlo, copiarlo, cambiarlo y compartirlo según los términos de abajo
+(el texto legal está en inglés). No tiene garantía.
+
+Dónde está el código fuente:
+@SOURCE@
+
+Las licencias de las bibliotecas que usa se instalan con el juego en
+THIRD-PARTY-NOTICES.txt.
+
+------------------------------------------------------------------------------
+

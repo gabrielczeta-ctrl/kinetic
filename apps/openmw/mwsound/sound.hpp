@@ -42,6 +42,8 @@ namespace MWSound
         float mFadeVolume = 1.0f;
         float mFadeTarget = 0.0f;
         float mFadeStep = 0.0f;
+        float mLowpassGain = 1.0f;
+        float mLowpassGainHF = 1.0f;
     };
 
     class SoundBase
@@ -64,6 +66,11 @@ namespace MWSound
         void setVolume(float volume) { mParams.mVolume = volume; }
         void setPitch(float pitch) { mParams.mPitch = pitch; }
         void setBaseVolume(float volume) { mParams.mBaseVolume = volume; }
+        void setLowpass(float gain, float gainHF)
+        {
+            mParams.mLowpassGain = std::clamp(gain, 0.0f, 1.0f);
+            mParams.mLowpassGainHF = std::clamp(gainHF, 0.0f, 1.0f);
+        }
         void setFadeout(float duration) { setFade(duration, 0.0, Play_StopAtFadeEnd); }
 
         /// Fade to the given linear gain within the specified amount of time.
@@ -159,6 +166,8 @@ namespace MWSound
         const osg::Vec3f& getVelocity() const { return mParams.mVel; }
         float getRealVolume() const { return mParams.mVolume * mParams.mBaseVolume * mParams.mFadeVolume; }
         float getPitch() const { return mParams.mPitch; }
+        float getLowpassGain() const { return mParams.mLowpassGain; }
+        float getLowpassGainHF() const { return mParams.mLowpassGainHF; }
         float getMinDistance() const { return mParams.mMinDistance; }
         float getMaxDistance() const { return mParams.mMaxDistance; }
 

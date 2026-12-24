@@ -1,0 +1,4 @@
+MENU: menu.lua
+GLOBAL: bench_global.lua
+PLAYER: bench_player.lua
+CUSTOM: stance.lua

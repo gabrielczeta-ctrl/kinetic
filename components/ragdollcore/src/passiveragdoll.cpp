@@ -1,5 +1,6 @@
 #include <ragdollcore/passiveragdoll.hpp>
 #include <ragdollcore/controller.hpp>
+#include <ragdollcore/unitmodel.hpp>
 
 // clang-format off
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
@@ -167,6 +168,8 @@ namespace RagdollCore
                 = mPhysicsSystem->GetBodyInterface().GetCenterOfMassPosition(getBodyId(driven));
             motor->mConstraint = static_cast<JPH::SixDOFConstraint*>(mPhysicsSystem->GetBodyInterface()
                     .CreateConstraint(&settings, getBodyId(reaction), getBodyId(driven)));
+            if (!motor->mConstraint)
+                return;
             mPhysicsSystem->AddConstraint(motor->mConstraint);
             mForceMotors.push_back(std::move(motor));
             found = std::prev(mForceMotors.end());
@@ -214,6 +217,21 @@ namespace RagdollCore
         , mRequestedHingeAngles(mRagdoll->GetBodyCount())
     {
         mMotorPose->SetSkeleton(mRagdoll->GetRagdollSettings()->GetSkeleton());
+        const std::size_t bodyCount = mRagdoll->GetBodyCount();
+        const std::size_t constraintCount = mRagdoll->GetConstraintCount();
+        mConstraintBodyIndices.reserve(constraintCount);
+        auto findIndex = [&](JPH::BodyID id) -> std::size_t {
+            for (std::size_t i = 0; i < bodyCount; ++i)
+                if (mRagdoll->GetBodyID(static_cast<int>(i)) == id)
+                    return i;
+            return bodyCount;
+        };
+        for (std::size_t i = 0; i < constraintCount; ++i)
+        {
+            const JPH::TwoBodyConstraint* constraint = mRagdoll->GetConstraint(static_cast<int>(i));
+            mConstraintBodyIndices.emplace_back(
+                findIndex(constraint->GetBody1()->GetID()), findIndex(constraint->GetBody2()->GetID()));
+        }
     }
 
     PassiveRagdoll::~PassiveRagdoll()
@@ -429,7 +447,12 @@ namespace RagdollCore
             mSoftAnchorConstraint = static_cast<JPH::SixDOFConstraint*>(
                 bodies.CreateConstraint(&settings, mSoftAnchor, pelvis));
             if (!mSoftAnchorConstraint)
+            {
+                bodies.RemoveBody(mSoftAnchor);
+                bodies.DestroyBody(mSoftAnchor);
+                mSoftAnchor = JPH::BodyID();
                 return false;
+            }
             mPhysicsSystem->AddConstraint(mSoftAnchorConstraint);
         }
         bodies.MoveKinematic(mSoftAnchor, position, rotation, duration);
@@ -494,10 +517,21 @@ namespace RagdollCore
         mSoftRootPreviousPosition = position;
         mSoftRootPreviousRotation = rotation;
         // A teleport-sized target jump (respawn, cell change) is not motion.
-        if (input.mTargetVelocity.Length() > (mSoftRootJumping ? mSoftRootJumpTeleportSpeed : 2000.0f))
+        const float teleportLimit = mSoftRootJumping
+            ? std::max(mSoftRootJumpTeleportSpeed, mSoftRootMoveTeleportSpeed)
+            : mSoftRootMoveTeleportSpeed;
+        if (input.mTargetVelocity.Length() > teleportLimit)
             input.mTargetVelocity = JPH::Vec3::sZero();
         if (isFinite(mSoftRootVelocityBias))
             input.mTargetVelocity -= mSoftRootVelocityBias;
+        // Cap non-jump upward target velocity so sprinting up a steep ramp does
+        // not feed excessive upward momentum into the soft-root vertical spring,
+        // scaling with horizontal speed so boosted uphill runs aren't braked.
+        const float horizTarget = std::hypot(input.mTargetVelocity.GetX(), input.mTargetVelocity.GetY());
+        const float maxUpSpeed = std::max(220.0f, horizTarget * 0.65f);
+        if (!mSoftRootJumping && input.mTargetVelocity.GetZ() > maxUpSpeed)
+            input.mTargetVelocity.SetZ(maxUpSpeed);
+        input.mJumping = mSoftRootJumping;
         input.mParts.resize(count);
         for (std::size_t i = 0; i < count; ++i)
         {
@@ -517,6 +551,9 @@ namespace RagdollCore
             anyGrounded = anyGrounded || part.mGrounded;
         mSoftRootAirborneTime = anyGrounded ? 0.0f : mSoftRootAirborneTime + duration;
         input.mAirborneTime = mSoftRootAirborneTime;
+        // COMBAT_GROUNDING: the air catch waits (the feet reach down instead).
+        if (mSoftRootAirCatchHold > 0.0f)
+            input.mAirborneTime = std::max(0.0f, mSoftRootAirborneTime - mSoftRootAirCatchHold);
         if (mSoftRootJumping)
         {
             for (ActiveBodyPart& part : input.mParts)
@@ -534,7 +571,7 @@ namespace RagdollCore
                 totalMass += mass;
             const float torqueLimit = mSoftRoot.mBody.mAnchorTorque * totalMass
                 * mPhysicsSystem->GetGravity().Length() * mSoftRoot.mBody.mGyrationRadius
-                * std::clamp(mSoftRootStrength, 0.0f, 1.0f);
+                * std::clamp(mSoftRootStrength, 0.0f, 1.0f) * std::max(mSoftAnchorTorqueScale, 0.0f);
             if (driveSoftAnchor(position, rotation, duration, torqueLimit))
                 std::fill(output.mAngularAccelerations.begin(), output.mAngularAccelerations.end(),
                     JPH::Vec3::sZero());
@@ -542,6 +579,15 @@ namespace RagdollCore
         else
             destroySoftAnchor();
 
+        // Moved forces keep the net force; only where it acts changes.
+        if (mSoftRootForceTargets.size() == count)
+            for (std::size_t i = 0; i < count; ++i)
+                if (const int target = mSoftRootForceTargets[i];
+                    target >= 0 && static_cast<std::size_t>(target) < count && static_cast<std::size_t>(target) != i)
+                {
+                    output.mForces[target] += output.mForces[i];
+                    output.mForces[i] = JPH::Vec3::sZero();
+                }
         JPH::Vec3 totalTorque = JPH::Vec3::sZero();
         for (std::size_t i = 0; i < count; ++i)
         {
@@ -597,11 +643,13 @@ namespace RagdollCore
         {
             // The body is already moving physically; keep its own momentum.
             destroySoftAnchor();
+            setLinearDampingScale(1.0f);
             mRootKinematic = false;
             mSoftRootPreviousPosition.reset();
             mSoftRootPreviousRotation.reset();
             return true;
         }
+        setLinearDampingScale(1.0f);
         JPH::BodyInterface& bodyInterface = mPhysicsSystem->GetBodyInterface();
         const JPH::BodyID root = getBodyId(0);
         bodyInterface.SetMotionType(root, JPH::EMotionType::Dynamic, JPH::EActivation::Activate);
@@ -621,6 +669,51 @@ namespace RagdollCore
         lock.GetBody().GetMotionProperties()->ScaleToMass(mass);
         if (bodyIndex < mBodyMasses.size())
             mBodyMasses[bodyIndex] = mass;
+        return true;
+    }
+
+    bool PassiveRagdoll::ensureMaxLinearVelocity(float minimumSpeed)
+    {
+        if (!mAdded || mPhysicsSystem == nullptr || !std::isfinite(minimumSpeed))
+            return false;
+        const float baseLimit = UnitModel::fromMeters(45.0f);
+        const float wanted = std::clamp(std::max(baseLimit, minimumSpeed), baseLimit, 50000.0f);
+        if (mCurrentMaxLinearVelocity > 0.0f && std::abs(wanted - mCurrentMaxLinearVelocity) < 1.0f)
+            return true;
+        if (mCurrentMaxLinearVelocity <= 0.0f && wanted <= baseLimit + 1.0f)
+        {
+            mCurrentMaxLinearVelocity = baseLimit;
+            return true;
+        }
+        const auto& ids = mRagdoll->GetBodyIDs();
+        JPH::BodyLockMultiWrite lock(mPhysicsSystem->GetBodyLockInterface(), ids.data(), static_cast<int>(ids.size()));
+        for (std::size_t i = 0; i < ids.size(); ++i)
+        {
+            auto* body = lock.GetBody(static_cast<int>(i));
+            if (body && body->IsDynamic() && body->GetMotionProperties())
+                body->GetMotionProperties()->SetMaxLinearVelocity(wanted);
+        }
+        mCurrentMaxLinearVelocity = wanted;
+        return true;
+    }
+
+    bool PassiveRagdoll::setLinearDampingScale(float scale)
+    {
+        if (!mAdded || mPhysicsSystem == nullptr || !std::isfinite(scale))
+            return false;
+        const float clamped = std::clamp(scale, 0.0f, 1.0f);
+        if (std::abs(clamped - mLinearDampingScale) < 1e-3f)
+            return true;
+        const auto& parts = mRagdoll->GetRagdollSettings()->mParts;
+        const auto& ids = mRagdoll->GetBodyIDs();
+        JPH::BodyLockMultiWrite lock(mPhysicsSystem->GetBodyLockInterface(), ids.data(), static_cast<int>(ids.size()));
+        for (std::size_t i = 0; i < ids.size() && i < parts.size(); ++i)
+        {
+            auto* body = lock.GetBody(static_cast<int>(i));
+            if (body && body->IsDynamic() && body->GetMotionProperties())
+                body->GetMotionProperties()->SetLinearDamping(parts[i].mLinearDamping * clamped);
+        }
+        mLinearDampingScale = clamped;
         return true;
     }
 
@@ -890,6 +983,18 @@ namespace RagdollCore
         if (!atOrigin(joint) || !atOrigin(ankle))
             return std::nullopt;
         geometry.mHingeAxis = hinge->GetLocalSpaceHingeAxis1();
+        // A body rebuilt mid-animation (a weapon drawn) takes its joint frames from
+        // the standing reference but its bone rotations from the live pose, whose
+        // knee may stand a few degrees off the hinge's plane. The hinge holds the
+        // two axes together, so the lower bone is read as the joint holds it; only
+        // a pose far off the plane (10 degrees) has no hinge reading.
+        if (const auto bindAxis = geometry.mLowerRotation * hinge->GetLocalSpaceHingeAxis2();
+            geometry.mHingeAxis.Dot(bindAxis) < 0.9999f && geometry.mHingeAxis.Dot(bindAxis) > 0.985f)
+        {
+            const auto align = JPH::Quat::sFromTo(bindAxis, geometry.mHingeAxis);
+            geometry.mLowerRotation = (align * geometry.mLowerRotation).Normalized();
+            geometry.mLowerOffset = align * geometry.mLowerOffset;
+        }
         const auto otherAxis = geometry.mLowerRotation * hinge->GetLocalSpaceHingeAxis2();
         const auto normal1 = hinge->GetLocalSpaceNormalAxis1();
         const auto normal2 = geometry.mLowerRotation * hinge->GetLocalSpaceNormalAxis2();
@@ -1453,6 +1558,13 @@ namespace RagdollCore
                 * (constraint->GetBody2()->GetRotation() * joint->GetConstraintToBody2())).Normalized();
             const float dot = std::abs(current.Dot(joint->GetTargetOrientationCS()));
             result.mTargetError = 2.0f * std::acos(std::clamp(dot, 0.0f, 1.0f));
+            result.mCurrentCS = current;
+            result.mTargetCS = joint->GetTargetOrientationCS();
+            result.mMotorLambda = joint->GetTotalLambdaMotor();
+            result.mTwistLambda = joint->GetTotalLambdaTwist();
+            result.mSwingYLambda = joint->GetTotalLambdaSwingY();
+            result.mSwingZLambda = joint->GetTotalLambdaSwingZ();
+            result.mWorldReference = joint->GetPositionMotorWorldVelocityReference();
             return result;
         }
         if (constraint->GetSubType() == JPH::EConstraintSubType::Hinge)
@@ -2468,62 +2580,87 @@ namespace RagdollCore
         return true;
     }
 
-    bool PassiveRagdoll::captureTelemetry(RagdollTelemetry& out) const
+    bool PassiveRagdoll::captureTelemetry(RagdollTelemetry& out, bool noLock) const
     {
-        if (!mAdded || mPhysicsSystem == nullptr || mBodyMasses.size() != getBodyCount())
+        const std::size_t bodyCount = getBodyCount();
+        if (!mAdded || mPhysicsSystem == nullptr || mBodyMasses.size() != bodyCount)
             return false;
 
-        const JPH::BodyInterface& bodyInterface = mPhysicsSystem->GetBodyInterface();
-        RagdollTelemetry captured;
-        JPH::RVec3 weightedCenter = JPH::RVec3::sZero();
-        captured.mBodies.reserve(getBodyCount());
-        for (std::size_t i = 0; i < getBodyCount(); ++i)
+        out.mBodies.clear();
+        out.mBodies.reserve(bodyCount);
+        out.mConstraints.clear();
+        out.mTotalMass = 0.0f;
+        out.mCenterOfMass = JPH::RVec3::sZero();
+
+        std::array<JPH::RMat44, 64> stackTransforms;
+        std::vector<JPH::RMat44> heapTransforms;
+        JPH::RMat44* comTransforms = stackTransforms.data();
+        if (bodyCount > stackTransforms.size())
         {
-            const JPH::BodyID bodyId = getBodyId(i);
+            heapTransforms.resize(bodyCount);
+            comTransforms = heapTransforms.data();
+        }
+
+        JPH::RVec3 weightedCenter = JPH::RVec3::sZero();
+        const auto readBody = [&](std::size_t i, const JPH::Body& joltBody) -> bool {
             BodyTelemetry body;
-            body.mPosition = bodyInterface.GetPosition(bodyId);
-            body.mCenterOfMass = bodyInterface.GetCenterOfMassPosition(bodyId);
-            body.mRotation = bodyInterface.GetRotation(bodyId);
-            body.mMotion.mLinearVelocity = bodyInterface.GetLinearVelocity(bodyId);
-            body.mMotion.mAngularVelocity = bodyInterface.GetAngularVelocity(bodyId);
+            body.mPosition = joltBody.GetPosition();
+            body.mCenterOfMass = joltBody.GetCenterOfMassPosition();
+            body.mRotation = joltBody.GetRotation();
+            body.mMotion.mLinearVelocity = joltBody.GetLinearVelocity();
+            body.mMotion.mAngularVelocity = joltBody.GetAngularVelocity();
             body.mMass = mBodyMasses[i];
-            body.mActive = bodyInterface.IsActive(bodyId);
+            body.mActive = joltBody.IsActive();
             if (!std::isfinite(body.mMass) || body.mMass <= 0.0f || !isFinite(body.mPosition)
                 || !isFinite(body.mCenterOfMass) || !isFinite(body.mRotation) || !isFinite(body.mMotion))
                 return false;
+            comTransforms[i] = joltBody.GetCenterOfMassTransform();
             weightedCenter += body.mCenterOfMass * body.mMass;
-            captured.mTotalMass += body.mMass;
-            captured.mBodies.push_back(body);
-        }
-        if (!std::isfinite(captured.mTotalMass) || captured.mTotalMass <= 0.0f)
-            return false;
-        captured.mCenterOfMass = weightedCenter / captured.mTotalMass;
-
-        const auto findBodyIndex = [&](JPH::BodyID id) -> std::optional<std::size_t> {
-            for (std::size_t i = 0; i < getBodyCount(); ++i)
-            {
-                if (getBodyId(i) == id)
-                    return i;
-            }
-            return std::nullopt;
+            out.mTotalMass += body.mMass;
+            out.mBodies.push_back(body);
+            return true;
         };
 
-        captured.mConstraints.reserve(mRagdoll->GetConstraintCount());
-        for (std::size_t i = 0; i < mRagdoll->GetConstraintCount(); ++i)
+        if (noLock)
+        {
+            const JPH::BodyLockInterfaceNoLock& lockInterface = mPhysicsSystem->GetBodyLockInterfaceNoLock();
+            for (std::size_t i = 0; i < bodyCount; ++i)
+            {
+                const JPH::Body* joltBody = lockInterface.TryGetBody(getBodyId(i));
+                if (!joltBody || !readBody(i, *joltBody))
+                    return false;
+            }
+        }
+        else
+        {
+            const JPH::BodyLockInterfaceLocking& lockInterface = mPhysicsSystem->GetBodyLockInterface();
+            for (std::size_t i = 0; i < bodyCount; ++i)
+            {
+                JPH::BodyLockRead lock(lockInterface, getBodyId(i));
+                if (!lock.Succeeded() || !readBody(i, lock.GetBody()))
+                    return false;
+            }
+        }
+        if (!std::isfinite(out.mTotalMass) || out.mTotalMass <= 0.0f)
+            return false;
+        out.mCenterOfMass = weightedCenter / out.mTotalMass;
+
+        const std::size_t constraintCount = mRagdoll->GetConstraintCount();
+        out.mConstraints.reserve(constraintCount);
+        for (std::size_t i = 0; i < constraintCount; ++i)
         {
             const JPH::TwoBodyConstraint* constraint = mRagdoll->GetConstraint(static_cast<int>(i));
-            const std::optional<std::size_t> parent = findBodyIndex(constraint->GetBody1()->GetID());
-            const std::optional<std::size_t> child = findBodyIndex(constraint->GetBody2()->GetID());
-            if (!parent || !child)
+            if (i >= mConstraintBodyIndices.size())
+                return false;
+            const auto [parent, child] = mConstraintBodyIndices[i];
+            if (parent >= bodyCount || child >= bodyCount)
                 return false;
 
-            const JPH::RMat44 parentFrame = bodyInterface.GetCenterOfMassTransform(getBodyId(*parent))
-                * constraint->GetConstraintToBody1Matrix();
-            const JPH::RMat44 childFrame = bodyInterface.GetCenterOfMassTransform(getBodyId(*child))
-                * constraint->GetConstraintToBody2Matrix();
+            const JPH::RMat44 parentFrame = comTransforms[parent] * constraint->GetConstraintToBody1Matrix();
+            const JPH::RMat44 childFrame = comTransforms[child] * constraint->GetConstraintToBody2Matrix();
             ConstraintTelemetry item;
-            item.mParentBodyIndex = *parent;
-            item.mChildBodyIndex = *child;
+            item.mParentBodyIndex = parent;
+            item.mChildBodyIndex = child;
             item.mPosition = childFrame.GetTranslation();
             item.mAnchorSeparation = static_cast<float>(
                 (parentFrame.GetTranslation() - childFrame.GetTranslation()).Length());
@@ -2540,13 +2677,10 @@ namespace RagdollCore
                     || !std::isfinite(*item.mHingeMaximum))
                     return false;
             }
-            captured.mConstraints.push_back(item);
+            out.mConstraints.push_back(item);
         }
 
-        if (!isFinite(captured.mCenterOfMass))
-            return false;
-        out = std::move(captured);
-        return true;
+        return isFinite(out.mCenterOfMass);
     }
 
     PassiveRagdollCreateResult createPassiveRagdoll(JPH::PhysicsSystem& physicsSystem,

@@ -127,6 +127,15 @@ namespace MWRender
         MWWorld::Ptr mTrackingPtr;
         osg::ref_ptr<const osg::Node> mTrackingNode;
         osg::Vec3d mTrackedPosition;
+        mutable osg::Vec3d mSmoothedRagdollOffset;
+        mutable bool mHasSmoothedRagdollOffset = false;
+        // K2_STABLE_CAMERA: the tracked point's slow offset from the capsule,
+        // in the actor's heading, and the view mode it was measured in.
+        osg::Vec3d mStableOffset;
+        std::optional<Mode> mStableMode;
+        double mStableBaseZ = 0.0;
+        osg::Vec3d stabilise(const osg::Vec3d& tracked);
+        float mLastUpdateDuration = 1.f / 60.f;
         float mHeightScale;
         int mCollisionType;
 

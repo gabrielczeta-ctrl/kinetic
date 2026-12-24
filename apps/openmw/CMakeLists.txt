@@ -88,9 +88,15 @@ add_openmw_dir (mwworld
     )
 
 add_openmw_dir (mwphysics
-    physicssystem trace collisiontype actor convert object heightfield closestnotmerayresultcallback
+    physicssystem ragdollhelpers passiveragdollentry ragdollentryincludes kineticcombatglue
+    kineticgameplay ragdollpopulation ragdollcombat ragdollqueries ragdollstep
+    trace collisiontype actor convert object heightfield closestnotmerayresultcallback
     contacttestresultcallback stepper movementsolver projectile
     actorconvexcallback raycasting mtphysics water contacttestwrapper projectileconvexcallback
+    passiveragdollentry/contacts passiveragdollentry/balance passiveragdollentry/rollanddodge passiveragdollentry/footfall
+    passiveragdollentry/reactions passiveragdollentry/poweredpose passiveragdollentry/hits passiveragdollentry/root
+    passiveragdollentry/armdrive passiveragdollentry/strikes passiveragdollentry/armsupport passiveragdollentry/balancev3
+    passiveragdollentry/motionrecord passiveragdollentry/falls
     )
 
 add_openmw_dir (mwclass

@@ -6,3 +6,4 @@ MENU: kinetic_settings_menu.lua
 PLAYER: kinetic_settings.lua
 GLOBAL: kinetic_stranded.lua
 PLAYER: kinetic_ammo.lua
+PLAYER: kinetic_overlay.lua

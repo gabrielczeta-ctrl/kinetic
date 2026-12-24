@@ -1,4 +1,5 @@
 #include "worldimp.hpp"
+#include <ragdollcore/spellblow.hpp>
 #include <ragdollcore/tuning.hpp>
 
 #include <array>
@@ -71,6 +72,8 @@
 #include "../mwbase/soundmanager.hpp"
 #include "../mwbase/statemanager.hpp"
 #include "../mwbase/windowmanager.hpp"
+
+#include "../mwinput/actions.hpp"
 
 #include "../mwmechanics/actorutil.hpp"
 #include "../mwmechanics/aiavoiddoor.hpp" //Used to tell actors to avoid doors
@@ -363,12 +366,15 @@ namespace MWWorld
 
     void World::clear()
     {
+        clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::Loaded);
         cancelPlayerRagdollAttackInput();
         mPlayerRagdollAttackInput.reset();
         mWeatherManager->clear();
         mRendering->clear();
         mProjectileManager->clear();
         mLocalScripts.clear();
+        if (mPhysics)
+            mPhysics->clearLinkedDroppedWeapons();
 
         mWorldScene->clear();
         mWorldModel.clear();
@@ -423,7 +429,21 @@ namespace MWWorld
 
         mStore.write(writer, progress); // dynamic Store must be written (and read) before Cells, so that
                                         // references to custom made records will be recognized
-        mWorldModel.write(writer, progress); // the player's cell needs to be loaded before the player
+        {
+            struct LinkedWeaponSaveGuard
+            {
+                MWPhysics::PhysicsSystem* mPhysics = nullptr;
+                std::vector<MWWorld::Ptr> mHidden;
+                ~LinkedWeaponSaveGuard()
+                {
+                    if (mPhysics)
+                        mPhysics->restoreLinkedDroppedWeaponsAfterSave(mHidden);
+                }
+            } linkedWeaponGuard{ mPhysics.get(), {} };
+            if (mPhysics)
+                mPhysics->prepareLinkedDroppedWeaponsForSave(linkedWeaponGuard.mHidden);
+            mWorldModel.write(writer, progress); // the player's cell needs to be loaded before the player
+        }
         mPlayer->write(writer, progress);
         mGlobalVariables.write(writer, progress);
         mWeatherManager->write(writer, progress);
@@ -522,7 +542,10 @@ namespace MWWorld
     void World::useDeathCamera()
     {
         MWRender::Camera* camera = mRendering->getCamera();
-        camera->setMode(MWRender::Camera::Mode::ThirdPerson);
+        // Force the switch immediately even if an upper-body attack/cast animation
+        // is mid-flight in first person; otherwise setMode() queues the switch and
+        // addPassiveRagdoll() tries to snapshot the arms-only 1P skeleton and fails.
+        camera->setMode(MWRender::Camera::Mode::ThirdPerson, true);
         // Player death can create a ragdoll before the normal camera update.
         // Rebuild the third-person skeleton now so the ragdoll never binds to
         // first-person nodes that the deferred view change would destroy.
@@ -861,6 +884,7 @@ namespace MWWorld
     void World::changeToInteriorCell(
         const std::string_view cellName, const ESM::Position& position, bool adjustPlayerPos, bool changeEvent)
     {
+        clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::CellChanged);
         mPhysics->clearQueuedMovement();
         mDiscardMovements = true;
 
@@ -881,6 +905,7 @@ namespace MWWorld
     void World::changeToCell(
         const ESM::RefId& cellId, const ESM::Position& position, bool adjustPlayerPos, bool changeEvent)
     {
+        clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::CellChanged);
         const MWWorld::Cell* destinationCell = getWorldModel().getCell(cellId).getCell();
         bool exteriorCell = destinationCell->isExterior();
 
@@ -1043,7 +1068,10 @@ namespace MWWorld
                     if (mWorldScene->isCellActive(*newCell))
                         mWorldScene->changePlayerCell(*newCell, pos, false);
                     else
+                    {
+                        clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::CellChanged);
                         mWorldScene->changeToExteriorCell(newCell->getCell()->getId(), pos, false);
+                    }
                 }
                 addContainerScripts(getPlayerPtr(), newCell);
                 newPtr = getPlayerPtr();
@@ -1651,12 +1679,43 @@ namespace MWWorld
 
         if (!paused)
         {
-            mRendering->setWeaponBlades(mPhysics->getWeaponBlades());
+            const auto physBlades = mPhysics->getWeaponBlades();
+            std::vector<MWRender::RenderingManager::WeaponBladeInput> renderBlades;
+            renderBlades.reserve(physBlades.size());
+            for (const auto& b : physBlades)
+                renderBlades.push_back({ b.mKey, b.mBase, b.mTip, b.mEnchanted, b.mEnchantColor });
+            mRendering->setWeaponBlades(renderBlades);
             // GRIP-05: a weapon held reversed is drawn reversed.
             for (const auto& [actor, turn] : mPhysics->getWeaponGripTurns())
                 if (MWRender::Animation* animation = mRendering->getAnimation(actor))
                     animation->setWeaponGripTurn(turn);
+            // Solidify the 1st-person shield dynamically as an enemy weapon comes near.
+            const MWWorld::Ptr playerPtr = mPlayer->getPlayer();
+            if (!playerPtr.isEmpty())
+            {
+                if (auto* playerNpcAnim = dynamic_cast<MWRender::NpcAnimation*>(mRendering->getAnimation(playerPtr)))
+                {
+                    const osg::Vec3f guardAnchor = playerPtr.getRefData().getPosition().asVec3() + osg::Vec3f(0.f, 0.f, 102.f);
+                    float nearestSq = 1.0e12f;
+                    for (const auto& b : physBlades)
+                    {
+                        if (b.mKey == playerPtr.mRef)
+                            continue;
+                        const osg::Vec3f seg = b.mTip - b.mBase;
+                        const float segLenSq = seg.length2();
+                        const float t = segLenSq > 1e-4f
+                            ? std::clamp(((guardAnchor - b.mBase) * seg) / segLenSq, 0.0f, 1.0f)
+                            : 0.0f;
+                        const float dSq = (guardAnchor - (b.mBase + seg * t)).length2();
+                        nearestSq = std::min(nearestSq, dSq);
+                    }
+                    const float nearestDist = std::sqrt(nearestSq);
+                    const float proximity = std::clamp((105.0f - nearestDist) / 62.0f, 0.0f, 1.0f);
+                    playerNpcAnim->updateShieldThreatOpacity(proximity, duration);
+                }
+            }
         }
+        updatePlayerTargetLock(duration, paused);
         mRendering->update(duration, paused);
 
         updateSoundListener();
@@ -1686,8 +1745,10 @@ namespace MWWorld
             for (const MWWorld::Ptr& actor : mPhysics->takeFinishedDeaths())
             {
                 MWRender::Animation* animation = mRendering->getAnimation(actor);
-                if (animation != nullptr && animation->getSkeleton() != nullptr)
-                    mPhysics->addPassiveRagdoll(actor, *animation->getSkeleton(), true);
+                const bool rebuilt = animation != nullptr && animation->getSkeleton() != nullptr
+                    && mPhysics->addPassiveRagdoll(actor, *animation->getSkeleton(), true);
+                if (!rebuilt)
+                    mPhysics->removePassiveRagdoll(actor);
             }
         }
         else
@@ -2311,6 +2372,7 @@ namespace MWWorld
 
     void World::saveLoaded(const ESM::ESMReader& reader)
     {
+        clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::Loaded);
         mPlayerRagdollAttackInput.reset();
         mStore.rebuildIdsIndex();
         mStore.validateDynamic();
@@ -2320,6 +2382,7 @@ namespace MWWorld
 
     void World::setupPlayer()
     {
+        clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::Loaded);
         cancelPlayerRagdollAttackInput();
         mPlayerRagdollAttackInput.reset();
         const ESM::NPC* player = mStore.get<ESM::NPC>().find(ESM::RefId::stringRefId("Player"));
@@ -2728,17 +2791,60 @@ namespace MWWorld
             return;
         mPhysics->receiveNetPoses(net.takePoses());
         mPhysics->receiveNetBlows(net.takeBlows());
+        mPhysics->receiveNetClashes(net.takeClashes());
+        mPhysics->receiveNetWounds(net.takeWounds());
         for (const NetPose& pose : mPhysics->takeNetPlayerPoses())
             net.sendPose(pose);
         for (const NetBlow& blow : mPhysics->takeNetBlows())
             net.sendBlow(blow);
+        for (const NetClash& clash : mPhysics->takeNetClashes())
+            net.sendClash(clash);
+        for (const NetWound& wound : mPhysics->takeNetWounds())
+            net.sendWound(wound);
+        const MWWorld::Ptr puppet = mPhysics->getNetPuppet();
+        // NET-02: spawn incoming opponent magic bolts and ranged projectiles from the puppet.
+        const std::vector<NetProjectile> projectiles = net.takeProjectiles();
+        if (!projectiles.empty() && !puppet.isEmpty() && mProjectileManager)
+        {
+            for (const NetProjectile& proj : projectiles)
+            {
+                const osg::Vec3f pos(proj.mPosition[0], proj.mPosition[1], proj.mPosition[2]);
+                osg::Quat orient(
+                    proj.mOrientation[0], proj.mOrientation[1], proj.mOrientation[2], proj.mOrientation[3]);
+                const double qLen2 = orient.length2();
+                if (!pos.valid() || !std::isfinite(qLen2) || qLen2 < 1e-6)
+                    continue;
+                orient /= std::sqrt(qLen2);
+                const ESM::RefId recId = ESM::RefId::deserializeText(proj.mRecordId);
+                if (recId.empty())
+                    continue;
+                try
+                {
+                    if (proj.mIsMagic)
+                        mProjectileManager->spawnNetMagicBolt(recId, puppet, pos, orient);
+                    else
+                    {
+                        if (!std::isfinite(proj.mSpeed) || !std::isfinite(proj.mStrength) || !std::isfinite(proj.mWindUp))
+                            continue;
+                        const ESM::RefId bowId = ESM::RefId::deserializeText(proj.mBowId);
+                        mProjectileManager->spawnNetProjectile(puppet, recId, bowId, pos, orient,
+                            std::clamp(proj.mSpeed, 0.0f, 10000.0f), std::clamp(proj.mStrength, 0.0f, 5.0f),
+                            std::clamp(proj.mWindUp, 0.0f, 1.0f));
+                    }
+                }
+                catch (const std::exception& e)
+                {
+                    Log(Debug::Warning) << "KINETIC_NET ignored invalid remote projectile '" << proj.mRecordId
+                                        << "': " << e.what();
+                }
+            }
+        }
         // Damage the opponent's game priced for a blow on this player: it goes
         // through the player's own armour in the combat script.
         const std::vector<NetHit> hits = net.takeHits();
         if (hits.empty() || !mPlayer)
             return;
         const MWWorld::Ptr player = getPlayerPtr();
-        const MWWorld::Ptr puppet = mPhysics->getNetPuppet();
         for (const NetHit& hit : hits)
         {
             Log(Debug::Info) << "KINETIC_NET hit received damage=" << hit.mDamage << " health=" << hit.mHealth
@@ -2779,6 +2885,18 @@ namespace MWWorld
         return osg::Vec2f(local.x(), local.y());
     }
 
+    void World::noteActorSmallHop(const MWWorld::Ptr& actor)
+    {
+        if (mPhysics)
+            mPhysics->notePassiveRagdollSmallHop(actor);
+    }
+
+    void World::setActorJumpChargeCoil(const MWWorld::Ptr& actor, float coil)
+    {
+        if (mPhysics)
+            mPhysics->setPassiveRagdollJumpChargeCoil(actor, coil);
+    }
+
     void World::sampleActorRagdollMotion(const MWWorld::Ptr& actor, float duration)
     {
         if (!std::isfinite(duration) || duration <= 0.0f
@@ -2788,6 +2906,11 @@ namespace MWWorld
         if (animation == nullptr || animation->getSkeleton() == nullptr)
             return;
 #ifdef OPENMW_RAGDOLL_DEV_API
+        if (mPhysics->consumePoweredRagdollRecoveryCancel(actor))
+        {
+            animation->disable("knockdown");
+            animation->disable("knockout");
+        }
         if (const auto recovery = mPhysics->getPoweredRagdollRecoveryState(actor);
             recovery && recovery->mFaceUp)
         {
@@ -2797,6 +2920,9 @@ namespace MWWorld
                     && animation->getTextKeyTime(std::string(candidate) + ": loop stop") >= 0.0f
                     && animation->getTextKeyTime(std::string(candidate) + ": stop") >= 0.0f;
             };
+            if (!recovery->mAnimationStarted && actor.getClass().isActor()
+                && actor.getClass().getCreatureStats(actor).getFatigue().getCurrent() < 0.0f)
+                return;
             if (!hasRecoverySegment(group))
             {
                 const std::string_view alternate = *recovery->mFaceUp ? "knockout" : "knockdown";
@@ -2852,7 +2978,7 @@ namespace MWWorld
                     const float rested = fatigue.getModified() > 0.0f
                         ? std::clamp(fatigue.getCurrent() / fatigue.getModified(), 0.0f, 1.0f)
                         : 1.0f;
-                    speed *= std::clamp(0.75f + agility / 200.0f, 0.7f, 1.4f) * (0.8f + 0.2f * rested);
+                    speed *= std::clamp(0.85f + agility / 200.0f, 0.85f, 1.45f) * (0.92f + 0.22f * rested);
                 }
                 // ACRO-01: times `getup low..high` (OPENMW_RAGDOLL_ACRO_ROLL
                 // fields 7-8, documented in passiveragdollentry.inl) by
@@ -2875,8 +3001,12 @@ namespace MWWorld
                         acrobatics * actor.getClass().getCreatureStats(actor).getFatigueTerm() / 125.0f, 0.0f, 1.0f);
                     speed *= (*acroGetUp)[0] + ((*acroGetUp)[1] - (*acroGetUp)[0]) * q;
                 }
+                speed = std::clamp(speed, 0.85f, 1.25f);
                 Log(Debug::Info) << "RAGDOLL_GETUP_START actor=" << actor.getCellRef().getRefId() << " group=" << group
                                  << " speed=" << speed;
+                // Clear any interrupted get-up playback so retried rises always
+                // start cleanly from "loop stop" on the floor instead of mid-stand.
+                animation->disable(group);
                 animation->play(group, MWRender::Animation::AnimPriority(MWMechanics::Priority_Knockdown),
                     MWRender::BlendMask_All, true, speed, "loop stop", "stop", 0.0f, 0);
                 if (!animation->isPlaying(group)
@@ -2933,9 +3063,10 @@ namespace MWWorld
         const MWWorld::Ptr player = getPlayerPtr();
         if (player.isEmpty())
             return false;
+        const auto drawState = player.getClass().getCreatureStats(player).getDrawState();
         if (held && (!MWBase::Environment::get().getInputManager()->getControlSwitch("playercontrols")
                         || player.getClass().getCreatureStats(player).isParalyzed()
-                        || player.getClass().getCreatureStats(player).getDrawState() != MWMechanics::DrawState::Weapon))
+                        || (drawState != MWMechanics::DrawState::Weapon && drawState != MWMechanics::DrawState::Spell)))
             return false;
         // Facing: where the player looks (the physics side's default).
         return mPhysics->setPassiveRagdollGuard(player, held);
@@ -2960,7 +3091,7 @@ namespace MWWorld
 #endif
     }
 
-    bool World::kickActorRagdoll()
+    bool World::kickActorRagdoll([[maybe_unused]] int leg)
     {
 #ifdef OPENMW_RAGDOLL_DEV_API
         if (!mPlayer)
@@ -2968,7 +3099,7 @@ namespace MWWorld
         const MWWorld::Ptr player = getPlayerPtr();
         if (player.isEmpty() || !MWBase::Environment::get().getInputManager()->getControlSwitch("playercontrols"))
             return false;
-        return mPhysics->kickPassiveRagdoll(player);
+        return mPhysics->kickPassiveRagdoll(player, leg == 0 ? std::nullopt : std::optional<bool>(leg > 0));
 #else
         return false;
 #endif
@@ -2997,6 +3128,380 @@ namespace MWWorld
 #endif
     }
 
+    namespace
+    {
+        std::uint64_t packTargetRefNum(ESM::RefNum refNum)
+        {
+            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(refNum.mContentFile)) << 32)
+                | static_cast<std::uint64_t>(refNum.mIndex);
+        }
+
+        ESM::RefNum unpackTargetRefNum(std::uint64_t id)
+        {
+            return ESM::RefNum{ static_cast<std::uint32_t>(id & 0xffffffffu),
+                static_cast<std::int32_t>(static_cast<std::uint32_t>(id >> 32)) };
+        }
+
+        RagdollCore::TargetVec3 toTargetVec3(const osg::Vec3f& v)
+        {
+            return { v.x(), v.y(), v.z() };
+        }
+    }
+
+    void World::clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason reason)
+    {
+        const bool wasLocked = mTargetLock.locked();
+        mTargetLock.release(reason);
+        mTargetLockRefNum = ESM::RefNum{};
+        mTargetLockPosition.reset();
+        mTargetLockActorId.clear();
+        mPendingTargetLockLookYaw = 0.0f;
+        mPendingTargetLockLookPitch = 0.0f;
+        mPendingTargetLockCastAtOther = false;
+        if (wasLocked)
+            Log(Debug::Info) << "KINETIC_TARGET_LOCK release reason="
+                             << RagdollCore::targetLockReleaseReasonName(reason);
+    }
+
+    osg::Vec3f World::getTargetLockEyePosition(const MWWorld::Ptr& player) const
+    {
+        if (mRendering && mRendering->getCamera()
+            && mRendering->getCamera()->getMode() == MWRender::Camera::Mode::FirstPerson)
+        {
+            const osg::Vec3d camPos = mRendering->getCamera()->getPosition();
+            if (camPos.valid())
+                return osg::Vec3f(static_cast<float>(camPos.x()), static_cast<float>(camPos.y()),
+                    static_cast<float>(camPos.z()));
+        }
+        osg::Vec3f pos = player.getRefData().getPosition().asVec3();
+        pos.z() += getHalfExtents(player).z() * 1.7f;
+        return pos;
+    }
+
+    osg::Vec3f World::getTargetLockChestPosition(const MWWorld::ConstPtr& actor) const
+    {
+        if (mPhysics)
+            if (const auto chest = mPhysics->getPassiveRagdollChestPosition(actor))
+                return *chest;
+        osg::Vec3f pos = actor.getRefData().getPosition().asVec3();
+        pos.z() += getHalfExtents(actor).z() * 1.3f;
+        return pos;
+    }
+
+    RagdollCore::TargetLockView World::getTargetLockView(const MWWorld::Ptr& player) const
+    {
+        RagdollCore::TargetLockView view;
+        view.mEyePosition = toTargetVec3(getTargetLockEyePosition(player));
+        if (mRendering && mRendering->getCamera()
+            && mRendering->getCamera()->getMode() == MWRender::Camera::Mode::Preview)
+        {
+            view.mYaw = -mRendering->getCamera()->getYaw();
+            view.mPitch = -mRendering->getCamera()->getPitch();
+        }
+        else
+        {
+            const auto& pos = player.getRefData().getPosition();
+            view.mYaw = pos.rot[2];
+            view.mPitch = pos.rot[0];
+        }
+        return view;
+    }
+
+    std::vector<RagdollCore::TargetLockCandidate> World::collectTargetLockCandidates(
+        const MWWorld::Ptr& player, float radius)
+    {
+        std::vector<RagdollCore::TargetLockCandidate> out;
+        MWBase::MechanicsManager* mechanics = MWBase::Environment::get().getMechanicsManager();
+        if (!mechanics || player.isEmpty())
+            return out;
+        std::vector<MWWorld::Ptr> actors;
+        mechanics->getActorsInRange(player.getRefData().getPosition().asVec3(), radius + 128.0f, actors);
+        if (actors.empty())
+            return out;
+
+        std::set<MWWorld::Ptr> followers;
+        mechanics->getActorsFollowing(player, followers);
+        out.reserve(actors.size());
+        for (const MWWorld::Ptr& actor : actors)
+        {
+            if (actor.isEmpty() || actor == player || !actor.isInCell() || !actor.getClass().isActor())
+                continue;
+            if (!actor.getRefData().isEnabled() || !actor.getRefData().getBaseNode())
+                continue;
+            const ESM::RefNum refNum = actor.getCellRef().getRefNum();
+            if (!refNum.isSet())
+                continue;
+
+            const MWMechanics::CreatureStats& stats = actor.getClass().getCreatureStats(actor);
+            const auto ragStatus = mPhysics ? mPhysics->getPassiveRagdollLockStatus(actor)
+                                            : MWPhysics::PhysicsSystem::PassiveRagdollLockStatus{};
+            const bool dead = stats.isDead() || ragStatus.mDying;
+            const bool downForGood = ragStatus.mPassiveLimp
+                || (stats.getKnockedDown()
+                    && (stats.getFatigue().getCurrent() <= 0.0f || stats.getFatigue().getBase() <= 0.0f))
+                || (ragStatus.mFallenOrFalling && stats.getFatigue().getCurrent() <= 0.0f);
+            const bool fighting = stats.getAiSequence().isInCombat(player);
+            const bool hostile = fighting || (MWMechanics::isAggressive(actor, player) && !followers.contains(actor));
+            const bool inSight = getLOS(player, actor) && !MWMechanics::isTargetMagicallyHidden(actor);
+
+            RagdollCore::TargetLockCandidate cand;
+            cand.mId = packTargetRefNum(refNum);
+            cand.mChestPosition = toTargetVec3(getTargetLockChestPosition(actor));
+            cand.mAlive = !dead;
+            cand.mDownForGood = downForGood;
+            cand.mHostileOrFighting = hostile;
+            cand.mFightingPlayer = fighting;
+            cand.mInSight = inSight;
+            out.push_back(cand);
+        }
+        return out;
+    }
+
+    bool World::togglePlayerTargetLock()
+    {
+        if (!RagdollCore::targetLockEnabled())
+        {
+            if (mTargetLock.locked())
+                clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::SwitchDisabled);
+            return false;
+        }
+        if (!mPlayer)
+            return false;
+        if (mTargetLock.locked())
+        {
+            clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::Toggled);
+            return false;
+        }
+        const MWWorld::Ptr player = getPlayerPtr();
+        if (player.isEmpty() || !player.isInCell())
+            return false;
+        if (MWBase::Environment::get().getWindowManager()->isGuiMode())
+            return false;
+        const auto& pStats = player.getClass().getCreatureStats(player);
+        const bool swimming = isSwimming(player);
+        const bool falling = !isOnGround(player) && !isFlying(player) && !swimming
+            && pStats.getFallHeight() >= RagdollCore::sTargetLockFallHeightRelease;
+        if (pStats.isDead() || swimming || falling)
+            return false;
+        if (mRendering && mRendering->getCamera())
+        {
+            const auto mode = mRendering->getCamera()->getMode();
+            if (mode == MWRender::Camera::Mode::Static || mode == MWRender::Camera::Mode::Vanity)
+                return false;
+        }
+
+        const RagdollCore::TargetLockView view = getTargetLockView(player);
+        const auto candidates = collectTargetLockCandidates(player, RagdollCore::sTargetLockAcquireDistance);
+        const auto pick = RagdollCore::chooseTargetLockCandidate(view, candidates);
+        if (!pick)
+            return false;
+
+        const auto& chosen = candidates[*pick];
+        mTargetLockRefNum = unpackTargetRefNum(chosen.mId);
+        mTargetLock.lock(chosen.mId, chosen.mChestPosition, false);
+        mTargetLockPosition = osg::Vec3f(chosen.mChestPosition.mX, chosen.mChestPosition.mY, chosen.mChestPosition.mZ);
+        const MWWorld::Ptr targetPtr = mWorldModel.getPtr(mTargetLockRefNum);
+        mTargetLockActorId = targetPtr.isEmpty() ? std::string() : targetPtr.getCellRef().getRefId().serializeText();
+        mPendingTargetLockLookYaw = 0.0f;
+        mPendingTargetLockLookPitch = 0.0f;
+        mPendingTargetLockCastAtOther = false;
+        Log(Debug::Info) << "KINETIC_TARGET_LOCK lock target=" << mTargetLockActorId;
+        return true;
+    }
+
+    bool World::handlePlayerTargetLockLook(float deltaYaw, float deltaPitch)
+    {
+        if (!mTargetLock.locked() || !RagdollCore::targetLockEnabled())
+            return false;
+        if (mRendering && mRendering->getCamera())
+        {
+            const auto mode = mRendering->getCamera()->getMode();
+            if (mode == MWRender::Camera::Mode::Static || mode == MWRender::Camera::Mode::Vanity)
+                return false;
+            if (mode == MWRender::Camera::Mode::Preview
+                && MWBase::Environment::get().getInputManager()->actionIsActive(MWInput::A_TogglePOV))
+                return false;
+        }
+        mPendingTargetLockLookYaw += deltaYaw;
+        mPendingTargetLockLookPitch += deltaPitch;
+        return true;
+    }
+
+    void World::notePlayerSpellCastAt(const MWWorld::ConstPtr& target)
+    {
+        if (!mTargetLock.locked() || target.isEmpty() || !target.getClass().isActor())
+            return;
+        if (mPlayer && target == mPlayer->getPlayer())
+            return;
+        if (target.getCellRef().getRefNum() != mTargetLockRefNum)
+            mPendingTargetLockCastAtOther = true;
+    }
+
+    bool World::isPlayerTargetLocked() const
+    {
+        return mTargetLock.locked();
+    }
+
+    std::optional<osg::Vec3f> World::getPlayerTargetLockPosition() const
+    {
+        return mTargetLock.locked() ? mTargetLockPosition : std::nullopt;
+    }
+
+    RagdollCore::TargetLockSnapshot World::getPlayerTargetLockSnapshot() const
+    {
+        return mTargetLock.snapshot(RagdollCore::targetLockEnabled());
+    }
+
+    std::string World::getPlayerTargetLockActorId() const
+    {
+        return mTargetLock.locked() ? mTargetLockActorId : std::string();
+    }
+
+    void World::updatePlayerTargetLock(float duration, bool paused)
+    {
+        if (!mTargetLock.locked())
+            return;
+
+        const float freeYaw = mPendingTargetLockLookYaw;
+        const float freePitch = mPendingTargetLockLookPitch;
+        const bool castAtOther = mPendingTargetLockCastAtOther;
+        mPendingTargetLockLookYaw = 0.0f;
+        mPendingTargetLockLookPitch = 0.0f;
+        mPendingTargetLockCastAtOther = false;
+
+        if (MWBase::Environment::get().getWindowManager()->isGuiMode())
+        {
+            clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::MenuOpen);
+            return;
+        }
+        if (paused)
+            return;
+        if (!mPlayer)
+        {
+            clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::Loaded);
+            return;
+        }
+
+        const MWWorld::Ptr player = getPlayerPtr();
+        if (player.isEmpty() || !player.isInCell())
+        {
+            clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason::CellChanged);
+            return;
+        }
+
+        const MWWorld::Ptr target = mTargetLockRefNum.isSet() ? mWorldModel.getPtr(mTargetLockRefNum) : MWWorld::Ptr{};
+        const bool targetExists = !target.isEmpty() && target.isInCell() && target.getClass().isActor()
+            && target.getRefData().isEnabled() && target.getRefData().getBaseNode() != nullptr;
+
+        RagdollCore::TargetLockStepInput in;
+        in.mDt = duration;
+        in.mEnabled = RagdollCore::targetLockEnabled();
+        in.mTargetExists = targetExists;
+        in.mView = getTargetLockView(player);
+        in.mFreeLookDeltaYaw = freeYaw;
+        in.mFreeLookDeltaPitch = freePitch;
+        in.mPlayerCastAtOther = castAtOther;
+
+        const auto& pStats = player.getClass().getCreatureStats(player);
+        const auto pRag = mPhysics ? mPhysics->getPassiveRagdollLockStatus(player)
+                                   : MWPhysics::PhysicsSystem::PassiveRagdollLockStatus{};
+        in.mPlayerSwimming = isSwimming(player);
+        in.mPlayerFalling = !isOnGround(player) && !isFlying(player) && !in.mPlayerSwimming
+            && pStats.getFallHeight() >= RagdollCore::sTargetLockFallHeightRelease;
+        in.mPlayerKnockedDown = pStats.getKnockedDown() || pRag.mFallenOrFalling;
+        in.mCellChanged = mWorldScene->hasCellChanged()
+            || (targetExists
+                && (player.getCell()->isExterior() != target.getCell()->isExterior()
+                    || (!player.getCell()->isExterior() && player.getCell() != target.getCell())));
+
+        if (targetExists)
+        {
+            const osg::Vec3f chest = getTargetLockChestPosition(target);
+            in.mTargetChestPosition = toTargetVec3(chest);
+            const auto& tStats = target.getClass().getCreatureStats(target);
+            const auto tRag = mPhysics ? mPhysics->getPassiveRagdollLockStatus(target)
+                                       : MWPhysics::PhysicsSystem::PassiveRagdollLockStatus{};
+            in.mTargetDead = tStats.isDead() || tRag.mDying;
+            in.mTargetDownForGood = tRag.mPassiveLimp
+                || (tStats.getKnockedDown()
+                    && (tStats.getFatigue().getCurrent() <= 0.0f || tStats.getFatigue().getBase() <= 0.0f))
+                || (tRag.mFallenOrFalling && tStats.getFatigue().getCurrent() <= 0.0f);
+            in.mTargetInSight = getLOS(player, target) && !MWMechanics::isTargetMagicallyHidden(target);
+        }
+
+        const ESM::RefNum prevRefNum = mTargetLockRefNum;
+        const RagdollCore::TargetLockStepOutput out = mTargetLock.step(in);
+
+        if (out.mWantDeathRetarget)
+        {
+            const std::uint64_t deadId = packTargetRefNum(prevRefNum);
+            const auto candidates
+                = collectTargetLockCandidates(player, RagdollCore::sTargetLockDeathRetargetDistance);
+            if (const auto next = RagdollCore::chooseDeathRetargetCandidate(deadId, in.mView.mEyePosition, candidates))
+            {
+                const auto& chosen = candidates[*next];
+                mTargetLockRefNum = unpackTargetRefNum(chosen.mId);
+                mTargetLock.lock(chosen.mId, chosen.mChestPosition, true);
+                mTargetLockPosition
+                    = osg::Vec3f(chosen.mChestPosition.mX, chosen.mChestPosition.mY, chosen.mChestPosition.mZ);
+                const MWWorld::Ptr nextPtr = mWorldModel.getPtr(mTargetLockRefNum);
+                mTargetLockActorId
+                    = nextPtr.isEmpty() ? std::string() : nextPtr.getCellRef().getRefId().serializeText();
+                Log(Debug::Info) << "KINETIC_TARGET_LOCK retarget_on_death target=" << mTargetLockActorId;
+                return;
+            }
+        }
+
+        if (!out.mLocked)
+        {
+            mTargetLockRefNum = ESM::RefNum{};
+            mTargetLockPosition.reset();
+            mTargetLockActorId.clear();
+            Log(Debug::Info) << "KINETIC_TARGET_LOCK release reason="
+                             << RagdollCore::targetLockReleaseReasonName(out.mReleaseReason);
+            return;
+        }
+
+        if (out.mFlickDirection != 0)
+        {
+            const std::uint64_t currentId = packTargetRefNum(mTargetLockRefNum);
+            const auto candidates = collectTargetLockCandidates(player, RagdollCore::sTargetLockAcquireDistance);
+            if (const auto next = RagdollCore::chooseFlickTargetCandidate(
+                    currentId, in.mTargetChestPosition, in.mView, out.mFlickDirection, candidates))
+            {
+                const auto& chosen = candidates[*next];
+                mTargetLockRefNum = unpackTargetRefNum(chosen.mId);
+                mTargetLock.lock(chosen.mId, chosen.mChestPosition, true);
+                mTargetLockPosition
+                    = osg::Vec3f(chosen.mChestPosition.mX, chosen.mChestPosition.mY, chosen.mChestPosition.mZ);
+                const MWWorld::Ptr nextPtr = mWorldModel.getPtr(mTargetLockRefNum);
+                mTargetLockActorId
+                    = nextPtr.isEmpty() ? std::string() : nextPtr.getCellRef().getRefId().serializeText();
+                Log(Debug::Info) << "KINETIC_TARGET_LOCK flick dir=" << out.mFlickDirection
+                                 << " target=" << mTargetLockActorId;
+                return;
+            }
+        }
+
+        mTargetLockPosition = osg::Vec3f(out.mSmoothedTarget.mX, out.mSmoothedTarget.mY, out.mSmoothedTarget.mZ);
+
+        MWBase::InputManager* input = MWBase::Environment::get().getInputManager();
+        MWRender::Camera* camera = mRendering ? mRendering->getCamera() : nullptr;
+        const bool canTurn = input && input->getControlSwitch("playerlooking") && camera
+            && camera->getMode() != MWRender::Camera::Mode::Static
+            && camera->getMode() != MWRender::Camera::Mode::Vanity
+            && !(camera->getMode() == MWRender::Camera::Mode::Preview && input->actionIsActive(MWInput::A_TogglePOV));
+        if (canTurn && (std::abs(out.mDeltaYaw) > 1e-6f || std::abs(out.mDeltaPitch) > 1e-6f))
+        {
+            if (camera->getMode() == MWRender::Camera::Mode::Preview)
+            {
+                camera->setYaw(camera->getYaw() - out.mDeltaYaw);
+                camera->setPitch(camera->getPitch() - out.mDeltaPitch);
+            }
+            rotateObject(player, osg::Vec3f(out.mDeltaPitch, 0.f, out.mDeltaYaw), MWBase::RotationFlag_adjust);
+        }
+    }
+
     bool World::cycleActorRagdollGrip()
     {
 #ifdef OPENMW_RAGDOLL_DEV_API
@@ -3021,26 +3526,6 @@ namespace MWWorld
             return false;
         // The wheel's mouse counts: 256 per look unit.
         return mPhysics->drivePassiveRagdollGuardZone(player, aimRight * 256.0f, aimUp * 256.0f, reset);
-#else
-        return false;
-#endif
-    }
-
-    bool World::driveActorRagdollLeftFist(float aimRight, float aimUp, bool held, bool cancel)
-    {
-#ifdef OPENMW_RAGDOLL_DEV_API
-        if (!mPlayer)
-            return false;
-        const MWWorld::Ptr player = getPlayerPtr();
-        if (player.isEmpty())
-            return false;
-        if (held && !cancel
-            && (!MWBase::Environment::get().getInputManager()->getControlSwitch("playercontrols")
-                || player.getClass().getCreatureStats(player).isParalyzed()
-                || player.getClass().getCreatureStats(player).getDrawState() != MWMechanics::DrawState::Weapon))
-            return false;
-        // The wheel's mouse counts: 256 per look unit.
-        return mPhysics->drivePassiveRagdollLeftFist(player, aimRight * 256.0f, aimUp * 256.0f, held, cancel);
 #else
         return false;
 #endif
@@ -3126,6 +3611,62 @@ namespace MWWorld
 #endif
     }
 
+    bool World::driveActorRagdollFist(bool rightHand, float aimRight, float aimUp, bool held, bool tap)
+    {
+#ifdef OPENMW_RAGDOLL_DEV_API
+        if (!mPlayer)
+            return false;
+        const MWWorld::Ptr player = getPlayerPtr();
+        if (player.isEmpty())
+            return false;
+        if ((held || tap)
+            && (!MWBase::Environment::get().getInputManager()->getControlSwitch("playercontrols")
+                || player.getClass().getCreatureStats(player).isParalyzed()))
+            return false;
+        if (player.getClass().getCreatureStats(player).getDrawState() != MWMechanics::DrawState::Weapon)
+            return false;
+        const auto& inventory = player.getClass().getInventoryStore(player);
+        if (inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedRight) != inventory.end())
+            return false;
+        osg::Vec3f forward;
+        osg::Vec3f up(0.0f, 0.0f, 1.0f);
+        if (mRendering && mRendering->getCamera())
+        {
+            const MWRender::Camera& camera = *mRendering->getCamera();
+            forward = osg::Vec3f(camera.getOrient() * osg::Vec3d(0, 1, 0));
+            up = osg::Vec3f(camera.getOrient() * osg::Vec3d(0, 0, 1));
+            if (held || tap)
+                mPhysics->setRagdollSwingAimRay(player, osg::Vec3f(camera.getPosition()), forward);
+        }
+        else
+        {
+            const ESM::Position& position = player.getRefData().getPosition();
+            forward = osg::Quat(position.rot[2], osg::Vec3(0, 0, -1)) * osg::Vec3f(0, 1, 0);
+        }
+        if (!forward.valid() || forward.length2() < 1e-6f)
+            return false;
+        osg::Vec3f right = forward ^ up;
+        if (right.length2() < 1e-6f)
+            right = forward ^ osg::Vec3f(0.0f, 0.0f, 1.0f);
+        if (right.length2() < 1e-6f)
+            return false;
+        right.normalize();
+        up = right ^ forward;
+        if (!up.valid() || up.length2() < 1e-6f)
+            up = osg::Vec3f(0.0f, 0.0f, 1.0f);
+        else
+            up.normalize();
+        return mPhysics->driveRagdollFistInput(player, rightHand, right, forward, up, aimRight, aimUp, held, tap);
+#else
+        (void)rightHand;
+        (void)aimRight;
+        (void)aimUp;
+        (void)held;
+        (void)tap;
+        return false;
+#endif
+    }
+
     bool World::usesPlayerRagdollAttackAnimation() const
     {
 #ifdef OPENMW_RAGDOLL_DEV_API
@@ -3139,10 +3680,10 @@ namespace MWWorld
             return false;
         const auto& inventory = player.getClass().getInventoryStore(player);
         const auto equipped = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
-        return equipped == inventory.end() || (hasActorRagdollWeaponAttached(player)
-            && equipped->getType() == ESM::Weapon::sRecordId
-            && MWMechanics::getWeaponType(equipped->get<ESM::Weapon>()->mBase->mData.mType)->mWeaponClass
-                == ESM::WeaponType::Melee);
+        return equipped == inventory.end()
+            || (hasActorRagdollWeaponAttached(player) && equipped->getType() == ESM::Weapon::sRecordId
+                && MWMechanics::getWeaponType(equipped->get<ESM::Weapon>()->mBase->mData.mType)->mWeaponClass
+                    == ESM::WeaponType::Melee);
 #else
         return false;
 #endif
@@ -3170,6 +3711,8 @@ namespace MWWorld
         static const auto& nativeTap = nativeTap_tuned.get();
         if (!nativeTap && mPhysics->isPassiveRagdollHandControlActive(getPlayerPtr()))
         {
+            if (mPhysics->queueRagdollWeaponClickTap(getPlayerPtr()))
+                return false;
             driveActorRagdollSwing(0.0f, 0.0f, true, false);
             driveActorRagdollSwing(0.0f, 0.0f, false, false);
             return false;
@@ -3262,6 +3805,11 @@ namespace MWWorld
     bool World::isActorPoweredRagdoll(const MWWorld::ConstPtr& actor) const
     {
         return mPhysics->isPoweredRagdoll(actor);
+    }
+
+    bool World::rebuildActorPoweredRagdoll(const MWWorld::Ptr& actor)
+    {
+        return !actor.isEmpty() && mPhysics->rebuildPoweredRagdoll(actor);
     }
 
     bool World::getActorRagdollCameraPosition(const MWWorld::ConstPtr& actor, osg::Vec3f& position) const
@@ -3674,7 +4222,58 @@ namespace MWWorld
             }
         }
 
-        osg::Vec3f hitPosition = actor.getRefData().getPosition().asVec3();
+        // A touch spell from a powered body is delivered by the palm
+        // (SPELL_TOUCH; MAGIC-DESIGN.md, user 11-25: "the palm must touch"):
+        // it lands on an actor only if a palm is within reach of its body at
+        // the release, wherever the reach check pointed. A door, a chest or
+        // another object picked by the view keeps Morrowind's rule. A miss
+        // bursts an area touch spell at the palm.
+        std::optional<osg::Vec3f> palm;
+        if (!scriptedSpell && (target.isEmpty() || target.getClass().isActor()))
+        {
+            static const auto touchReach_tuned
+                = RagdollCore::tuned([] { return RagdollCore::spellCastSettings().mTouchReach; });
+            const float reach = touchReach_tuned.get();
+            bool touchSpell = false;
+            bool harmfulTouch = false;
+            const ESM::EffectList* effects = nullptr;
+            if (const ESM::RefId& id = stats.getSpells().getSelectedSpell(); !id.empty())
+            {
+                if (const ESM::Spell* spell = mStore.get<ESM::Spell>().search(id))
+                    effects = &spell->mEffects;
+            }
+            else
+            {
+                MWWorld::ContainerStore& inv = actor.getClass().getContainerStore(actor);
+                if (inv.getSelectedEnchantItem() != inv.end())
+                {
+                    const auto& item = *inv.getSelectedEnchantItem();
+                    if (const ESM::Enchantment* enchantment
+                        = mStore.get<ESM::Enchantment>().search(item.getClass().getEnchantment(item)))
+                        effects = &enchantment->mEffects;
+                }
+            }
+            if (effects)
+                for (const ESM::IndexedENAMstruct& effect : effects->mList)
+                    if (effect.mData.mRange == ESM::RT_Touch)
+                    {
+                        touchSpell = true;
+                        if (const ESM::MagicEffect* mgef = mStore.get<ESM::MagicEffect>().search(effect.mData.mEffectID))
+                            harmfulTouch = harmfulTouch || (mgef->mData.mFlags & ESM::MagicEffect::Harmful) != 0;
+                    }
+            if (reach > 0.0f && touchSpell)
+                if (const auto touch = mPhysics->getSpellTouch(actor, reach, true, harmfulTouch))
+                {
+                    target = touch->mTarget;
+                    palm = touch->mPalm;
+                    if (!target.isEmpty())
+                        mPhysics->noteSpellContact(target, touch->mPalm,
+                            target.getRefData().getPosition().asVec3() - actor.getRefData().getPosition().asVec3(),
+                            false);
+                }
+        }
+
+        osg::Vec3f hitPosition = palm ? *palm : actor.getRefData().getPosition().asVec3();
         if (!target.isEmpty())
         {
             // Touch explosion placement doesn't depend on where the target was "touched".
@@ -3697,6 +4296,53 @@ namespace MWWorld
 
         const ESM::RefId& selectedSpell = stats.getSpells().getSelectedSpell();
 
+        if (casterIsPlayer && !scriptedSpell && mTargetLock.locked())
+        {
+            const ESM::EffectList* castEffects = nullptr;
+            if (!selectedSpell.empty())
+            {
+                if (const ESM::Spell* spell = mStore.get<ESM::Spell>().search(selectedSpell))
+                    castEffects = &spell->mEffects;
+            }
+            else
+            {
+                MWWorld::ContainerStore& inv = actor.getClass().getContainerStore(actor);
+                if (inv.getSelectedEnchantItem() != inv.end())
+                {
+                    const auto& item = *inv.getSelectedEnchantItem();
+                    if (const ESM::Enchantment* ench
+                        = mStore.get<ESM::Enchantment>().search(item.getClass().getEnchantment(item)))
+                        castEffects = &ench->mEffects;
+                }
+            }
+            // A spell on yourself is cast at nobody: it keeps the lock whoever stands in front.
+            bool hasTargetRange = false;
+            bool reachesOthers = false;
+            if (castEffects)
+                for (const ESM::IndexedENAMstruct& ef : castEffects->mList)
+                {
+                    hasTargetRange = hasTargetRange || ef.mData.mRange == ESM::RT_Target;
+                    reachesOthers = reachesOthers || ef.mData.mRange != ESM::RT_Self;
+                }
+            if (!target.isEmpty())
+            {
+                if (reachesOthers)
+                    notePlayerSpellCastAt(target);
+            }
+            else if (hasTargetRange)
+            {
+                const osg::Vec3f origin = getActorHeadTransform(actor).getTrans();
+                const osg::Quat orient = osg::Quat(actor.getRefData().getPosition().rot[0], osg::Vec3f(-1, 0, 0))
+                    * osg::Quat(actor.getRefData().getPosition().rot[2], osg::Vec3f(0, 0, -1));
+                const osg::Vec3f direction = orient * osg::Vec3f(0, 1, 0);
+                const osg::Vec3f dest = origin + direction * RagdollCore::sTargetLockReleaseDistance;
+                const MWRender::RenderingManager::RayResult ray
+                    = mRendering->castRay(origin, dest, true, true, false);
+                if (ray.mHit && !ray.mHitObject.isEmpty())
+                    notePlayerSpellCastAt(ray.mHitObject);
+            }
+        }
+
         MWMechanics::CastSpell cast(actor, target, false, scriptedSpell);
         cast.mHitPosition = hitPosition;
 
@@ -3717,7 +4363,7 @@ namespace MWWorld
     }
 
     void World::launchProjectile(MWWorld::Ptr& actor, MWWorld::Ptr& projectile, const osg::Vec3f& bonePos,
-        const osg::Quat& orient, MWWorld::Ptr& bow, float speed, float attackStrength, float attackWindUp)
+        const osg::Quat& aim, MWWorld::Ptr& bow, float speed, float attackStrength, float attackWindUp)
     {
         // A powered body's arrow bone follows the physical arms, which hold the
         // bow away from the aim line (RANGED-01: the arrows flew ~55 units to
@@ -3732,11 +4378,13 @@ namespace MWWorld
         static const auto& aimLine = aimLine_tuned.get();
         if (aimLine && !actor.isEmpty() && actor.getClass().isActor() && isPoweredRagdoll(actor))
         {
-            const osg::Vec3f forward = orient * osg::Vec3f(0, 1, 0);
+            const osg::Vec3f forward = aim * osg::Vec3f(0, 1, 0);
             const osg::Vec3f halfExtents = mPhysics->getHalfExtents(actor);
             const osg::Vec3f origin = actor.getRefData().getPosition().asVec3() + osg::Vec3f(0, 0, 1.8f * halfExtents.z());
             worldPos = origin + forward * std::max(20.0f, (bonePos - origin) * forward);
         }
+        // K2_STRAY_SHOTS: a failed hit roll sends it past the one aimed at.
+        const osg::Quat orient = MWMechanics::aimedOrStray(actor, bow, worldPos, aim);
         // An initial position of projectile can be outside shooter's collision box, so any object between shooter and
         // launch position will be ignored. To avoid this issue, we should check for impact immediately before launch
         // the projectile. So we cast a 1-yard-length ray from shooter to launch position and check if there are
@@ -4368,10 +5016,11 @@ namespace MWWorld
         }
     }
 
-    void World::spawnSparks(const osg::Vec3f& worldPos, const osg::Vec3f& normal, float strength)
+    void World::spawnSparks(
+        const osg::Vec3f& worldPos, const osg::Vec3f& normal, float strength, const osg::Vec3f* tint)
     {
         if (mRendering)
-            mRendering->spawnSparks(worldPos, normal, strength);
+            mRendering->spawnSparks(worldPos, normal, strength, tint);
     }
 
     void World::spawnEffect(VFS::Path::NormalizedView model, const std::string& textureOverride,

@@ -803,13 +803,16 @@ local function poweredPelvis(actor)
     error('The selected ragdoll has no pelvis', 3)
 end
 
-local function fall(actor)
+local function fall(actor, metersPerSecond, heightAbovePelvis)
     local actor, current, bodyIndex, pelvis = poweredPelvis(actor)
     -- Define the perturbation as a mass-independent change in velocity. The
     -- 2 m/s shove is physically interpretable and scales with actor mass.
-    local impulseMagnitude = current.totalMass * controlledFallVelocityChange
+    -- Callers that must command a fall on the play-defaults body pass a larger
+    -- shove higher up (25 Nov: its steps catch 2 m/s at pelvis+20).
+    local velocityChange = metersPerSecond and metersPerSecond * openMwUnitsPerMeter or controlledFallVelocityChange
+    local impulseMagnitude = current.totalMass * velocityChange
     ragdoll.applyImpulse(actor, bodyIndex, util.vector3(impulseMagnitude, 0, 0),
-        pelvis.position + util.vector3(0, 0, 20))
+        pelvis.position + util.vector3(0, 0, heightAbovePelvis or 20))
     return impulseMagnitude
 end
 

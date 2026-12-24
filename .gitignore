@@ -10,7 +10,10 @@ prebuilt
 
 ## build process
 /deps
+/dist
+/recordings
 /MSVC*
+tools/kimodo-gaits/out/
 
 ## doxygen
 Doxygen

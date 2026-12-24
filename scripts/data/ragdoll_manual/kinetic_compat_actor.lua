@@ -16,12 +16,14 @@
 -- which does not run while it is off; a hit that leaves the NPC below
 -- LOOK_BELOW of its health hands it back for LOOK_FRAMES frames to roll. Mercy
 -- reads the damage since its last update, so each look sees that one hit.
+local core = require('openmw.core')
 local I = require('openmw.interfaces')
 local self = require('openmw.self')
 local types = require('openmw.types')
 local kinetic = require('openmw.kinetic')
 
 local CHECK_EVERY = 0.2
+local ESCORT_CHECK_EVERY = 1.0
 local LOOK_BELOW = 0.5
 local LOOK_FRAMES = 2
 
@@ -46,9 +48,27 @@ local function inCombat()
 end
 
 local sinceCheck = CHECK_EVERY
+local escortSince = ESCORT_CHECK_EVERY
+local lastEscort = false
 local mercyOff = false
 local lookFrames = 0
 local lastHealth
+
+local function isEscortOrFollow()
+    local package = I.AI and I.AI.getActivePackage and I.AI.getActivePackage()
+    return package ~= nil and (package.type == 'Follow' or package.type == 'Escort')
+end
+
+local function updateEscortFlag(dt, forceNotify)
+    escortSince = escortSince + dt
+    if not forceNotify and escortSince < ESCORT_CHECK_EVERY then return end
+    escortSince = 0
+    local active = not types.Actor.isDead(self) and isEscortOrFollow()
+    if active ~= lastEscort or (forceNotify and active) then
+        lastEscort = active
+        core.sendGlobalEvent('KineticNpcEscort', { actor = self, escort = active })
+    end
+end
 
 local function log(what)
     print(string.format('KINETIC_COMPAT mercy=%s npc=%s', what, tostring(self.recordId)))
@@ -97,9 +117,21 @@ return {
     engineHandlers = {
         onUpdate = function(dt)
             if dt <= 0 then return end
+            updateEscortFlag(dt, false)
             updateMercy(dt)
         end,
+        onInactive = function()
+            if lastEscort then
+                lastEscort = false
+                core.sendGlobalEvent('KineticNpcEscort', { actor = self, escort = false })
+            end
+        end,
         -- Mercy's switch is not saved: it starts on after a load, and so does this
-        onLoad = function() mercyOff = false end,
+        onLoad = function()
+            mercyOff = false
+            lastEscort = false
+            escortSince = ESCORT_CHECK_EVERY
+            updateEscortFlag(0, true)
+        end,
     },
 }

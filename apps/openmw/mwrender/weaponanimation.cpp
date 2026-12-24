@@ -160,7 +160,16 @@ namespace MWRender
 
             float fProjectileMinSpeed = gmst.find("fProjectileMinSpeed")->mValue.getFloat();
             float fProjectileMaxSpeed = gmst.find("fProjectileMaxSpeed")->mValue.getFloat();
-            float speed = fProjectileMinSpeed + (fProjectileMaxSpeed - fProjectileMinSpeed) * attackStrength;
+            // BM2 (34.4 s): vanilla Morrowind fProjectileMinSpeed (400 u/s ~ 5.7 m/s)
+            // launched low-draw arrows at jogging speed. Floor bow snap-shots at a
+            // real bow shelf velocity and give full warbow/crossbow draws crisp zip.
+            const ESM::RefId weapType = weapon->get<ESM::Weapon>()->mBase->mData.mType;
+            const bool isCrossbow = weapType == ESM::WeaponType::MarksmanCrossbow;
+            const float minBowSpeed = std::max(fProjectileMinSpeed, 0.58f * fProjectileMaxSpeed);
+            const float maxBowSpeed = fProjectileMaxSpeed * 1.15f;
+            float speed = isCrossbow
+                ? fProjectileMaxSpeed * 1.20f
+                : (minBowSpeed + (maxBowSpeed - minBowSpeed) * std::clamp(attackStrength, 0.0f, 1.0f));
 
             MWWorld::Ptr weaponPtr = *weapon;
             MWWorld::Ptr ammoPtr = *ammo;

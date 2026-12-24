@@ -13,6 +13,7 @@ local dueling = false
 local path = nil
 local pathIndex = 1
 local pathElapsed = 0
+local speedSet = false -- a segment's Speed attribute was applied (test sprints)
 local logFrames = 0
 
 -- Copy of omw/combat/local.lua's blood effect. That built-in script cannot be
@@ -69,6 +70,11 @@ local function update(dt)
         if segment then
             self.controls.movement = segment.movement or 0
             self.controls.sideMovement = segment.sideMovement or 0
+            self.controls.run = segment.run == true
+            if segment.speed and not speedSet then
+                speedSet = true
+                types.Actor.stats.attributes.speed(self).base = segment.speed
+            end
             self.controls.yawChange = (segment.yawRate or 0) * (dt or 0)
             logFrames = logFrames + 1
             if logFrames % 60 == 1 then logControls('path') end

@@ -119,6 +119,25 @@ namespace
         EXPECT_FALSE(FootfallGaitTable::parse("# nothing\n"));
     }
 
+    TEST(RagdollCoreFootfallGait, precomputedDirectionsWrap180AndSurviveCopyMove)
+    {
+        const std::string withBack = table + row("walk", 180, 1.0f, 0.7f, 0.45f, 0.05f, 0.02f)
+            + row("walk", 180, 2.0f, 0.65f, 0.40f, 0.08f, 0.03f);
+        auto parsed = FootfallGaitTable::parse(withBack);
+        ASSERT_TRUE(parsed);
+        FootfallGaitTable copied = *parsed;
+        FootfallGaitTable moved = std::move(*parsed);
+        const auto posBack = copied.sample("walk", 180.0f, 1.5f, 1.0f, 1.0f);
+        const auto negBack = moved.sample("walk", -180.0f, 1.5f, 1.0f, 1.0f);
+        const auto leftBack = copied.sample("walk", 135.0f, 1.5f, 1.0f, 1.0f);
+        const auto rightBack = moved.sample("walk", -135.0f, 1.5f, 1.0f, 1.0f);
+        ASSERT_TRUE(posBack && negBack && leftBack && rightBack);
+        EXPECT_NEAR(posBack->mDuty, negBack->mDuty, 1e-5f);
+        EXPECT_NEAR(posBack->mLead, negBack->mLead, 1e-5f);
+        EXPECT_NEAR(leftBack->mDuty, rightBack->mDuty, 1e-5f);
+        EXPECT_NEAR(leftBack->mLead, rightBack->mLead, 1e-5f);
+    }
+
 #ifdef RAGDOLLCORE_TEST_DATA_DIR
     // The shipped table (STEPPING audit 2026-11-01): the generated "run -90"
     // led 0.048 leg lengths against 0.28 for "run 90", so running right

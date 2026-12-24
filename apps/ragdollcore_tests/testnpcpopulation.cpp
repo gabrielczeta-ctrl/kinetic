@@ -150,4 +150,55 @@ namespace
         refreshTuning();
         EXPECT_EQ(npcPopulationLimits().mMaximum, 10u);
     }
+
+    TEST(NpcPopulationTest, CombatPriorityOutranksCloserBystanders)
+    {
+        NpcPopulationCandidate bystanderNear = npc(0, 200.0f, false);
+        NpcPopulationCandidate combatantFar = npc(1, 1400.0f, false);
+        combatantFar.mPriority = true;
+        NpcPopulationCandidate combatantNear = npc(2, 900.0f, false);
+        combatantNear.mPriority = true;
+
+        // Free slots: combatants acquire ahead of closer bystanders, nearest first.
+        NpcPopulationPlan plan = planNpcPopulation(
+            std::vector<NpcPopulationCandidate>{ bystanderNear, combatantFar, combatantNear }, limits(2));
+        EXPECT_TRUE(plan.mRelease.empty());
+        EXPECT_EQ(plan.mFreeSlots, 2u);
+        EXPECT_EQ(plan.mAcquire, (std::vector<std::size_t>{ 2, 1, 0 }));
+
+        // Full of closer bystanders: a farther combatant immediately evicts the
+        // farthest bystander without waiting for sSwapMargin.
+        NpcPopulationCandidate combatantWaiting = npc(2, 1400.0f, false);
+        combatantWaiting.mPriority = true;
+        std::vector<NpcPopulationCandidate> crowded{
+            npc(0, 250.0f, true),
+            npc(1, 450.0f, true),
+            combatantWaiting,
+        };
+        plan = planNpcPopulation(crowded, limits(2));
+        EXPECT_EQ(plan.mRelease, (std::vector<std::size_t>{ 1 }));
+        EXPECT_EQ(plan.mFreeSlots, 1u);
+        EXPECT_EQ(plan.mAcquire, (std::vector<std::size_t>{ 2 }));
+    }
+
+    TEST(NpcPopulationTest, BystanderNeverEvictsCombatantAndDropsFirstWhenCountLowered)
+    {
+        NpcPopulationCandidate combatant = npc(0, 1800.0f, true);
+        combatant.mPriority = true;
+        NpcPopulationCandidate bystanderWaiting = npc(1, 100.0f, false);
+
+        // Full of combatants: a very close bystander never steals a slot.
+        NpcPopulationPlan plan = planNpcPopulation(
+            std::vector<NpcPopulationCandidate>{ combatant, bystanderWaiting }, limits(1));
+        EXPECT_TRUE(plan.mRelease.empty());
+        EXPECT_EQ(plan.mFreeSlots, 0u);
+        EXPECT_TRUE(plan.mAcquire.empty());
+
+        // Count lowered: closer bystander is released before farther combatant.
+        NpcPopulationCandidate bystanderPowered = npc(2, 200.0f, true);
+        plan = planNpcPopulation(
+            std::vector<NpcPopulationCandidate>{ combatant, bystanderPowered }, limits(1));
+        EXPECT_EQ(plan.mRelease, (std::vector<std::size_t>{ 2 }));
+        EXPECT_EQ(plan.mFreeSlots, 0u);
+    }
 }

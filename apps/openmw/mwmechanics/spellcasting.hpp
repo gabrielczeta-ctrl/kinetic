@@ -50,6 +50,12 @@ namespace MWMechanics
             const bool scriptedSpell = false);
 
         bool cast(const ESM::Spell* spell);
+        // Apply only RT_Touch effects on mTarget (used by active live-palm touch discharge).
+        bool castTouchOnly(const ESM::Spell* spell);
+        bool castTouchOnly(const ESM::Enchantment* enchantment, const ESM::RefId& itemId, ESM::RefNum itemRefNum,
+            const std::string& sourceName);
+        // Burst RT_Touch area effects at mHitPosition when a live-palm touch expires without contact.
+        void explodeTouchOnly(const ESM::EffectList& effects) const;
 
         /// @note mCaster must be an actor
         /// @param launchProjectile If set to false, "on target" effects are directly applied instead of being launched

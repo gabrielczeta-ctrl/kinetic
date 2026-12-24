@@ -137,6 +137,7 @@ namespace RagdollCore
     std::optional<FootfallGaitTable> FootfallGaitTable::parse(const std::string& text)
     {
         FootfallGaitTable table;
+        std::map<std::string, std::map<int, std::vector<FootfallGaitRow>>> rawStyles;
         std::istringstream lines(text);
         std::string raw;
         FootfallGaitRow* current = nullptr;
@@ -158,7 +159,7 @@ namespace RagdollCore
                 FootfallGaitRow row;
                 if (!(line >> style >> angle >> row.mSpeed >> row.mDuty >> row.mSwingTime >> row.mLead >> row.mCrouch))
                     return std::nullopt;
-                auto& rows = table.mStyles[style][angle];
+                auto& rows = rawStyles[style][angle];
                 rows.push_back(row);
                 current = &rows.back();
             }
@@ -189,9 +190,33 @@ namespace RagdollCore
                 current->mHasPath = true;
             }
         }
-        for (auto& [style, angles] : table.mStyles)
+        for (auto& [style, angles] : rawStyles)
+        {
+            StyleDirections compiled;
+            std::map<float, std::size_t> directions;
+            std::map<int, std::size_t> angleIndex;
             for (auto& [angle, rows] : angles)
+            {
+                if (rows.empty())
+                    continue;
                 std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.mSpeed < b.mSpeed; });
+                const std::size_t idx = compiled.mRowSets.size();
+                compiled.mRowSets.push_back(std::move(rows));
+                angleIndex[angle] = idx;
+                directions[static_cast<float>(angle)] = idx;
+            }
+            for (const auto& [angle, idx] : angleIndex)
+            {
+                if (angle != 0 && angle != 180 && !directions.count(static_cast<float>(-angle)))
+                    directions[static_cast<float>(-angle)] = idx;
+            }
+            if (directions.count(180.0f))
+                directions[-180.0f] = directions[180.0f];
+            compiled.mDirections.reserve(directions.size());
+            for (const auto& [deg, idx] : directions)
+                compiled.mDirections.emplace_back(deg, idx);
+            table.mStyles.emplace(style, std::move(compiled));
+        }
         if (table.mStyles.empty())
             return std::nullopt;
         return table;
@@ -203,34 +228,26 @@ namespace RagdollCore
         const auto found = mStyles.find(style);
         if (found == mStyles.end() || !(legLength > 0.0f) || !std::isfinite(speed) || !std::isfinite(travelAngle))
             return std::nullopt;
-        // Directions on the circle; a missing side mirrors the other one (a
-        // gait to the front-left is the gait to the front-right mirrored).
-        std::map<float, const std::vector<FootfallGaitRow>*> directions;
-        for (const auto& [angle, rows] : found->second)
-            if (!rows.empty())
-                directions[static_cast<float>(angle)] = &rows;
-        for (const auto& [angle, rows] : found->second)
-            if (!rows.empty() && angle != 0 && angle != 180 && !directions.count(static_cast<float>(-angle)))
-                directions[static_cast<float>(-angle)] = &rows;
+        const auto& compiled = found->second;
+        const auto& directions = compiled.mDirections;
         if (directions.empty())
             return std::nullopt;
-        if (directions.count(180.0f))
-            directions[-180.0f] = directions[180.0f];
 
         float angle = std::fmod(travelAngle + 540.0f, 360.0f) - 180.0f;
-        auto upper = directions.lower_bound(angle);
+        auto upper = std::lower_bound(directions.begin(), directions.end(), angle,
+            [](const auto& entry, float target) { return entry.first < target; });
         const std::vector<FootfallGaitRow>* rowsA = nullptr;
         const std::vector<FootfallGaitRow>* rowsB = nullptr;
         float weight = 0.0f;
         if (upper == directions.end())
-            rowsA = rowsB = std::prev(upper)->second;
+            rowsA = rowsB = &compiled.mRowSets[std::prev(upper)->second];
         else if (upper == directions.begin() || upper->first == angle)
-            rowsA = rowsB = upper->second;
+            rowsA = rowsB = &compiled.mRowSets[upper->second];
         else
         {
             const auto lower = std::prev(upper);
-            rowsA = lower->second;
-            rowsB = upper->second;
+            rowsA = &compiled.mRowSets[lower->second];
+            rowsB = &compiled.mRowSets[upper->second];
             weight = (angle - lower->first) / std::max(1e-3f, upper->first - lower->first);
         }
 

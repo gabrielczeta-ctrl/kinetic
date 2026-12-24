@@ -97,9 +97,12 @@ namespace MWInput
                     MWBase::Environment::get().getWorld()->dodgeActorRagdoll();
                 break;
             case A_PhysicalKick:
-                // The kick (OPENMW_RAGDOLL_KICK; off or unpowered: nothing happens).
+                // Held, a mouse button kicks with its own leg (MouseManager::mousePressed; user 12-22).
+                break;
+            case A_PhysicalTarget:
+                // Lock / release target (OPENMW_RAGDOLL_K2_TARGET_LOCK; 0 = nothing happens).
                 if (!windowManager->isGuiMode() && inputManager->getControlSwitch("playercontrols"))
-                    MWBase::Environment::get().getWorld()->kickActorRagdoll();
+                    MWBase::Environment::get().getWorld()->togglePlayerTargetLock();
                 break;
             case A_QuickKey1:
                 quickKey(1);

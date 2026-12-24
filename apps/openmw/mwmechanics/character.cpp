@@ -18,13 +18,17 @@
  */
 
 #include "character.hpp"
+#include <ragdollcore/balancecontroller.hpp>
+#include <ragdollcore/balancev3.hpp>
 #include <ragdollcore/roottarget.hpp>
+#include <ragdollcore/spellblow.hpp>
 #include <ragdollcore/tuning.hpp>
 
 #include <array>
 #include <unordered_set>
 
 #include <components/esm/records.hpp>
+#include <components/misc/constants.hpp>
 #include <components/misc/mathutil.hpp>
 #include <components/misc/resourcehelpers.hpp>
 #include <components/misc/rng.hpp>
@@ -44,6 +48,7 @@
 #include "../mwbase/soundmanager.hpp"
 #include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
+#include "../mwinput/actions.hpp"
 
 #include "../mwworld/class.hpp"
 #include "../mwworld/esmstore.hpp"
@@ -59,6 +64,7 @@
 #include "npcstats.hpp"
 #include "security.hpp"
 #include "spellcasting.hpp"
+#include "spellutil.hpp"
 #include "weapontype.hpp"
 
 #ifdef OPENMW_RAGDOLL_DEV_API
@@ -72,6 +78,38 @@ namespace
 {
 
     const ESM::RefId wolfRun = ESM::RefId::stringRefId("WolfRun");
+
+    // Low-Acrobatics (~5 Acro, no Jump spell) baseline jump velocity matching
+    // Npc::getJump so quick E taps produce a controlled hop even at high
+    // Acrobatics or with active Jump spells.
+    float computeLowAcrobaticsJump(const MWWorld::Ptr& ptr, const MWWorld::Class& cls,
+        const MWWorld::Store<ESM::GameSetting>& gmst)
+    {
+        const float normalizedEncumbrance = cls.getNormalizedEncumbrance(ptr);
+        if (normalizedEncumbrance > 1.0f)
+            return 0.f;
+
+        const MWMechanics::CreatureStats& stats = cls.getCreatureStats(ptr);
+        if (stats.isParalyzed() || stats.getKnockedDown() || stats.isDead())
+            return 0.f;
+
+        static const float fJumpEncumbranceBase = gmst.find("fJumpEncumbranceBase")->mValue.getFloat();
+        static const float fJumpEncumbranceMult = gmst.find("fJumpEncumbranceMultiplier")->mValue.getFloat();
+        static const float fJumpAcrobaticsBase = gmst.find("fJumpAcrobaticsBase")->mValue.getFloat();
+        static const float fJumpAcroMult = gmst.find("fJumpAcroMultiplier")->mValue.getFloat();
+        static const float fJumpRunMult = gmst.find("fJumpRunMultiplier")->mValue.getFloat();
+
+        const float encumbranceTerm = fJumpEncumbranceBase + fJumpEncumbranceMult * (1.0f - normalizedEncumbrance);
+        const float lowAcro = std::min(cls.getSkill(ptr, ESM::Skill::Acrobatics), 5.0f);
+        float x = fJumpAcrobaticsBase + std::pow(lowAcro / 15.0f, fJumpAcroMult);
+        x *= encumbranceTerm;
+        if (stats.getStance(MWMechanics::CreatureStats::Stance_Run))
+            x *= fJumpRunMult;
+        x *= stats.getFatigueTerm();
+        x -= -Constants::GravityConst * Constants::UnitsPerMeter;
+        x /= 3.0f;
+        return std::max(0.f, x);
+    }
 
 #ifdef OPENMW_RAGDOLL_DEV_API
     void traceTwoHandWeaponVisibility(std::string_view event, const MWWorld::Ptr& ptr,
@@ -543,6 +581,15 @@ namespace MWMechanics
                 if (isWeaponType(mWeaponTypeId))
                     mAnimation->showWeapons(true);
             }
+        }
+
+        // Powered ragdolls collapse physically on exhaustion KO (decideFall("knockout"))
+        // instead of playing Morrowind's vanilla knockout clip over BAL3 upright balance
+        // (which created a 1-3 s 45 deg backwards limbo lean in 09-46-39.mp4 00:39).
+        if (knockout && !isSwimming && !vanillaStagger && world->isPoweredRagdoll(mPtr))
+        {
+            mCurrentHit.clear();
+            return;
         }
 
         if (!mAnimation->hasAnimation(mCurrentHit))
@@ -1210,14 +1257,19 @@ namespace MWMechanics
             // and processing multiple hit keys for a single attack
             if (mReadyToHit)
             {
-                // An attached physical weapon resolves damage from its Jolt
-                // contact event. Animation text keys may still arrive while
-                // transitioning into the mode, but they have no combat
-                // authority and must not manufacture a second ranged hit.
+                // An attached physical weapon or powered bare-handed fighter
+                // resolves ragdoll hits from its Jolt contact / fist sweep
+                // (falling back to vanilla text-key hits only for unpowered
+                // attackers or non-ragdolled creature targets).
                 if (!mPhysicalAttackOwnsHit
-                    && !MWBase::Environment::get().getWorld()->hasActorRagdollWeaponAttached(mPtr))
+                    && !MWBase::Environment::get().getWorld()->hasActorRagdollWeaponAttached(mPtr)
+                    && !(mWeaponTypeId == ESM::WeaponType::HandToHand
+                        && MWBase::Environment::get().getWorld()->isPoweredRagdoll(mPtr)
+                        && hasPassiveRagdollTarget(mAttackVictim)))
+                {
                     charClass.hit(mPtr, mAttackStrength, mAttackWindUp, attackType,
                         mAttackVictim, mAttackHitPos, mAttackSuccess);
+                }
                 mReadyToHit = false;
             }
         }
@@ -1281,6 +1333,28 @@ namespace MWMechanics
         // type.
         else if (groupname == "spellcast" && action == mAttackType + " release")
         {
+            // A blow that threw the caster off its feet, or a fall, during the
+            // wind-up spoils the cast; the magicka taken at the click is lost
+            // (SPELL_SPOIL; MAGIC-DESIGN.md question 2, user 11-25).
+            static const auto spoil_tuned
+                = RagdollCore::tuned([] { return RagdollCore::spellCastSettings().mSpoilSeverity; });
+            if (mCanCast && !mCastingScriptedSpell && spoil_tuned.get() > 0.0f && mRagdollCastSpoils)
+            {
+                const auto now = getRagdollCastSpoils(mPtr);
+                if (now && *now != *mRagdollCastSpoils)
+                {
+                    mCanCast = false;
+                    const ESM::RefId& spell = mPtr.getClass().getCreatureStats(mPtr).getSpells().getSelectedSpell();
+                    const ESM::RefId school = spell.empty() ? ESM::Skill::Alteration : getSpellSchool(spell, mPtr);
+                    const auto& store = *MWBase::Environment::get().getESMStore();
+                    if (const ESM::Skill* skill = store.get<ESM::Skill>().search(school); skill && skill->mSchool)
+                        MWBase::Environment::get().getSoundManager()->playSound3D(
+                            mPtr, skill->mSchool->mFailureSound, 1.0f, 1.0f);
+                    Log(Debug::Info) << "RAGDOLL_SPELL_SPOILED actor=" << mPtr.getCellRef().getRefId()
+                                     << " spell=" << spell << " spoils=" << *now - *mRagdollCastSpoils;
+                }
+            }
+            mRagdollCastSpoils.reset();
             if (mCanCast)
                 MWBase::Environment::get().getWorld()->castSpell(mPtr, mCastingScriptedSpell);
             mCastingScriptedSpell = false;
@@ -1789,7 +1863,20 @@ namespace MWMechanics
                     mCurrentWeapon = chooseRandomAttackAnimation();
                 }
 
-                if (mWeaponTypeId == ESM::WeaponType::Spell)
+                // A falling, lying or rising body cannot start a cast
+                // (SPELL_DOWN; NPCs already could not, K2_DOWN_STILL).
+                static const auto noCastDown_tuned
+                    = RagdollCore::tuned([] { return RagdollCore::spellCastSettings().mNoCastDown; });
+                bool castRefused = false;
+                if (mWeaponTypeId == ESM::WeaponType::Spell && noCastDown_tuned.get() && !mCastingScriptedSpell)
+                    if (const auto body = getRagdollDuelView(mPtr); body && body->mDown)
+                        castRefused = true;
+                if (castRefused)
+                {
+                    setAttackingOrSpell(false);
+                    Log(Debug::Info) << "RAGDOLL_SPELL_REFUSED actor=" << mPtr.getCellRef().getRefId() << " why=down";
+                }
+                else if (mWeaponTypeId == ESM::WeaponType::Spell)
                 {
                     // Unset casting flag, otherwise pressing the mouse button down would
                     // continue casting every frame if there is no animation
@@ -1812,6 +1899,7 @@ namespace MWMechanics
                     if (!mCastingScriptedSpell)
                         spellCastResult = world->startSpellCast(mPtr);
                     mCanCast = spellCastResult == MWWorld::SpellCastState::Success;
+                    mRagdollCastSpoils = getRagdollCastSpoils(mPtr);
 
                     if (spellid.empty())
                     {
@@ -1942,12 +2030,19 @@ namespace MWMechanics
                             mAttackType = "shoot";
                         else if (mPtr == getPlayer())
                         {
-                            if (startsPhysicalAttack)
+                            if (mWeaponTypeId == ESM::WeaponType::HandToHand)
+                            {
+                                // Deterministic 1-2 boxing combo (left jab -> right cross)
+                                // ignoring WASD movement direction.
+                                setAttackType(mH2hComboRight ? "thrust" : "slash");
+                                mH2hComboRight = !mH2hComboRight;
+                                mH2hComboResetTimer = 1.1f;
+                            }
+                            else if (startsPhysicalAttack)
                             {
                                 // One repeatable quick attack per record. Held
                                 // mouse gestures retain their independent arc.
-                                setAttackType(mWeaponTypeId == ESM::WeaponType::HandToHand ? "thrust"
-                                    : getBestAttack(mWeapon.get<ESM::Weapon>()->mBase, true));
+                                setAttackType(getBestAttack(mWeapon.get<ESM::Weapon>()->mBase, true));
                             }
                             else if (Settings::game().mBestAttack)
                             {
@@ -2156,14 +2251,26 @@ namespace MWMechanics
             }
         }
 
+        const bool h2hDrawn = mWeaponTypeId == ESM::WeaponType::HandToHand
+            && mUpperBodyState >= UpperBodyState::WeaponEquipped;
+
         mAnimation->setPitchFactor(0.f);
         const bool physicalMeleeAim = mPhysicalAttackOwnsHit
             && mRagdollAttack.mPhase != RagdollAttackPhase::Idle
-            && (weapclass == ESM::WeaponType::Melee || mWeaponTypeId == ESM::WeaponType::HandToHand);
-        if (mUpperBodyState > UpperBodyState::WeaponEquipped
+            && weapclass == ESM::WeaponType::Melee
+            && mWeaponTypeId != ESM::WeaponType::HandToHand;
+        if (h2hDrawn)
+        {
+            // Physical bare-fist control aims punches via arm IK/drive and safe
+            // knee-bend stoop (mHscLow); never fold bip01 spine1/spine2 by raw
+            // camera rot[0] or looking steeply down/up topples the ragdoll.
+            mAnimation->setPitchFactor(0.f);
+        }
+        else if (mUpperBodyState > UpperBodyState::WeaponEquipped
             && (weapclass == ESM::WeaponType::Ranged || weapclass == ESM::WeaponType::Thrown || physicalMeleeAim))
         {
-            mAnimation->setPitchFactor(1.f);
+            const float maxPitchFactor = physicalMeleeAim ? 0.35f : 1.0f;
+            mAnimation->setPitchFactor(maxPitchFactor);
 
             // A smooth transition can be provided if a pre-wind-up section is defined. Random attack animations never
             // have one. A released physical tap can still be travelling to
@@ -2176,16 +2283,16 @@ namespace MWMechanics
                 float minAttackTime = mAnimation->getTextKeyTime(mCurrentWeapon + ": " + mAttackType + " min attack");
                 float startTime = mAnimation->getTextKeyTime(mCurrentWeapon + ": " + mAttackType + " start");
                 if (startTime <= currentTime && currentTime < minAttackTime)
-                    mAnimation->setPitchFactor((currentTime - startTime) / (minAttackTime - startTime));
+                    mAnimation->setPitchFactor(maxPitchFactor * (currentTime - startTime) / (minAttackTime - startTime));
             }
             else if (mUpperBodyState == UpperBodyState::AttackEnd)
             {
                 // technically we do not need a pitch for crossbow reload animation,
                 // but we should avoid abrupt repositioning
                 if (mWeaponTypeId == ESM::WeaponType::MarksmanCrossbow)
-                    mAnimation->setPitchFactor(std::max(0.f, 1.f - complete * 10.f));
+                    mAnimation->setPitchFactor(maxPitchFactor * std::max(0.f, 1.f - complete * 10.f));
                 else
-                    mAnimation->setPitchFactor(1.f - complete);
+                    mAnimation->setPitchFactor(maxPitchFactor * (1.f - complete));
             }
         }
 
@@ -2276,7 +2383,18 @@ namespace MWMechanics
 
         bool isPlayer = mPtr == MWMechanics::getPlayer();
         if (isPlayer)
+        {
             updateRagdollAttackInput();
+            if (mH2hComboResetTimer > 0.f)
+            {
+                mH2hComboResetTimer -= duration;
+                if (mH2hComboResetTimer <= 0.f)
+                {
+                    mH2hComboResetTimer = 0.f;
+                    mH2hComboRight = false;
+                }
+            }
+        }
         bool isFirstPersonPlayer = isPlayer && MWBase::Environment::get().getWorld()->isFirstPerson();
         bool godmode = isPlayer && MWBase::Environment::get().getWorld()->getGodModeState();
 
@@ -2441,6 +2559,22 @@ namespace MWMechanics
                 if (gaitCap.mSpeed > 0.f && speed > gaitCap.mSpeed && !inwater && !flying
                     && (gaitCap.mPlayer || !isPlayer) && world->isPoweredRagdoll(mPtr))
                     speed = gaitCap.mSpeed;
+                // BAL3_TUNE back_max, side_max, npc_run_max (fields 40-42, 27 Nov,
+                // MOVEMENT-TARGET.html): from Balance V3 stage 4 (the capsule follows the
+                // body) a powered NPC is asked no faster than its legs can step - backing off
+                // at its full walk speed (the duel's diagonal moves add up to 1 or more) towed
+                // it with short scurrying steps, and a master's run (482 u/s) left its feet
+                // behind. Capped here, the clip slows with the capsule.
+                if (RagdollCore::balanceV3At(4) && !isPlayer && !inwater && !flying && world->isPoweredRagdoll(mPtr))
+                {
+                    const RagdollCore::BalanceV3Settings& b3 = RagdollCore::balanceV3Settings();
+                    if (b3.mNpcRunMax > 0.f)
+                        speed = std::min(speed, b3.mNpcRunMax);
+                    if (b3.mBackMax > 0.f && vec.y() < -1e-3f)
+                        speed = std::min(speed, b3.mBackMax / -vec.y());
+                    if (b3.mSideMax > 0.f && std::abs(vec.x()) > 1e-3f)
+                        speed = std::min(speed, b3.mSideMax / std::abs(vec.x()));
+                }
                 // K2_STAIR_STRAFE (registry): slower side steps on stairs.
                 if (!inwater && !flying)
                     speed *= world->poweredMoveScale(mPtr);
@@ -2532,12 +2666,68 @@ namespace MWMechanics
             bool wasInJump = mInJump;
             mInJump = false;
             const float jumpHeight = cls.getJump(mPtr);
-            if (jumpHeight <= 0.f || sneak || inwater || flying || !solid)
+            float effectiveJumpHeight = jumpHeight;
+            static const auto jumpCharge_tuned = RagdollCore::tuned([] { return RagdollCore::jumpChargeSettings(); });
+            const auto& jumpSettings = jumpCharge_tuned.get();
+            const bool ctrlHeld = isPlayer && cls.isNpc() && jumpSettings.mEnabled
+                && MWBase::Environment::get().getInputManager()->isCtrlHeld();
+            // Ctrl + Jump triggers a controlled low-Acrobatics small hop even
+            // though Left Ctrl is also the default Sneak key.
+            const bool smallHopActive
+                = ctrlHeld || mJumpCharge.phase() == RagdollCore::JumpChargeController::Phase::Launching;
+            const bool allowJumpThroughSneak = smallHopActive && vec.z() > 0.f;
+            const bool canJumpNow = jumpHeight > 0.f && (!sneak || allowJumpThroughSneak) && !inwater && !flying
+                && solid && !isKnockedOut() && !isKnockedDown() && !isRecovery() && !isScriptedAnimPlaying();
+            if (jumpHeight <= 0.f || (sneak && !allowJumpThroughSneak) || inwater || flying || !solid)
             {
                 vec.z() = 0.f;
                 // Following code might assign some vertical movement regardless, need to reset this manually
                 // This is used for jumping detection
                 movementSettings.mPosition[2] = 0;
+            }
+            if (isPlayer && cls.isNpc())
+            {
+                // Normal Jump (E) launches immediately at full jump height.
+                // Ctrl + Jump launches an immediate low-Acrobatics small hop,
+                // persisting across >60 fps non-physics frames until handleJump() consumes mPosition[2].
+                const auto inputMgr = MWBase::Environment::get().getInputManager();
+                const bool jumpPressedEdge = inputMgr->consumeJumpActionPressed();
+                const bool physicalHeld = inputMgr->getActionValue(MWInput::A_Jump) > 0.5f;
+                const float lowJump = canJumpNow ? computeLowAcrobaticsJump(mPtr, cls, gmst) : 0.f;
+
+                RagdollCore::JumpChargeInput jIn;
+                jIn.mDt = duration;
+                jIn.mCanJump = canJumpNow;
+                jIn.mGrounded = onground;
+                jIn.mInAirState = (mJumpState == JumpState_InAir);
+                jIn.mJumpRequested = vec.z() > 0.f;
+                jIn.mSmallHopModifier = ctrlHeld;
+                jIn.mJumpKeyHeld = physicalHeld;
+                jIn.mJumpKeyPressedEdge = jumpPressedEdge;
+                jIn.mLowJumpHeight = lowJump;
+                jIn.mFullJumpHeight = jumpHeight;
+
+                const RagdollCore::JumpChargeOutput jOut = mJumpCharge.step(jIn, jumpSettings);
+                if (jOut.mSuppressJump)
+                {
+                    vec.z() = 0.f;
+                    movementSettings.mPosition[2] = 0.f;
+                }
+                else if (jOut.mLaunchJump)
+                {
+                    effectiveJumpHeight = jOut.mEffectiveJumpHeight;
+                    vec.z() = 1.f;
+                    movementSettings.mPosition[2] = 1.f;
+                    if (jOut.mJustCommittedLaunch)
+                    {
+                        world->noteActorSmallHop(mPtr);
+                        Log(Debug::Info) << "RAGDOLL_SMALL_HOP low=" << lowJump
+                                         << " eff=" << effectiveJumpHeight
+                                         << " full=" << jumpHeight
+                                         << " acro=" << cls.getSkill(mPtr, ESM::Skill::Acrobatics);
+                    }
+                }
+                world->setActorJumpChargeCoil(mPtr, 0.0f);
             }
 
             if (!inwater && !flying && solid)
@@ -2562,12 +2752,12 @@ namespace MWMechanics
                 {
                     mInJump = true;
                     if (vec.x() == 0 && vec.y() == 0)
-                        vec.z() = jumpHeight;
+                        vec.z() = effectiveJumpHeight;
                     else
                     {
                         osg::Vec3f lat(vec.x(), vec.y(), 0.0f);
                         lat.normalize();
-                        vec = osg::Vec3f(lat.x(), lat.y(), 1.0f) * jumpHeight * 0.707f;
+                        vec = osg::Vec3f(lat.x(), lat.y(), 1.0f) * effectiveJumpHeight * 0.707f;
                     }
                 }
             }
@@ -3427,8 +3617,7 @@ namespace MWMechanics
 
     std::string_view CharacterController::getRandomHandToHandAttackType()
     {
-        MWBase::World* world = MWBase::Environment::get().getWorld();
-        return Misc::Rng::rollProbability(world->getPrng()) < 0.5f ? "slash" : "thrust";
+        return getRandomAttackType();
     }
 
     bool CharacterController::readyToPrepareAttack() const
@@ -3555,9 +3744,12 @@ namespace MWMechanics
             osg::Vec3f direction;
             if (const MWRender::Animation* anim = MWBase::Environment::get().getWorld()->getAnimation(mHeadTrackTarget))
             {
-                const osg::Node* node = anim->getNode("Head");
+                // Prefer the same Bip01 Head landmark used for our own headPos above so
+                // close-range humanoids track eye-to-eye rather than aiming up at the higher
+                // skull "Head" attachment node; fall back to "Head" for non-biped rigs.
+                const osg::Node* node = anim->getNode("Bip01 Head");
                 if (node == nullptr)
-                    node = anim->getNode("Bip01 Head");
+                    node = anim->getNode("Head");
                 if (node != nullptr)
                 {
                     nodepaths = node->getParentalNodePaths();

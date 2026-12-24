@@ -202,9 +202,17 @@ namespace MWRender
 
         void removeEffect(std::string_view effectId);
 
-        void spawnSparks(const osg::Vec3f& worldPosition, const osg::Vec3f& normal, float strength);
+        void spawnSparks(const osg::Vec3f& worldPosition, const osg::Vec3f& normal, float strength,
+            const osg::Vec3f* tint = nullptr);
         /// TRAIL-01: this frame's held blades (EffectManager::setWeaponBlades).
-        void setWeaponBlades(const std::vector<std::pair<const void*, std::pair<osg::Vec3f, osg::Vec3f>>>& blades);
+        struct WeaponBladeInput
+        {
+            const void* mKey = nullptr;
+            osg::Vec3f mBase, mTip;
+            bool mEnchanted = false;
+            osg::Vec3f mEnchantColor{ 1.0f, 1.0f, 1.0f };
+        };
+        void setWeaponBlades(const std::vector<WeaponBladeInput>& blades);
 
         /// Clear all savegame-specific data
         void clear();

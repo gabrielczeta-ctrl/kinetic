@@ -24,6 +24,8 @@ namespace RagdollCore
         GaveUp, // a stagger gave up: no step, the body falls (always first)
         Stagger, // a stagger plan's rushed steps after a blow (always second)
         Dodge, // a dodge's committed step (always third)
+        Kick, // a kick's raised leg and its set-down (KICK-02; after a dodge)
+        Shove, // a shove's or a shield bash's drive step (SHOVE-03; after a kick)
         Stuck, // a still body stuck leaning steps under itself
         Landing, // a landing runs out its carried speed
         MovingCatch, // walking or running, a catch beside the gait

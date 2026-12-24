@@ -1,6 +1,7 @@
 #include "inputmanagerimp.hpp"
 #include "../manualdiagnostics.hpp"
 #include <MyGUI_InputManager.h>
+#include <SDL_keyboard.h>
 
 #include <osgViewer/ViewerEventHandlers>
 
@@ -226,6 +227,16 @@ namespace MWInput
     float InputManager::getActionValue(int action) const
     {
         return mBindingsManager->getActionValue(action);
+    }
+
+    bool InputManager::consumeJumpActionPressed()
+    {
+        return mBindingsManager->consumeJumpActionPressed();
+    }
+
+    bool InputManager::isCtrlHeld() const
+    {
+        return (SDL_GetModState() & KMOD_CTRL) != 0;
     }
 
     bool InputManager::isControllerButtonPressed(SDL_GameControllerButton button) const

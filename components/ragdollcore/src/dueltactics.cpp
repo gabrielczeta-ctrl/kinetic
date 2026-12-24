@@ -1,10 +1,13 @@
 #include <ragdollcore/dueltactics.hpp>
 
+#include <ragdollcore/aithreat.hpp>
+#include <ragdollcore/staggerplan.hpp>
 #include <ragdollcore/tuning.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 
 namespace RagdollCore
 {
@@ -89,15 +92,21 @@ namespace RagdollCore
             if (!state.mSwingSeen && state.mThreatTime >= delay)
             {
                 state.mSwingSeen = true;
-                state.mGivingGround = random01(state.mSeed)
-                    < std::min(0.9f, mix(settings.mDodgeUnskilled, settings.mDodgeSkilled, self.mFootwork) + self.mDodgeBonus);
+                float chance = std::min(
+                    0.9f, mix(settings.mDodgeUnskilled, settings.mDodgeSkilled, self.mFootwork) + self.mDodgeBonus);
+                // Skilled threat-ranked weapon fighters parry & pressure rather than
+                // leaping 100 u backward out of pocket on every incoming swing.
+                if (self.mThreatRank > 0.0f)
+                    chance *= (1.0f - 0.55f * std::clamp(self.mThreatRank, 0.0f, 1.0f));
+                state.mGivingGround = random01(state.mSeed) < chance;
                 // Away from the blade; a coin flip only for a centred one.
                 state.mDodgeSideSign = std::abs(opponent.mBladeSide) > 5.0f ? (opponent.mBladeSide > 0.0f ? -1.0f : 1.0f)
                     : random01(state.mSeed) < 0.5f ? -1.0f : 1.0f;
             }
             if (state.mGivingGround && opponent.mDistance < opponent.mReach + settings.mDodgeRead)
             {
-                out.mForward = -0.8f;
+                const float r = std::clamp(self.mThreatRank, 0.0f, 1.0f);
+                out.mForward = -0.8f * (1.0f - 0.65f * r);
                 out.mStrafe = settings.mDodgeSide * state.mDodgeSideSign;
                 out.mReason = "dodge";
                 if (!state.mBurstSent)
@@ -105,7 +114,7 @@ namespace RagdollCore
                     state.mBurstSent = true;
                     out.mDodgeBurst = true;
                     out.mDodgeSideways = state.mDodgeSideSign;
-                    out.mDodgeBack = 0.5f;
+                    out.mDodgeBack = 0.5f * (1.0f - 0.70f * r);
                 }
                 return true;
             }
@@ -187,18 +196,34 @@ namespace RagdollCore
         // while on, so the old draws stay as they were).
         state.mBackCut = false;
         const auto& press = settings.mPress;
-        if (state.mChargeResponse == 3 && (press.mBackCut0 > 0.0f || press.mBackCut100 > 0.0f))
+        if (state.mChargeResponse == 3 && self.mWeakFactor < 0.5f && (press.mBackCut0 > 0.0f || press.mBackCut100 > 0.0f))
             state.mBackCut = random01(state.mSeed) < mix(press.mBackCut0, press.mBackCut100, self.mAttackSkill);
         out.mThreatRead = state.mChargeResponse == 1 ? "cut-off"
             : state.mChargeResponse == 2             ? "side-step"
                                                      : "backpedal";
     }
 
+    static bool threatInReachFor(const DuelSelfView& self, const DuelOpponentView& opponent, float strike,
+        float extraMargin = 0.0f) noexcept
+    {
+        if (self.mThreatRank <= 0.0f)
+            return true;
+        ThreatReachInput in;
+        in.mRank = self.mThreatRank;
+        in.mDistance = opponent.mDistance;
+        in.mStrikeReach = strike;
+        in.mOpponentClosing = opponent.mClosing;
+        in.mOwnClosing = self.mOwnClosing;
+        in.mTimeToContact = self.mStrikeLead;
+        in.mDowned = opponent.mDown;
+        return threatWithinContactReach(in, extraMargin);
+    }
+
     // The read charge's response, while it lasts and before its own attack
     // has started. True when it moves the fighter; a cut off strikes when the
     // charger will be in reach by the time its blow lands.
     static bool chargeResponse(const DuelTacticsState& state, const DuelSelfView& self,
-        const DuelOpponentView& opponent, float strike, DuelTacticsOutput& out)
+        const DuelOpponentView& opponent, float strike, bool allowAttack, DuelTacticsOutput& out)
     {
         if (state.mCharge != 1 || self.mAttacking)
             return false;
@@ -208,7 +233,10 @@ namespace RagdollCore
                 out.mForward = 0.0f;
                 out.mStrafe = 0.0f;
                 out.mRun = false;
-                out.mAttack = opponent.mDistance <= strike + std::max(0.0f, opponent.mClosing) * self.mStrikeLead;
+                out.mAttack = allowAttack
+                    && (self.mThreatRank > 0.0f
+                            ? threatInReachFor(self, opponent, strike, 4.0f)
+                            : opponent.mDistance <= strike + std::max(0.0f, opponent.mClosing) * self.mStrikeLead);
                 out.mReason = "cut off";
                 return true;
             case 2:
@@ -229,7 +257,10 @@ namespace RagdollCore
                 out.mStrafe = 0.0f;
                 out.mRun = false;
                 const float lead = state.mBackCut ? std::max(0.0f, opponent.mClosing) * self.mStrikeLead : 0.0f;
-                out.mAttack = (self.mNerve > 0.6f || state.mBackCut) && opponent.mDistance <= strike + 5.0f + lead;
+                const bool inRange = self.mThreatRank > 0.0f
+                    ? threatInReachFor(self, opponent, strike, 4.0f)
+                    : opponent.mDistance <= strike + 5.0f + lead;
+                out.mAttack = allowAttack && (self.mNerve > 0.6f || state.mBackCut) && inRange;
                 // The guard only while not cutting off (raised into its own
                 // attack it ended the cut: review 10-08).
                 out.mGuard = !out.mAttack;
@@ -248,10 +279,20 @@ namespace RagdollCore
         DuelTacticsOutput out;
         const float dt = std::max(0.0f, duration);
         state.mTimeInPhase += dt;
-        // Held just outside the longer of the two reaches; a strike needs the
-        // gap down to its own reach.
-        const float hold = std::max(self.mReach, opponent.mReach) + settings.mMargin;
-        const float strike = self.mReach;
+        state.mRecoverCooldown = std::max(0.0f, state.mRecoverCooldown - dt);
+        state.mBurstCooldown = std::max(0.0f, state.mBurstCooldown - dt);
+        state.mInterceptCooldown = std::max(0.0f, state.mInterceptCooldown - dt);
+        const bool burstResting = state.mBurstCooldown > 0.0f || self.mBurstCooldown > 0.0f || self.mBurstBlows >= 3;
+        // Held just outside the longer of the two reaches; unarmed brawlers
+        // tighten the hold margin so punches start in real boxing range
+        // instead of swinging at air from 75+ u away.
+        const float effectiveMargin = self.mReach <= 30.0f ? std::min(settings.mMargin, 12.0f) : settings.mMargin;
+        const float hold = std::max(self.mReach, opponent.mReach) + effectiveMargin;
+        // A prone/fallen target lies ~75 u lower than a standing torso, which
+        // shrinks horizontal reach; close tighter before swinging down.
+        const float strike = opponent.mDown
+            ? std::max(std::min(self.mReach, 35.0f), self.mReach * 0.78f)
+            : self.mReach;
         if (state.mPatience < 0.0f)
         {
             state.mPatience = mix(settings.mPatienceCalm, settings.mPatienceFierce, self.mAggression)
@@ -284,12 +325,16 @@ namespace RagdollCore
         // AI-02 item 3 (AI_STAMINA): the strong-willed tire later, the
         // enduring rest sooner.
         const bool stamina = settings.mStamina;
+        const bool recoverOnTired = settings.mTiredBelow > 0.0f;
         const float tiredBelow = stamina ? settings.mTiredBelow - 0.1f * self.mWillpower : settings.mTiredBelow;
         const float restedAbove
             = stamina ? settings.mRestedAbove + 0.1f * (1.0f - self.mEndurance) : settings.mRestedAbove;
-        const bool tired = self.mFatigue < tiredBelow
-            || (state.mPhase == DuelPhase::Recover && self.mFatigue < restedAbove);
+        const bool tiredRaw = recoverOnTired
+            && (self.mFatigue < tiredBelow
+                || (state.mPhase == DuelPhase::Recover && self.mFatigue < restedAbove));
+        const bool tired = tiredRaw && state.mRecoverCooldown <= 0.0f;
         const bool spareDowned = opponent.mDown && self.mAggression < settings.mStrikeDownedAggression;
+        const bool allowAttack = !burstResting;
         if ((tired || spareDowned) && state.mPhase != DuelPhase::Recover && !self.mAttacking
             && state.mPhase != DuelPhase::StepOut)
             enter(state, DuelPhase::Recover);
@@ -297,16 +342,16 @@ namespace RagdollCore
         const bool pressExhausted = stamina && opponent.mFatigue < 0.1f
             && self.mAggression >= settings.mStrikeDownedAggression;
         // Pressing a downed foe: close in and strike from wherever we are.
-        if (((opponent.mDown && !spareDowned) || pressExhausted) && !tired && !self.mAttacking
-            && (state.mPhase == DuelPhase::Measure || state.mPhase == DuelPhase::Recover))
+        if (((opponent.mDown && !spareDowned) || pressExhausted) && !tired && !burstResting
+            && !self.mAttacking && (state.mPhase == DuelPhase::Measure || state.mPhase == DuelPhase::Recover))
             enter(state, DuelPhase::StepIn);
 
         // A retreating opponent is chased, from anywhere but a strike in
-        // progress, a step-out or recovery (nor below fatigue 0.35, AI-02
-        // item 3).
+        // progress, a step-out or recovery (only gated on fatigue 0.35 when
+        // legacy tired-recover is active).
         if (state.mRetreatSeen >= settings.mRetreatTime && state.mPhase != DuelPhase::Chase
             && state.mPhase != DuelPhase::Recover && !self.mAttacking && settings.mRetreatSpeed > 0.0f
-            && !(stamina && self.mFatigue < 0.35f))
+            && !(recoverOnTired && stamina && self.mFatigue < 0.35f))
         {
             enter(state, DuelPhase::Chase);
             state.mStill = 0.0f;
@@ -327,8 +372,10 @@ namespace RagdollCore
             if (self.mSinceParryWon < state.mLastSinceParryWon && state.mLastSinceParryWon > 0.25f)
                 state.mRiposteRead = state.mRiposting = false;
             state.mLastSinceParryWon = self.mSinceParryWon;
-            const bool canRiposte = self.mSinceParryWon < settings.mRiposteWindow && !tired && !self.mAttacking
-                && self.mSinceDown >= settings.mGetUpRest && opponent.mDistance <= strike + 20.0f
+            const bool riposteInReach
+                = self.mThreatRank > 0.0f ? threatInReachFor(self, opponent, strike, 8.0f) : opponent.mDistance <= strike + 20.0f;
+            const bool canRiposte = self.mSinceParryWon < settings.mRiposteWindow && !tired && allowAttack
+                && !self.mAttacking && self.mSinceDown >= settings.mGetUpRest && riposteInReach
                 && (state.mPhase == DuelPhase::Measure || state.mPhase == DuelPhase::StepOut
                     || (state.mPhase == DuelPhase::StepIn && !state.mStruck));
             if (!canRiposte)
@@ -336,7 +383,8 @@ namespace RagdollCore
             else if (!state.mRiposteRead)
             {
                 state.mRiposteRead = true;
-                const float chance = mix(settings.mRiposteChance0, settings.mRiposteChance100, self.mAttackSkill);
+                const float baseChance = mix(settings.mRiposteChance0, settings.mRiposteChance100, self.mAttackSkill);
+                const float chance = threatRiposteChance(self.mThreatRank, baseChance, self.mThreatApex);
                 state.mRiposting = random01(state.mSeed) < chance;
                 out.mRiposteRead = state.mRiposting ? "yes" : "no";
                 out.mRiposteChance = chance;
@@ -355,7 +403,7 @@ namespace RagdollCore
         bool staggerCutNow = false;
         {
             const auto& press = settings.mPress;
-            if (press.mStaggerCut0 > 0.0f || press.mStaggerCut100 > 0.0f)
+            if (self.mWeakFactor < 0.5f && (press.mStaggerCut0 > 0.0f || press.mStaggerCut100 > 0.0f))
             {
                 if (!self.mStaggered)
                 {
@@ -375,9 +423,12 @@ namespace RagdollCore
                     // Its attack started: this stagger's cut is spent.
                     if (self.mAttacking && state.mStaggerSeen >= press.mStaggerDelay)
                         state.mStaggerCutting = false;
-                    if (state.mStaggerCutting && !self.mAttacking && !tired && state.mPhase != DuelPhase::Recover
-                        && self.mSinceDown >= settings.mGetUpRest && state.mStaggerSeen >= press.mStaggerDelay
-                        && opponent.mDistance <= strike + 20.0f)
+                    const bool staggerInReach = self.mThreatRank > 0.0f
+                        ? threatInReachFor(self, opponent, strike, 6.0f)
+                        : opponent.mDistance <= strike + 20.0f;
+                    if (state.mStaggerCutting && !self.mAttacking && !tired && allowAttack
+                        && state.mPhase != DuelPhase::Recover && self.mSinceDown >= settings.mGetUpRest
+                        && state.mStaggerSeen >= press.mStaggerDelay && staggerInReach)
                     {
                         if (state.mPhase != DuelPhase::StepIn)
                             enter(state, DuelPhase::StepIn);
@@ -387,21 +438,38 @@ namespace RagdollCore
             }
         }
 
+        // High-rank fighter intercepting a very fast-approaching foe (> 400 u/s):
+        // plant feet and start the cut early based on closing speed instead of
+        // waiting for Measure/patience or stepping straight into a high-speed ram.
+        // Limited to at most once every 2.0 s per fighter so ordinary fights are untouched.
+        bool fastInterceptNow = false;
+        if (self.mThreatRank >= 0.4f && opponent.mClosing > 400.0f && state.mInterceptCooldown <= 0.0f
+            && !self.mAttacking && !tired && allowAttack && !self.mGuardBroken
+            && state.mPhase != DuelPhase::Recover && self.mSinceDown >= settings.mGetUpRest
+            && threatInReachFor(self, opponent, strike, 14.0f))
+        {
+            if (state.mPhase != DuelPhase::StepIn)
+                enter(state, DuelPhase::StepIn);
+            fastInterceptNow = true;
+        }
+
         switch (state.mPhase)
         {
             case DuelPhase::Chase:
             {
+                const bool chaseInReach = self.mThreatRank > 0.0f
+                    ? threatInReachFor(self, opponent, strike, 4.0f)
+                    : opponent.mDistance <= strike + settings.mLunge;
                 out.mForward = 1.0f;
-                out.mRun = opponent.mDistance > strike + settings.mLunge;
-                out.mAttack = opponent.mDistance <= strike + settings.mLunge;
+                out.mRun = !chaseInReach;
+                out.mAttack = chaseInReach && allowAttack;
                 out.mReason = out.mAttack ? "lunge" : "chase";
                 if (self.mAttacking)
                     state.mStruck = true;
                 // In reach without an attack starting: the chase is over. (The
                 // gap stops opening whenever the chaser gains, so the rate
                 // alone cannot tell a stopped opponent from a caught one.)
-                state.mStill = opponent.mDistance <= strike + settings.mLunge && !self.mAttacking
-                    ? state.mStill + dt : 0.0f;
+                state.mStill = chaseInReach && !self.mAttacking ? state.mStill + dt : 0.0f;
                 if (state.mStruck && !self.mAttacking)
                 {
                     enter(state, DuelPhase::StepOut);
@@ -419,7 +487,7 @@ namespace RagdollCore
                 break;
             }
             case DuelPhase::Approach:
-                if (settings.mThreat && chargeResponse(state, self, opponent, strike, out))
+                if (settings.mThreat && chargeResponse(state, self, opponent, strike, allowAttack, out))
                 {
                     chargeMove = true;
                     if (out.mAttack)
@@ -446,7 +514,7 @@ namespace RagdollCore
                 // composed back-off below while on).
                 if (settings.mThreat)
                 {
-                    if (chargeResponse(state, self, opponent, strike, out))
+                    if (chargeResponse(state, self, opponent, strike, allowAttack, out))
                     {
                         chargeMove = true;
                         if (out.mAttack)
@@ -488,7 +556,9 @@ namespace RagdollCore
                 // Its blade is coming and we are inside its reach: give ground,
                 // if this swing was read in time (once per swing, by skill).
                 // Every fighter always backing away made every blow whiff.
-                if (readSwing(state, self, opponent, settings, out, duration))
+                // When backed against a cliff/platform edge (mCornered), stand ground
+                // and fight back instead of stalling forever on refused dodges.
+                if (!self.mCornered && readSwing(state, self, opponent, settings, out, duration))
                     break;
                 const bool recovering = !opponent.mSwinging && opponent.mSinceSwing < settings.mOpeningWindow;
                 // An exhausted opponent is an opening too (AI-02 item 3).
@@ -503,14 +573,15 @@ namespace RagdollCore
                     break;
                 }
                 state.mPatience -= dt;
-                if (state.mOpeningSeen >= mix(settings.mReactionSlow, settings.mReactionFast, self.mSkill))
+                if (allowAttack && state.mOpeningSeen >= mix(settings.mReactionSlow, settings.mReactionFast, self.mSkill))
                 {
                     enter(state, DuelPhase::StepIn);
                     out.mReason = "opening";
                 }
-                // Below fatigue 0.45 no patience strikes: openings, cut offs
-                // and ripostes only (AI-02 item 3).
-                else if (state.mPatience <= 0.0f && !(stamina && self.mFatigue < 0.45f))
+                // Below mNoPatienceBelowFatigue (0.45 in legacy AI_STAMINA; 0 in live play)
+                // no patience strikes: openings, cut offs and ripostes only (AI-02 item 3).
+                else if (allowAttack && state.mPatience <= 0.0f
+                    && !(stamina && self.mFatigue < settings.mNoPatienceBelowFatigue))
                 {
                     enter(state, DuelPhase::StepIn);
                     out.mReason = "patience";
@@ -520,14 +591,16 @@ namespace RagdollCore
             case DuelPhase::StepIn:
                 // A charge read before its own attack has started is answered
                 // (AI-02 item 2), a cut off striking from here.
-                if (settings.mThreat && !state.mStruck && chargeResponse(state, self, opponent, strike, out))
+                if (settings.mThreat && !state.mStruck && chargeResponse(state, self, opponent, strike, allowAttack, out))
                 {
                     chargeMove = true;
                     break;
                 }
                 // A swing coming before this fighter's own attack has started
-                // is dodged rather than walked into.
-                if (!state.mStruck && !self.mAttacking && readSwing(state, self, opponent, settings, out, duration))
+                // is dodged rather than walked into (high-rank fighters or fighters
+                // backed against a drop hold their step-in and parry or trade).
+                if (!state.mStruck && !self.mAttacking && self.mThreatRank < 0.4f && !self.mCornered
+                    && readSwing(state, self, opponent, settings, out, duration))
                     break;
                 // Pressing in through the swing so the blade reaches.
                 out.mForward = opponent.mDistance > strike - 5.0f ? 1.0f : 0.4f;
@@ -543,12 +616,28 @@ namespace RagdollCore
                     state.mAimQuiet = self.mAttacking ? 0.0f : state.mAimQuiet + dt;
                     if (self.mAttacking || state.mStruck)
                     {
-                        const float near = strike - settings.mAimDepth;
+                        const float near = opponent.mDown ? std::min(strike - settings.mAimDepth, 18.0f)
+                                                          : (strike - settings.mAimDepth);
                         const float held = opponent.mDistance > near
                             ? 0.6f
-                            : (opponent.mDistance < near - 15.0f ? -0.4f : 0.0f);
+                            : (!opponent.mDown && opponent.mDistance < near - 15.0f ? -0.4f : 0.0f);
                         out.mForward = mix(out.mForward, held, settings.mAimHoldShare);
                     }
+                }
+                if (self.mThreatRank > 0.0f)
+                {
+                    out.mAttack = !state.mStruck && threatInReachFor(self, opponent, strike, 0.0f);
+                    if (!out.mAttack && !self.mAttacking && !state.mStruck)
+                    {
+                        out.mForward = 1.0f;
+                        if (opponent.mDistance > strike * 0.85f
+                            && (opponent.mClosing < -20.0f || opponent.mDistance > strike + 10.0f))
+                            out.mRun = true;
+                    }
+                    else if ((self.mAttacking || state.mStruck)
+                        && (opponent.mDistance > strike * 0.45f
+                            || (opponent.mClosing < -25.0f && opponent.mDistance > 8.0f)))
+                        out.mForward = std::max(out.mForward, 1.0f);
                 }
                 out.mReason = out.mAttack ? "strike" : "closing";
                 // K2_AI_BACK_CUT: a cut at a charger keeps walking back.
@@ -564,21 +653,45 @@ namespace RagdollCore
                     || (!self.mAttacking && !state.mStruck && state.mTimeInPhase > settings.mStrikeTimeout))
                 {
                     // K2_AI_PRESS: its attack over, the foe still in reach,
-                    // it attacks again instead of stepping out.
+                    // it attacks again instead of stepping out. Live fighters
+                    // keep pressing down to 12% fatigue; truly winded (< 12%)
+                    // enemies drop combos and throw telegraphed single swings.
                     const auto& press = settings.mPress;
-                    if (state.mStruck && state.mPressCount + 1 < press.mAttacks && self.mFatigue >= 0.4f && !tired
-                        && !self.mGuardBroken && opponent.mDistance <= strike + 30.0f
-                        && random01(state.mSeed) < mix(press.mChance0, press.mChance100, self.mAttackSkill))
+                    const float pressMinFatigue = recoverOnTired ? 0.4f : 0.12f;
+                    const bool pressNear = self.mThreatRank > 0.0f
+                        ? opponent.mDistance <= strike + 45.0f
+                        : opponent.mDistance <= strike + 30.0f;
+                    // Cap quick-run chains at 3 blows at every level (counting both
+                    // tactics presses and wheel combos), then enforce a >= 0.8 s gap.
+                    const float weak = std::clamp(self.mWeakFactor, 0.0f, 1.0f);
+                    const float apex = std::clamp(self.mThreatApex, 0.0f, 1.0f);
+                    const int pressAttacks = self.mThreatRank > 0.0f
+                        ? std::min(3, 2 + (self.mThreatRank >= 0.6f || apex >= 0.5f ? 1 : 0))
+                        : std::min(3, press.mAttacks);
+                    const float pressChance = mix(press.mChance0, press.mChance100, self.mAttackSkill);
+                    const float effectivePressChance = weak >= 0.5f ? 0.0f
+                        : self.mThreatRank > 0.0f
+                            ? std::clamp((0.25f + 0.42f * self.mThreatRank + 0.25f * apex) * (1.0f - weak), 0.0f, 0.92f)
+                            : std::clamp(pressChance * (1.0f - weak), 0.0f, 0.95f);
+                    const int blowsSoFar = std::max(state.mPressCount + 1, self.mBurstBlows);
+                    if (state.mStruck && allowAttack && blowsSoFar < pressAttacks && self.mFatigue >= pressMinFatigue
+                        && !tired && !self.mGuardBroken && pressNear && effectivePressChance > 0.0f
+                        && random01(state.mSeed) < effectivePressChance)
                     {
                         ++state.mPressCount;
                         state.mStruck = false;
                         state.mTimeInPhase = 0.0f;
                         state.mAimQuiet = 0.0f;
-                        out.mAttack = true;
-                        out.mAttackNow = true;
-                        out.mReason = "press";
+                        const bool canStrikeNow = self.mThreatRank <= 0.0f || threatInReachFor(self, opponent, strike, 4.0f);
+                        out.mAttack = canStrikeNow;
+                        out.mAttackNow = canStrikeNow;
+                        if (!canStrikeNow)
+                            out.mForward = 1.0f;
+                        out.mReason = canStrikeNow ? "press" : "press close";
                         break;
                     }
+                    if (state.mStruck && blowsSoFar >= 3)
+                        state.mBurstCooldown = std::max(state.mBurstCooldown, 0.8f);
                     out.mReason = state.mStruck ? "struck" : "gave up";
                     enter(state, DuelPhase::StepOut);
                     out.mAttack = false;
@@ -592,8 +705,8 @@ namespace RagdollCore
                 // K2_AI_BACK_CUT: the foe running after it is struck as it
                 // comes into reach, still walking back (read once a step-out).
                 const auto& press = settings.mPress;
-                if ((press.mBackCut0 > 0.0f || press.mBackCut100 > 0.0f) && !self.mAttacking && !tired
-                    && opponent.mClosing > settings.mChargeSpeed)
+                if (allowAttack && self.mWeakFactor < 0.5f && (press.mBackCut0 > 0.0f || press.mBackCut100 > 0.0f)
+                    && !self.mAttacking && !tired && opponent.mClosing > settings.mChargeSpeed)
                 {
                     if (!state.mBackCutRead)
                     {
@@ -601,8 +714,10 @@ namespace RagdollCore
                         state.mBackCutOut
                             = random01(state.mSeed) < mix(press.mBackCut0, press.mBackCut100, self.mAttackSkill);
                     }
-                    if (state.mBackCutOut
-                        && opponent.mDistance <= strike + 5.0f + opponent.mClosing * self.mStrikeLead)
+                    const bool backCutInReach = self.mThreatRank > 0.0f
+                        ? threatInReachFor(self, opponent, strike, 4.0f)
+                        : opponent.mDistance <= strike + 5.0f + opponent.mClosing * self.mStrikeLead;
+                    if (state.mBackCutOut && backCutInReach)
                     {
                         enter(state, DuelPhase::StepIn);
                         state.mBackCutting = true;
@@ -613,25 +728,45 @@ namespace RagdollCore
                         break;
                     }
                 }
-                const float stepOut = press.mStepOut > 0.0f ? press.mStepOut : settings.mStepOut;
-                if ((state.mTimeInPhase >= stepOut && opponent.mDistance >= hold - 10.0f)
+                const float weak = std::clamp(self.mWeakFactor, 0.0f, 1.0f);
+                const float apex = std::clamp(self.mThreatApex, 0.0f, 1.0f);
+                const float stepOut = (press.mStepOut > 0.0f ? press.mStepOut : settings.mStepOut)
+                    * (1.0f - 0.25f * self.mThreatRank) * (1.0f - 0.45f * apex) * (1.0f + 1.15f * weak);
+                // K2_THREAT: a foe who backs away makes the room by itself;
+                // stepping out from it too left seconds without an attack.
+                const float minStepOut = 0.32f - 0.20f * apex;
+                const bool foeLeaves = self.mThreatRank >= 0.3f && state.mTimeInPhase >= minStepOut
+                    && (opponent.mClosing < -30.0f || opponent.mDistance >= hold);
+                if (foeLeaves || (state.mTimeInPhase >= stepOut && (opponent.mDistance >= hold - 10.0f || self.mCornered))
                     || state.mTimeInPhase >= 2.0f * stepOut)
                     enter(state, DuelPhase::Measure);
                 break;
             }
             case DuelPhase::Recover:
-                // AI_STAMINA (AI-02 item 3) holds farther while recovering.
+            {
+                // AI_STAMINA (AI-02 item 3) holds farther while recovering, but
+                // never freezes a fighter permanently when stamina stays pinned near 0.
                 out.mForward = hover(opponent.mDistance, hold + (stamina ? 80.0f : 50.0f), 0.7f);
                 out.mReason = opponent.mDown ? "opponent down" : "catching breath";
-                if (!tired && !spareDowned)
+                const bool recoverTimedOut = settings.mMaxRecoverTime > 0.0f && !spareDowned
+                    && (state.mTimeInPhase >= settings.mMaxRecoverTime
+                        || (state.mTimeInPhase >= 0.55f && opponent.mDistance <= strike + 25.0f));
+                if (recoverTimedOut)
+                {
+                    state.mRecoverCooldown = settings.mRecoverCooldownTime;
+                    enter(state, opponent.mDistance <= strike + 25.0f ? DuelPhase::StepIn : DuelPhase::Measure);
+                }
+                else if (!tired && !spareDowned)
                     enter(state, DuelPhase::Measure);
                 break;
+            }
         }
         // The riposte strikes now, stepping in (AI-02 item 5).
         if (riposteNow)
         {
             out.mAttack = true;
-            out.mForward = 0.5f;
+            out.mAttackNow = self.mThreatRank > 0.0f;
+            out.mForward = self.mThreatRank > 0.0f ? 0.85f : 0.5f;
             out.mStrafe = 0.0f;
             out.mRun = false;
             out.mGuard = false;
@@ -649,6 +784,19 @@ namespace RagdollCore
             out.mRun = false;
             out.mGuard = false;
             out.mReason = "stagger cut";
+            chargeMove = false;
+        }
+        // High-rank intercept against a very fast-approaching foe (> 400 u/s).
+        if (fastInterceptNow && !riposteNow && !staggerCutNow)
+        {
+            state.mInterceptCooldown = 2.0f;
+            out.mAttack = true;
+            out.mAttackNow = true;
+            out.mForward = 0.0f;
+            out.mStrafe = 0.0f;
+            out.mRun = false;
+            out.mGuard = false;
+            out.mReason = "intercept";
             chargeMove = false;
         }
         // Footwork: circle while measuring, leave sideways, never stay pressed
@@ -673,7 +821,7 @@ namespace RagdollCore
             if (opponent.mDistance < settings.mLockGap && !self.mAttacking && state.mPhase != DuelPhase::StepIn
                 && state.mPhase != DuelPhase::Chase)
             {
-                out.mForward = -1.0f;
+                out.mForward = self.mCornered ? 0.0f : -1.0f;
                 out.mStrafe = state.mCircleSide;
                 out.mReason = "unlock";
             }
@@ -700,7 +848,10 @@ namespace RagdollCore
             const bool pressing = state.mPhase == DuelPhase::StepIn || state.mPhase == DuelPhase::Chase;
             const float mark = pressing ? sweet : hold;
             const float remaining = opponent.mDistance - mark;
-            const float speed = std::max(0.0f, self.mOwnClosing);
+            const float rawClosing = self.mThreatRank > 0.0f
+                ? (self.mOwnClosing + std::min(0.0f, opponent.mClosing))
+                : self.mOwnClosing;
+            const float speed = std::max(0.0f, rawClosing);
             if (out.mForward > 0.0f && speed > 0.0f && (holdStrike || !self.mAttacking))
             {
                 const float stopping = speed * speed / (2.0f * settings.mArriveDecel);
@@ -716,13 +867,51 @@ namespace RagdollCore
             if (holdStrike && opponent.mDistance < 0.5f * strike && out.mForward > 0.0f)
                 out.mForward = 0.0f;
         }
+        // Post-flurry breather (>= 0.8 s after 3 blows in one quick run).
+        if (burstResting && !self.mAttacking)
+        {
+            out.mAttack = false;
+            out.mAttackNow = false;
+            out.mRiposte = false;
+            out.mFightThrough = false;
+            if (state.mPhase == DuelPhase::StepIn)
+            {
+                enter(state, DuelPhase::StepOut);
+                out.mForward = -1.0f;
+                out.mReason = "burst pause";
+            }
+        }
         // Just back up: steady first - no attack, no pressing in, no running.
-        if (self.mSinceDown < settings.mGetUpRest && !self.mAttacking)
+        // K2_GETUP_REACT: a decided strike-back when attacked is the sole exception.
+        if (self.mGetUpStrike && !self.mAttacking)
+        {
+            if (state.mPhase != DuelPhase::StepIn)
+                enter(state, DuelPhase::StepIn);
+            out.mAttack = true;
+            out.mAttackNow = true;
+            out.mFightThrough = true;
+            out.mRiposte = false;
+            out.mForward = 0.0f;
+            out.mStrafe = 0.0f;
+            out.mRun = false;
+            out.mGuard = false;
+            out.mReason = "getup strike";
+        }
+        else if (self.mSinceDown < settings.mGetUpRest && !self.mAttacking)
         {
             out.mAttack = false;
             out.mRun = false;
             out.mForward = std::min(out.mForward, 0.0f);
             out.mReason = "steadying";
+        }
+        // K2_THREAT: steady balance steps before starting a fresh swing.
+        else if (!self.mAttacking && threatHoldsAttackForBalance(self.mThreatRank, self.mOffBalance, out.mFightThrough))
+        {
+            out.mAttack = false;
+            out.mAttackNow = false;
+            out.mRiposte = false;
+            out.mRun = false;
+            out.mReason = "balancing";
         }
         out.mPhase = state.mPhase;
         return out;
@@ -730,9 +919,8 @@ namespace RagdollCore
 
     float duelBearingsPace()
     {
-        std::array<float, 1> pace{ 0.0f };
-        tuningList("OPENMW_RAGDOLL_K2_AI_BEARINGS", pace);
-        return std::isfinite(pace[0]) ? std::clamp(pace[0], 0.0f, 1.0f) : 0.0f;
+        // K2_AI_BEARINGS, settled (was a switch, "0.35").
+        return 0.35f;
     }
 
     void limitToBearings(DuelTacticsOutput& out, bool gettingBearings, float pace)
@@ -743,6 +931,23 @@ namespace RagdollCore
         out.mDodgeBurst = false;
         out.mForward = std::clamp(out.mForward, -pace, pace);
         out.mStrafe = std::clamp(out.mStrafe, -pace, pace);
+    }
+
+    bool staggerHoldOn()
+    {
+        static const auto on_tuned
+            = tuned<bool>([] { return parseStaggerHold(tuningText("OPENMW_RAGDOLL_RXN2_HOLD_CAPSULE")).mOn; });
+        return on_tuned.get();
+    }
+
+    void holdForStaggerPlan(DuelTacticsOutput& out, bool planActive, bool enabled)
+    {
+        if (!enabled || !planActive)
+            return;
+        out.mForward = 0.0f;
+        out.mStrafe = 0.0f;
+        out.mRun = false;
+        out.mDodgeBurst = false;
     }
 
     DuelPressSettings duelPressSettings()
@@ -771,5 +976,177 @@ namespace RagdollCore
         settings.mStaggerCut100 = std::min(stagger[1], 1.0f);
         settings.mStaggerDelay = stagger[2];
         return settings;
+    }
+
+    StrikeOpenerSettings strikeOpenerSettings()
+    {
+        StrikeOpenerSettings settings;
+        if (const char* text = tuningText("OPENMW_RAGDOLL_STRIKE_OPENER"))
+        {
+            const float gap = static_cast<float>(std::atof(text));
+            settings.mExchangeGap = std::isfinite(gap) ? std::clamp(gap, 0.0f, 30.0f) : 0.0f;
+        }
+        if (const char* text = tuningText("OPENMW_RAGDOLL_STRIKE_OPENER_WINDUP"))
+        {
+            const float windUp = static_cast<float>(std::atof(text));
+            if (std::isfinite(windUp))
+                settings.mOpenerWindUp = std::clamp(windUp, 0.0f, 1.0f);
+        }
+        if (const char* text = tuningText("OPENMW_RAGDOLL_STRIKE_OPENER_WIND"))
+        {
+            const float wind = static_cast<float>(std::atof(text));
+            settings.mOpenerMinWind = std::isfinite(wind) ? std::clamp(wind, 0.0f, 1.5f) : 0.0f;
+        }
+        return settings;
+    }
+
+    std::string_view strikeRoleName(StrikeRole role) noexcept
+    {
+        switch (role)
+        {
+            case StrikeRole::Opener:
+                return "opener";
+            case StrikeRole::FollowUp:
+                return "follow";
+            case StrikeRole::Free:
+                break;
+        }
+        return "free";
+    }
+
+    void advanceStrikeExchange(StrikeExchangeState& state, float dt) noexcept
+    {
+        if (state.mSinceStrike >= 0.0f && std::isfinite(dt) && dt > 0.0f)
+            state.mSinceStrike = std::min(state.mSinceStrike + dt, 1.0e6f);
+    }
+
+    StrikeRole beginStrike(StrikeExchangeState& state, bool reply, const StrikeOpenerSettings& settings) noexcept
+    {
+        const bool fresh = state.mSinceStrike < 0.0f || state.mSinceStrike >= settings.mExchangeGap;
+        state.mSinceStrike = 0.0f;
+        if (!(settings.mExchangeGap > 0.0f))
+        {
+            state.mInExchange = 0;
+            return StrikeRole::Free;
+        }
+        if (fresh && !reply)
+        {
+            state.mInExchange = 1;
+            return StrikeRole::Opener;
+        }
+        ++state.mInExchange;
+        return StrikeRole::FollowUp;
+    }
+
+    std::string_view weightedAttack(const AttackWeights& weights, float roll) noexcept
+    {
+        const int slash = std::max(0, weights.mSlash);
+        const int chop = std::max(0, weights.mChop);
+        const int thrust = std::max(0, weights.mThrust);
+        const int total = slash + chop + thrust;
+        if (total <= 0)
+            return "thrust";
+        const float at = std::clamp(std::isfinite(roll) ? roll : 0.0f, 0.0f, 1.0f) * static_cast<float>(total);
+        if (slash > 0 && at <= static_cast<float>(slash))
+            return "slash";
+        if (thrust > 0 && at <= static_cast<float>(slash + thrust))
+            return "thrust";
+        if (chop > 0)
+            return "chop";
+        return thrust > 0 ? "thrust" : "slash";
+    }
+
+    std::uint32_t fighterKey(std::string_view fighter, std::string_view weapon) noexcept
+    {
+        std::uint32_t hash = 2166136261u;
+        const auto mixIn = [&](std::string_view text) {
+            for (const char c : text)
+            {
+                // Record ids are case-insensitive in the game's data.
+                const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+                hash = (hash ^ static_cast<unsigned char>(lower)) * 16777619u;
+            }
+        };
+        mixIn(fighter);
+        hash = (hash ^ 0xFFu) * 16777619u;
+        mixIn(weapon);
+        return hash;
+    }
+
+    std::string_view openerAttack(const AttackWeights& weights, std::uint32_t key) noexcept
+    {
+        // A finalizer spreads neighbouring keys over the whole roll.
+        std::uint32_t h = key;
+        h ^= h >> 16;
+        h *= 0x7FEB352Du;
+        h ^= h >> 15;
+        h *= 0x846CA68Bu;
+        h ^= h >> 16;
+        return weightedAttack(weights, static_cast<float>(h >> 8) * (1.0f / 16777216.0f));
+    }
+
+    std::optional<AllyArcSettings> allyArcSettings()
+    {
+        AllyArcSettings settings;
+        const char* text = tuningText("OPENMW_RAGDOLL_STRIKE_ALLY_ARC");
+        if (text && std::atof(text) <= 0.0f)
+            return std::nullopt;
+        std::array<float, 3> values{ settings.mReachScale, 100.0f, settings.mMaxWait };
+        tuningList("OPENMW_RAGDOLL_STRIKE_ALLY_ARC", values);
+        settings.mReachScale = std::isfinite(values[0]) ? std::clamp(values[0], 0.1f, 4.0f) : 1.3f;
+        settings.mArc = std::isfinite(values[1]) ? std::clamp(values[1], 0.0f, 180.0f) * (3.14159265f / 180.0f) : 1.75f;
+        settings.mMaxWait = std::isfinite(values[2]) ? std::clamp(values[2], 0.0f, 3.0f) : 0.6f;
+        return settings;
+    }
+
+    void considerAllyInArc(AllyInArc& nearest, float right, float forward, float targetDistance, float range,
+        const AllyArcSettings& settings, bool attacking) noexcept
+    {
+        const float distance = std::hypot(right, forward);
+        if (!std::isfinite(distance) || distance < 1.0f)
+            return;
+        const float reach = settings.mReachScale * std::max(range, 1.0f);
+        const float azimuth = std::atan2(right, forward);
+        if (std::abs(azimuth) > settings.mArc)
+            return;
+        // Its body in this swing's way (someone past the target is not) ...
+        const bool body = distance <= reach && forward <= targetDistance + 10.0f;
+        // ... or its own strike at the same target, where the blades meet.
+        const bool blade = attacking && std::hypot(right, forward - targetDistance) <= reach;
+        if (!body && !blade)
+            return;
+        if (!nearest.mFound || distance < nearest.mDistance)
+        {
+            nearest.mFound = true;
+            nearest.mAzimuth = azimuth;
+            nearest.mDistance = distance;
+        }
+    }
+
+    std::string_view allyArcActionName(AllyArcAction action) noexcept
+    {
+        switch (action)
+        {
+            case AllyArcAction::Wait:
+                return "wait";
+            case AllyArcAction::LineAway:
+                return "line-away";
+            case AllyArcAction::Clear:
+                break;
+        }
+        return "clear";
+    }
+
+    AllyArcAction allyArcAction(const AllyInArc& ally, float waited, const AllyArcSettings& settings) noexcept
+    {
+        if (!ally.mFound)
+            return AllyArcAction::Clear;
+        return waited < settings.mMaxWait ? AllyArcAction::Wait : AllyArcAction::LineAway;
+    }
+
+    float lineAwayFrom(float azimuth) noexcept
+    {
+        constexpr float quarter = 3.14159265f * 0.25f;
+        return azimuth > 0.0f ? quarter : 3.0f * quarter;
     }
 }

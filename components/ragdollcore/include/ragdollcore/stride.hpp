@@ -200,6 +200,18 @@ namespace RagdollCore
         std::array<float, 4> mLead{ 0.0f, 0.1f, 0.35f, 6.0f };
         // "margin, cruise, speed" (margin 0 = the weight cap only).
         std::array<float, 3> mGrip{ 0.0f, 0.25f, 150.0f };
+        // The speed cap's band (R3 Movement, 11-25): a lead not already on
+        // starts only under (1 - band) of the cap; one on holds up to the cap.
+        // Guards walk at 150-200 u/s and crossed the 150 cap step by step
+        // (18:30 fight: 132 lead episodes in 2 minutes, median 55 ms).
+        // OPENMW_RAGDOLL_LEGS_LEAD_BAND (0 = one line, as before).
+        float mCapBand = 0.1f;
+        // The gate's vertical line (the capsule's vertical speed, 25 u/s) with
+        // a band too (R3 Movement, 11-25): a lead already on closes only past
+        // (1 + band) of it, so a walk's capsule bob over the line does not
+        // drop the lead for a step. OPENMW_RAGDOLL_LEGS_LEAD_VERTICAL_BAND
+        // (0 = one line, as before).
+        float mVerticalBand = 0.6f;
         // K2_STRIDE_GRIP: the planted feet's grip only.
         bool mPlantedGrip = false;
         // The dodge's own seconds (DODGE's fifth value).
@@ -231,6 +243,27 @@ namespace RagdollCore
         std::vector<StrideLeadContact> mContacts; // the feet's ground contacts this step
         float mTotalMass = 0.0f;
         bool mTelemetry = false; // the masses were read
+        // Balance V3 stage 6 (root-causes part 2 section 6, 1:43.7: the lead
+        // flipped six times in 0.13 s as a lunge began): the legs always carry
+        // the body while the gate is open - no cruise, speed-cap or
+        // under-15 u/s test; asked nothing, the push brakes the body over its
+        // feet.
+        bool mAlways = false;
+        // With mAlways: the lead stays on but pushes nothing this step (a
+        // reaction runs: the push toward the request would fight the blow).
+        bool mPushHeld = false;
+        // Full physical locomotion prototype: athletic leg propulsion with
+        // minimum stance load floor so brief contact dips do not zero push-off.
+        bool mFullPhysical = false;
+        // With mFullPhysical: the push eases off while the body already
+        // leads its planted feet along it (StanceForceSettings::mLeadTaper*:
+        // whole to 12 u, a fifth from 30 u) until a foot lands under it.
+        bool mLeadTaper = false;
+        // Those numbers: start (u), end (u), floor (share). OPENMW_RAGDOLL_PUSH_TAPER.
+        std::array<float, 3> mLeadTaperShape{ 12.0f, 30.0f, 0.2f };
+        // With mFullPhysical: the push's friction share and damping in place of the mode's floors
+        // (1.45, 20); 0 = the floors. OPENMW_RAGDOLL_NPC_LEG_DRIVE.
+        std::array<float, 2> mDriveOverride{ 0.0f, 0.0f };
     };
 
     struct StrideLeadState
@@ -250,6 +283,46 @@ namespace RagdollCore
         // planted feet.
         std::optional<StanceForceOutput> mForce;
     };
+
+    // The gate's vertical test: closed past `limit` u/s, or past (1 + band)
+    // of it for a lead already on.
+    bool strideLeadVerticalClosed(float verticalSpeed, bool leading, float limit, float band);
+
+    // Guard-movement fix, cause 3 (11-25 video review, play_1125_2326.log:
+    // 132 guard LEGS_LEAD "on" spells, mean 0.13 s, 70 under 0.1 s - the 0.1 s
+    // debounce means most never engaged - so in fights the capsule led and the
+    // root spring dragged the body: the glide). The gate closed on any touch
+    // (root strength < 0.98), a request over 150 u/s, a capsule vertical
+    // speed over 25 u/s and "uneven" ground (slope over 8-10 deg or that
+    // vertical speed, held 0.5 s). For fighting NPCs only:
+    // OPENMW_RAGDOLL_LEGS_LEAD_COMBAT = "on, strength floor, speed cap,
+    // vertical u/s, slope deg" (unset or 0 = as before).
+    struct LegsLeadCombatSettings
+    {
+        bool mOn = false;
+        float mStrengthFloor = 0.98f; // the gate closes under this root strength
+        float mSpeedCap = 0.0f; // LEGS_LEAD_GRIP's speed cap at least this (0 = as set)
+        float mVertical = 25.0f; // the gate's and the uneven test's vertical line (u/s)
+        float mSlope = 10.0f; // the gate's slope line; the uneven test's at least this (deg)
+        // The gate opens in Bracing too, not only Standing (bodyLeadsNow
+        // already takes both). Test phase 11-26: with the first four fields on,
+        // a fighting guard's lead was shut 58-80% of its moving time because
+        // the controller read Bracing, and 18-37% by slope (Seyda Neen grass).
+        bool mBracing = false;
+        // The gate stays shut this long after a stagger plan ends (s; 0 = as
+        // the plan ends). Test phase 11-26, reaction bench: with the plan's
+        // capsule hold (RXN2_HOLD_CAPSULE) the lead opened at once after a
+        // plan and took the root's horizontal hold from a body just hit at
+        // the bench's top strength - standing falls 1-2 -> 5 of 40 cells; off
+        // with either switch alone.
+        float mAfterPlan = 0.0f;
+        // In combat the slope line is read on the gentler standing foot, not
+        // the steeper (one foot on a kerb shut the lead: slope 48-86% of a
+        // fighting guard's moving time on Seyda Neen's ground).
+    };
+    LegsLeadCombatSettings parseLegsLeadCombat(const char* text);
+    // The lead settings for a fighting NPC: the speed cap raised.
+    StrideLeadSettings combatStrideLead(StrideLeadSettings settings, const LegsLeadCombatSettings& combat);
 
     StrideLeadResult stepStrideLead(
         const StrideLeadInput& input, const StrideLeadSettings& settings, StrideLeadState& state);
@@ -272,19 +345,54 @@ namespace RagdollCore
         // Footfall's output this step: a swing began, the leg motors' foot
         // goal and its velocity.
         bool mSwingStarted = false;
+        bool mTargetHeld = false;
         std::optional<JPH::RVec3> mGoal;
         JPH::Vec3 mGoalVelocity = JPH::Vec3::sZero();
+        // Analytical hip-relative swing goal and world velocity for high-speed
+        // running (blended with the world-space quintic ease by mHighSpeedRelativeBlend).
+        std::optional<JPH::RVec3> mHighSpeedGoal;
+        JPH::Vec3 mHighSpeedGoalVelocity = JPH::Vec3::sZero();
+        // Curved/cleared world swing goal and velocity during high-speed turns/cuts.
+        std::optional<JPH::RVec3> mTurnGoal;
+        JPH::Vec3 mTurnGoalVelocity = JPH::Vec3::sZero();
+        // Horizontal swing arrival phase exported by FootfallOutput::mSwingPawFinish
+        // so leg IK and the swing spring share one exact paw-back window.
+        float mPawFinish = 1.0f;
     };
 
     struct StrideSpringInput
     {
+        // Optional override for ablation tests (unset = use runSwingSpring).
+        std::optional<SwingSpringSettings> mSpringOverride;
         std::array<StrideSpringFoot, 2> mFeet;
         float mFrequency = 7.0f; // the catch capability's swing spring, Hz
         // A scoped recovery episode runs, with this step's length.
         bool mScoped = false;
         float mScopedDt = 0.0f;
         std::optional<float> mPelvisMass;
+        // Footfall's high-speed hip-relative target blend (0..1): once
+        // Footfall shifts foot.mTarget away from the future world touchdown
+        // into hip-relative space, world-space mLiftOff -> mLanding easing
+        // lags behind the moving pelvis and pins the swinging leg backward.
+        float mHighSpeedRelativeBlend = 0.0f;
+        // Grounded fast-sprint blend (K2_FAST_SPRINT): uses Footfall's analytical
+        // sprinter paw-back goal while keeping external pelvis reaction gentle.
+        float mFastSprintBlend = 0.0f;
+        // Footfall's high-speed turn/cut blend (0..1): bends the spring goal
+        // onto Footfall's cleared swing trajectory instead of cutting a straight
+        // chord across the legs.
+        float mTurnSpringBlend = 0.0f;
+        // The asked run speed (u/s), for runSwingSpring; 0 = not running.
+        float mRunSpeed = 0.0f;
     };
+
+    // The swing spring for a run: the actor's own frequency (Agility and
+    // Acrobatics, 4-10 Hz) and a cap of 3 leg weights up to 600 u/s, rising to
+    // 14 Hz and 9 leg weights at 680. Without it the swing could not finish at
+    // 640-980 u/s and the run limped: in game (Agility 30) the left foot reached
+    // -5..18 u ahead of the hips for the right's 20-30; with it 30-50 and 30-55
+    // (2026-12-15).
+    SwingSpringSettings runSwingSpring(float frequency, float runSpeed);
 
     // Each swinging foot pulled along its swing, the opposite force on the
     // pelvis (an internal pair). In a scoped recovery the spring follows the

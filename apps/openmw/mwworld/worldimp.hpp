@@ -100,6 +100,13 @@ namespace MWWorld
 
         std::unique_ptr<MWWorld::Player> mPlayer;
         std::optional<MWMechanics::RagdollAttackInput> mPlayerRagdollAttackInput;
+        ESM::RefNum mTargetLockRefNum;
+        RagdollCore::TargetLockController mTargetLock;
+        std::optional<osg::Vec3f> mTargetLockPosition;
+        std::string mTargetLockActorId;
+        float mPendingTargetLockLookYaw = 0.0f;
+        float mPendingTargetLockLookPitch = 0.0f;
+        bool mPendingTargetLockCastAtOther = false;
         std::unique_ptr<MWPhysics::PhysicsSystem> mPhysics;
         std::unique_ptr<DetourNavigator::Navigator> mNavigator;
         std::unique_ptr<MWRender::RenderingManager> mRendering;
@@ -144,6 +151,13 @@ namespace MWWorld
         World& operator=(const World&) = delete;
 
         void updateWeather(float duration, bool paused = false);
+        void clearPlayerTargetLock(RagdollCore::TargetLockReleaseReason reason);
+        osg::Vec3f getTargetLockEyePosition(const MWWorld::Ptr& player) const;
+        osg::Vec3f getTargetLockChestPosition(const MWWorld::ConstPtr& actor) const;
+        RagdollCore::TargetLockView getTargetLockView(const MWWorld::Ptr& player) const;
+        std::vector<RagdollCore::TargetLockCandidate> collectTargetLockCandidates(
+            const MWWorld::Ptr& player, float radius);
+        void updatePlayerTargetLock(float duration, bool paused);
 
         void initObjectInCell(const Ptr& ptr, CellStore& cell, bool adjustPos);
         Ptr moveObjectToCell(const Ptr& ptr, CellStore* cell, ESM::Position pos, bool adjustPos);
@@ -472,14 +486,22 @@ namespace MWWorld
         MWRender::Camera* getCamera() override;
         bool vanityRotateCamera(const float* rot) override;
         bool driveActorRagdollSwing(float aimRight, float aimUp, bool held, bool thrust = false) override;
+        bool driveActorRagdollFist(
+            bool rightHand, float aimRight, float aimUp, bool held, bool tap = false) override;
         bool setActorRagdollGuard(bool held) override;
         bool shoveActorRagdoll() override;
-        bool kickActorRagdoll() override;
+        bool kickActorRagdoll(int leg = 0) override;
         bool cycleActorRagdollGrip() override;
         bool dodgeActorRagdoll() override;
         bool requestActorRagdollDodge(const MWWorld::ConstPtr& actor, const osg::Vec3f& direction) override;
+        bool togglePlayerTargetLock() override;
+        bool handlePlayerTargetLockLook(float deltaYaw, float deltaPitch) override;
+        void notePlayerSpellCastAt(const MWWorld::ConstPtr& target) override;
+        bool isPlayerTargetLocked() const override;
+        std::optional<osg::Vec3f> getPlayerTargetLockPosition() const override;
+        RagdollCore::TargetLockSnapshot getPlayerTargetLockSnapshot() const override;
+        std::string getPlayerTargetLockActorId() const override;
         bool driveActorRagdollGuardZone(float aimRight, float aimUp, bool reset) override;
-        bool driveActorRagdollLeftFist(float aimRight, float aimUp, bool held, bool cancel) override;
         bool isPlayerRagdollWeaponAttached() const override;
         bool isPlayerRagdollPalmBusy() const override;
         bool hasActorRagdollWeaponAttached(const MWWorld::ConstPtr& actor) const override;
@@ -549,9 +571,12 @@ namespace MWWorld
         void recordActorKillingBlow(const MWWorld::Ptr& actor, const osg::Vec3f& worldPoint,
             const osg::Vec3f& direction, float healthDamage) override;
         void sampleActorRagdollMotion(const MWWorld::Ptr& actor, float duration) override;
+        void setActorJumpChargeCoil(const MWWorld::Ptr& actor, float coil) override;
+        void noteActorSmallHop(const MWWorld::Ptr& actor) override;
         osg::Vec2f getActorRagdollStumble(const MWWorld::Ptr& actor) override;
         bool getActorRagdollCameraPosition(const MWWorld::ConstPtr& actor, osg::Vec3f& position) const override;
         bool isActorPoweredRagdoll(const MWWorld::ConstPtr& actor) const override;
+        bool rebuildActorPoweredRagdoll(const MWWorld::Ptr& actor) override;
 
         int canRest() const override;
         ///< check if the player is allowed to rest
@@ -657,7 +682,8 @@ namespace MWWorld
 
         void removeEffect(std::string_view effectId) override;
 
-        void spawnSparks(const osg::Vec3f& worldPos, const osg::Vec3f& normal, float strength) override;
+        void spawnSparks(const osg::Vec3f& worldPos, const osg::Vec3f& normal, float strength,
+            const osg::Vec3f* tint = nullptr) override;
 
         /// @see MWWorld::WeatherManager::isInStorm
         bool isInStorm() const override;

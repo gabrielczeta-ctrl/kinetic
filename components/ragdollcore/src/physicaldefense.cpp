@@ -99,4 +99,52 @@ namespace RagdollCore
         }
         return "invalid";
     }
+
+    ShieldSteerPose computeShieldSteerPose(float steerRight, float steerUp) noexcept
+    {
+        float sx = std::isfinite(steerRight) ? steerRight : 0.0f;
+        float sy = std::isfinite(steerUp) ? steerUp : 0.0f;
+        const float r = std::hypot(sx, sy);
+        if (r > 1.0f)
+        {
+            sx /= r;
+            sy /= r;
+        }
+
+        const float leftShare = std::max(0.0f, -sx);
+        const float rightShare = std::max(0.0f, sx);
+        const float highShare = std::max(0.0f, sy);
+        const float lowShare = std::max(0.0f, -sy);
+
+        ShieldSteerPose pose;
+        // Keep the shield firmly in front of the torso across the full defensive
+        // arc: left flank guards just outside the left shoulder (-0.14 L), center
+        // covers the chest (+0.26 L), right flank crosses the sternum (+0.46 L),
+        // and forward projection stays >= 0.42 L so the arm never flings sideways
+        // or behind the back into an airplane-wing / ARM_BEHIND pose.
+        pose.mHandRight = 0.26f - 0.40f * leftShare + 0.20f * rightShare;
+        pose.mHandForward = 0.56f - 0.12f * leftShare * leftShare - 0.10f * rightShare * rightShare
+            - 0.04f * highShare * highShare - 0.04f * lowShare * lowShare;
+        pose.mHandUp = -0.04f + 0.14f * highShare - 0.22f * lowShare;
+
+        // Keep the left elbow tucked naturally below the shoulder (poleU strongly
+        // negative) so the forearm-strapped shield plate stays upright and vertical
+        // rather than flipping flat horizontally above the head like a roof/wing.
+        float poleR = -0.22f - 0.10f * highShare - 0.04f * leftShare + 0.24f * rightShare;
+        float poleF = -0.24f + 0.32f * highShare - 0.16f * lowShare - 0.12f * leftShare + 0.22f * rightShare;
+        float poleU = -1.18f + 0.16f * highShare - 0.12f * lowShare;
+        const float poleLen = std::sqrt(poleR * poleR + poleF * poleF + poleU * poleU);
+        if (poleLen > 1e-5f)
+        {
+            pose.mPoleRight = poleR / poleLen;
+            pose.mPoleForward = poleF / poleLen;
+            pose.mPoleUp = poleU / poleLen;
+        }
+
+        pose.mShieldAzimuth = sx < 0.0f ? sx * 0.78f : sx * 0.72f;
+        pose.mShieldElevation = sy >= 0.0f ? sy * 0.40f : sy * 0.36f;
+        pose.mSpineTwist = sx < 0.0f ? sx * 0.14f : sx * 0.18f;
+        pose.mSpineRoll = -sy * 0.04f;
+        return pose;
+    }
 }

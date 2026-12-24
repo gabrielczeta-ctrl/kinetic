@@ -121,6 +121,17 @@ return {
             aiFights = on
             self:enableAI(on)
         end,
+        fixActorSpell = function(id)
+            types.Actor.spells(self):add(id)
+            types.Actor.setSelectedSpell(self, id)
+            local magicka = types.Actor.stats.dynamic.magicka(self)
+            magicka.base = 2000
+            magicka.current = 2000
+            if types.NPC.objectIsInstance(self) then
+                types.NPC.stats.skills.destruction(self).base = 100
+            end
+            types.Actor.setStance(self, types.Actor.STANCE.Spell)
+        end,
         -- BITE-01: wear this cuirass (record id).
         fixActorCuirass = function(id)
             local item = types.Actor.inventory(self):find(id)
@@ -146,6 +157,11 @@ return {
             types.Actor.setEquipment(self, {})
         end,
         Hit = function(data)
+            core.sendGlobalEvent('fixActorHit', {
+                id = self.id,
+                health = data and data.damage and data.damage.health or 0,
+                fatigue = data and data.damage and data.damage.fatigue or 0,
+            })
             if woundMode == 'cancel' then return end
             if woundMode == 'zero' then data.damage = { health = 0, fatigue = 0 } end
             types.Actor._onHit(self, data)

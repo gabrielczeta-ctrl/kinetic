@@ -2,6 +2,7 @@
 
 #include <Jolt/Math/DVec3.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -111,6 +112,61 @@ namespace RagdollCore
         {
             return bodies.contains(name);
         }
+    }
+
+    std::vector<std::vector<JPH::Vec3>> sliceTriangles(
+        const std::vector<JPH::Vec3>& triangles, unsigned axis, unsigned slices)
+    {
+        std::vector<std::vector<JPH::Vec3>> result;
+        if (triangles.size() < 3 || axis > 2 || slices == 0)
+            return result;
+        float low = triangles.front()[axis], high = low;
+        for (const JPH::Vec3& point : triangles)
+        {
+            if (!isFinite(point))
+                return result;
+            low = std::min(low, point[axis]);
+            high = std::max(high, point[axis]);
+        }
+        const auto cut = [axis](const std::vector<JPH::Vec3>& polygon, float level, float side) {
+            std::vector<JPH::Vec3> kept;
+            for (std::size_t i = 0; i < polygon.size(); ++i)
+            {
+                const JPH::Vec3 a = polygon[i];
+                const JPH::Vec3 b = polygon[(i + 1) % polygon.size()];
+                const float da = side * (a[axis] - level);
+                const float db = side * (b[axis] - level);
+                if (da >= 0.0f)
+                    kept.push_back(a);
+                if ((da > 0.0f && db < 0.0f) || (da < 0.0f && db > 0.0f))
+                    kept.push_back(a + (b - a) * (da / (da - db)));
+            }
+            return kept;
+        };
+        std::vector<JPH::Vec3> carried;
+        for (unsigned slice = 0; slice < slices; ++slice)
+        {
+            const float from = low + (high - low) * static_cast<float>(slice) / static_cast<float>(slices);
+            const float to = low + (high - low) * static_cast<float>(slice + 1) / static_cast<float>(slices);
+            std::vector<JPH::Vec3> points = std::move(carried);
+            carried.clear();
+            for (std::size_t i = 0; i + 2 < triangles.size(); i += 3)
+            {
+                std::vector<JPH::Vec3> polygon{ triangles[i], triangles[i + 1], triangles[i + 2] };
+                if (slice > 0)
+                    polygon = cut(polygon, from, 1.0f);
+                if (slice + 1 < slices)
+                    polygon = cut(polygon, to, -1.0f);
+                points.insert(points.end(), polygon.begin(), polygon.end());
+            }
+            if (spansVolume(points))
+                result.push_back(std::move(points));
+            else
+                carried = std::move(points);
+        }
+        if (!carried.empty() && !result.empty())
+            result.back().insert(result.back().end(), carried.begin(), carried.end());
+        return result;
     }
 
     ValidationResult validateSkeleton(const SkeletonDescriptor& skeleton)
@@ -436,8 +492,17 @@ namespace RagdollCore
             if (body.mShape.mType != ShapeType::ConvexHull && !body.mShape.mPoints.empty())
                 addIssue(result, ValidationCode::InvalidShape, path + ".shape.points",
                     "Explicit points are only supported by convex hull shapes.");
+            if (body.mShape.mType != ShapeType::ConvexPieces && !body.mShape.mPieces.empty())
+                addIssue(result, ValidationCode::InvalidShape, path + ".shape.pieces",
+                    "Pieces are only supported by convex pieces shapes.");
             switch (body.mShape.mType)
             {
+                case ShapeType::ConvexPieces:
+                    if (body.mShape.mPieces.empty()
+                        || !std::all_of(body.mShape.mPieces.begin(), body.mShape.mPieces.end(), spansVolume))
+                        addIssue(result, ValidationCode::InvalidShape, path + ".shape.pieces",
+                            "Every convex piece must be finite and span a three-dimensional volume.");
+                    break;
                 case ShapeType::Box:
                     if (!isFinite(body.mShape.mHalfExtents) || body.mShape.mHalfExtents.GetX() <= 0.0f
                         || body.mShape.mHalfExtents.GetY() <= 0.0f || body.mShape.mHalfExtents.GetZ() <= 0.0f)

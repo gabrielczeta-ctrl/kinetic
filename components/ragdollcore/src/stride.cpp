@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace RagdollCore
 {
@@ -47,9 +48,10 @@ namespace RagdollCore
         // bookmarks 1-3, 2026-09-30): the hit part of the stage catch only
         // while it stands; the weapon's footwork always.
         const bool requestMoving = input.mRequestSpeed >= 15.0f;
-        const bool hitWindow
-            = (settings.mCatchOnHit && (input.mHitWeakened || state.mRecovering) && !requestMoving)
-            || input.mSwingFootwork;
+        // Stage catch computes disturbance = bodyVelocity - commandVelocity, which points
+        // backwards during forward acceleration; never let it hijack active locomotion.
+        const bool hitWindow = !requestMoving
+            && ((settings.mCatchOnHit && (input.mHitWeakened || state.mRecovering)) || input.mSwingFootwork);
         const bool pgcCatch = settings.mStandingCatch && input.mRequestSpeed < 15.0f;
         if (!pgcCatch)
             state.mStanding.reset();
@@ -557,6 +559,43 @@ namespace RagdollCore
         return command;
     }
 
+    bool strideLeadVerticalClosed(float verticalSpeed, bool leading, float limit, float band)
+    {
+        const float line = leading ? limit * (1.0f + std::max(0.0f, band)) : limit;
+        return std::abs(verticalSpeed) > line;
+    }
+
+    LegsLeadCombatSettings parseLegsLeadCombat(const char* text)
+    {
+        LegsLeadCombatSettings settings;
+        if (!text)
+            return settings;
+        float v[7] = { 0.0f, settings.mStrengthFloor, 0.0f, settings.mVertical, settings.mSlope, 0.0f, 0.0f };
+        const int read = std::sscanf(text, "%f,%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]);
+        if (read < 1 || !std::isfinite(v[0]) || v[0] < 0.5f)
+            return settings;
+        settings.mOn = true;
+        if (read >= 2 && std::isfinite(v[1]))
+            settings.mStrengthFloor = std::clamp(v[1], 0.0f, 0.98f);
+        if (read >= 3 && std::isfinite(v[2]) && v[2] > 0.0f)
+            settings.mSpeedCap = std::min(v[2], 2000.0f);
+        if (read >= 4 && std::isfinite(v[3]) && v[3] > 0.0f)
+            settings.mVertical = std::clamp(v[3], 25.0f, 500.0f);
+        if (read >= 5 && std::isfinite(v[4]) && v[4] > 0.0f)
+            settings.mSlope = std::clamp(v[4], 8.0f, 40.0f);
+        settings.mBracing = read >= 6 && std::isfinite(v[5]) && v[5] >= 0.5f;
+        if (read >= 7 && std::isfinite(v[6]) && v[6] > 0.0f)
+            settings.mAfterPlan = std::min(v[6], 10.0f);
+        return settings;
+    }
+
+    StrideLeadSettings combatStrideLead(StrideLeadSettings settings, const LegsLeadCombatSettings& combat)
+    {
+        if (combat.mOn && combat.mSpeedCap > 0.0f && settings.mGrip[2] > 0.0f)
+            settings.mGrip[2] = std::max(settings.mGrip[2], combat.mSpeedCap);
+        return settings;
+    }
+
     StrideLeadResult stepStrideLead(
         const StrideLeadInput& input, const StrideLeadSettings& settings, StrideLeadState& state)
     {
@@ -568,13 +607,13 @@ namespace RagdollCore
             result.mChanged = was;
             return result;
         };
-        if (!(s[0] > 0.0f || input.mDodging) || !input.mEligible || !input.mGateOpen)
+        if (!(s[0] > 0.0f || input.mDodging) || (!input.mEligible && !input.mAlways) || !input.mGateOpen)
             return off();
         const JPH::Vec3 request = input.mDodging
             ? input.mDodgeDirection * (input.mDodgeLength / std::max(0.05f, settings.mDodgeTime))
             : JPH::Vec3(input.mRequest.GetX(), input.mRequest.GetY(), 0.0f);
         const auto& grip = settings.mGrip;
-        if (grip[0] > 0.0f && !input.mDodging)
+        if (grip[0] > 0.0f && !input.mDodging && !input.mAlways)
         {
             const float asked = request.Length();
             const float error = asked > 1.0f
@@ -584,11 +623,24 @@ namespace RagdollCore
                 state.mCruising = true;
             else if (state.mCruising && error > 2.0f * grip[1])
                 state.mCruising = false;
-            if (!state.mCruising || (grip[2] > 0.0f && asked > grip[2]))
+            const float cap = was ? grip[2] : grip[2] * (1.0f - std::clamp(settings.mCapBand, 0.0f, 0.9f));
+            if (!state.mCruising || (grip[2] > 0.0f && asked > cap))
                 return off();
         }
-        if (request.Length() < 15.0f || !input.mTelemetry)
-            return result;
+        // Off under 15 u/s: said, as every other way off is (it was not, so
+        // the log's episodes ran on past it).
+        if (input.mAlways)
+        {
+            // Stage 6: on while the gate is open; the push needs the masses
+            // and no held reaction.
+            state.mLeading = true;
+            result.mLeading = true;
+            result.mChanged = !was;
+            if (input.mPushHeld || !input.mTelemetry)
+                return result;
+        }
+        else if (request.Length() < 15.0f || !input.mTelemetry)
+            return off();
         StanceForceInput stance;
         stance.mCenterOfMass = input.mCenterOfMass;
         stance.mVelocity = { input.mBodyVelocity.GetX(), input.mBodyVelocity.GetY() };
@@ -598,9 +650,24 @@ namespace RagdollCore
         stance.mGravity = UnitModel::GravityUnitsPerSecondSquared;
         stance.mSettings.mFrictionShare = std::max(0.0f, input.mDodging ? std::max(s[2], 0.6f) : s[2]);
         stance.mSettings.mDamping = std::max(0.0f, s[3]);
+        if (input.mFullPhysical && !input.mDodging)
+        {
+            stance.mSettings.mFrictionShare = input.mDriveOverride[0] > 0.0f
+                ? input.mDriveOverride[0] : std::max(stance.mSettings.mFrictionShare, 1.45f);
+            stance.mSettings.mLateralFrictionShare = std::min(0.90f, stance.mSettings.mFrictionShare);
+            stance.mSettings.mDamping = input.mDriveOverride[1] > 0.0f
+                ? input.mDriveOverride[1] : std::max(stance.mSettings.mDamping, 20.0f);
+            stance.mSettings.mMinimumLoadShare = 0.65f;
+            if (input.mLeadTaper)
+            {
+                stance.mSettings.mLeadTaperStart = input.mLeadTaperShape[0];
+                stance.mSettings.mLeadTaperEnd = input.mLeadTaperShape[1];
+                stance.mSettings.mLeadTaperFloor = input.mLeadTaperShape[2];
+            }
+        }
         if (grip[0] > 0.0f && !input.mDodging)
         {
-            stance.mSettings.mGripMargin = grip[0];
+            stance.mSettings.mGripMargin = input.mFullPhysical ? std::max(grip[0], 1.25f) : grip[0];
             float friction = 1e9f;
             stance.mFootLoad = { 0.0f, 0.0f };
             for (const StrideLeadContact& contact : input.mContacts)
@@ -625,6 +692,17 @@ namespace RagdollCore
         return result;
     }
 
+    SwingSpringSettings runSwingSpring(float frequency, float runSpeed)
+    {
+        constexpr float from = 640.0f, full = 900.0f;
+        constexpr float fastFrequency = 10.0f, fastCap = 4.5f;
+        SwingSpringSettings settings{ frequency, 1.0f, 3.0f };
+        const float share = std::isfinite(runSpeed) ? std::clamp((runSpeed - from) / (full - from), 0.0f, 1.0f) : 0.0f;
+        settings.mFrequency += std::max(0.0f, fastFrequency - frequency) * share;
+        settings.mCapLegWeights += (fastCap - settings.mCapLegWeights) * share;
+        return settings;
+    }
+
     std::array<std::optional<SwingSpringOutput>, 2> stepStrideSwingSpring(
         const StrideSpringInput& input, std::array<JPH::Vec3, 2>& goalVelocity)
     {
@@ -634,6 +712,45 @@ namespace RagdollCore
             const StrideSpringFoot& foot = input.mFeet[side];
             if (!foot.mSwinging || !foot.mValid)
                 continue;
+            // In high-speed running (> 360 u/s), Footfall blends from its
+            // world-space swing trajectory into its Galilean-invariant
+            // hip-relative trajectory as mHighSpeedRelativeBlend rises from 0 to 1.
+            // When Footfall provides mHighSpeedGoal/mHighSpeedGoalVelocity, blend
+            // the swing spring's goal and velocity identically so the leg motors
+            // and spring stay in sync at any speed; otherwise yield the invalid
+            // world-space spring cleanly as the blend rises.
+            const float hsBlend = (!input.mScoped && !foot.mTargetHeld)
+                ? std::clamp(input.mHighSpeedRelativeBlend, 0.0f, 1.0f)
+                : 0.0f;
+            const float sprintBlend = (!input.mScoped && !foot.mTargetHeld)
+                ? std::clamp(input.mFastSprintBlend, 0.0f, 1.0f)
+                : 0.0f;
+            const bool useHsGoal = hsBlend > 0.0f && foot.mHighSpeedGoal.has_value();
+            const float turnBlend = (!input.mScoped && !foot.mTargetHeld && foot.mTurnGoal.has_value())
+                ? std::clamp(input.mTurnSpringBlend, 0.0f, 1.0f)
+                : 0.0f;
+            float highSpeedScale = 1.0f;
+            if (sprintBlend > 0.0f)
+            {
+                // Grounded fast sprint drives the legs through native scaled hip/knee
+                // joint motors (zero external linear foot forces that flip the tucked
+                // heel or kick the pelvis). Yield the external swing spring smoothly.
+                highSpeedScale *= (1.0f - sprintBlend);
+                if (highSpeedScale <= 1e-4f)
+                {
+                    goalVelocity[side] = JPH::Vec3::sZero();
+                    continue;
+                }
+            }
+            if (hsBlend > 0.0f && !useHsGoal)
+            {
+                highSpeedScale = 1.0f - hsBlend;
+                if (highSpeedScale <= 1e-4f)
+                {
+                    goalVelocity[side] = JPH::Vec3::sZero();
+                    continue;
+                }
+            }
             SwingSpringInput spring;
             spring.mFoot = foot.mFoot;
             spring.mFootVelocity = foot.mFootVelocity;
@@ -643,7 +760,24 @@ namespace RagdollCore
             spring.mDuration = foot.mDuration;
             spring.mLegMass = foot.mLegMass;
             spring.mGravity = UnitModel::GravityUnitsPerSecondSquared;
-            spring.mSettings = { input.mFrequency, 1.0f, 3.0f };
+            spring.mSettings = input.mSpringOverride
+                ? *input.mSpringOverride
+                : runSwingSpring(input.mFrequency, input.mScoped ? 0.0f : input.mRunSpeed);
+            // Always stabilize the swing spring against the actual foot/pelvis
+            // reduced mass: mLegMass (~12.5 kg) applied directly to the foot
+            // (~1.65 kg) is ~7.6x amplified and diverges in explicit Euler even
+            // at 4 Hz when unscoped.
+            if (foot.mFootMass > 0.0f)
+            {
+                const float implicitDt = input.mScopedDt > 0.0f ? input.mScopedDt : (1.0f / 60.0f);
+                spring.mImplicitDt = implicitDt;
+                spring.mEffectiveMass = input.mPelvisMass && *input.mPelvisMass > 0.0f
+                    ? foot.mFootMass * (*input.mPelvisMass) / std::max(1e-3f, foot.mFootMass + *input.mPelvisMass)
+                    : foot.mFootMass;
+            }
+            const float pawFinish = (!input.mScoped && !foot.mTargetHeld && !useHsGoal && std::isfinite(foot.mPawFinish))
+                ? std::clamp(foot.mPawFinish, 0.5f, 1.0f)
+                : 1.0f;
             if (input.mScoped && foot.mGoal && input.mScopedDt > 0.0f && input.mPelvisMass)
             {
                 JPH::Vec3& velocity = goalVelocity[side];
@@ -659,13 +793,58 @@ namespace RagdollCore
                 }
                 spring.mGoal = flat(*foot.mGoal);
                 spring.mGoalVelocity = BalanceVec2{ velocity.GetX(), velocity.GetY() };
-                const float pelvisMass = *input.mPelvisMass;
-                spring.mImplicitDt = input.mScopedDt;
-                spring.mEffectiveMass = foot.mFootMass * pelvisMass / std::max(1e-3f, foot.mFootMass + pelvisMass);
+            }
+            else if (useHsGoal || turnBlend > 0.0f || pawFinish < 0.999f)
+            {
+                goalVelocity[side] = JPH::Vec3::sZero();
+                const float rawT = std::clamp(foot.mPhase, 0.0f, 1.0f);
+                const float t = pawFinish < 1.0f ? std::clamp(rawT / pawFinish, 0.0f, 1.0f) : rawT;
+                const float ease = t * t * t * (10.0f + t * (-15.0f + 6.0f * t));
+                const float easeRate = (rawT < pawFinish)
+                    ? (30.0f * t * t * (1.0f - t) * (1.0f - t) / std::max(0.05f, foot.mDuration * pawFinish))
+                    : 0.0f;
+                const BalanceVec2 span{ foot.mLanding.mX - foot.mLiftOff.mX, foot.mLanding.mY - foot.mLiftOff.mY };
+                BalanceVec2 blendedGoal{ foot.mLiftOff.mX + span.mX * ease, foot.mLiftOff.mY + span.mY * ease };
+                BalanceVec2 blendedVel{ span.mX * easeRate, span.mY * easeRate };
+                if (turnBlend > 0.0f)
+                {
+                    const BalanceVec2 turnGoal = flat(*foot.mTurnGoal);
+                    const BalanceVec2 turnVel{ foot.mTurnGoalVelocity.GetX(), foot.mTurnGoalVelocity.GetY() };
+                    blendedGoal = BalanceVec2{
+                        blendedGoal.mX + (turnGoal.mX - blendedGoal.mX) * turnBlend,
+                        blendedGoal.mY + (turnGoal.mY - blendedGoal.mY) * turnBlend,
+                    };
+                    blendedVel = BalanceVec2{
+                        blendedVel.mX + (turnVel.mX - blendedVel.mX) * turnBlend,
+                        blendedVel.mY + (turnVel.mY - blendedVel.mY) * turnBlend,
+                    };
+                }
+                if (useHsGoal)
+                {
+                    const BalanceVec2 hsGoal = flat(*foot.mHighSpeedGoal);
+                    const BalanceVec2 hsVel{ foot.mHighSpeedGoalVelocity.GetX(), foot.mHighSpeedGoalVelocity.GetY() };
+                    blendedGoal = BalanceVec2{
+                        blendedGoal.mX + (hsGoal.mX - blendedGoal.mX) * hsBlend,
+                        blendedGoal.mY + (hsGoal.mY - blendedGoal.mY) * hsBlend,
+                    };
+                    blendedVel = BalanceVec2{
+                        blendedVel.mX + (hsVel.mX - blendedVel.mX) * hsBlend,
+                        blendedVel.mY + (hsVel.mY - blendedVel.mY) * hsBlend,
+                    };
+                }
+                spring.mGoal = blendedGoal;
+                spring.mGoalVelocity = blendedVel;
             }
             else
                 goalVelocity[side] = JPH::Vec3::sZero();
             out[side] = computeSwingSpring(spring);
+            if (out[side] && highSpeedScale < 1.0f)
+            {
+                out[side]->mFootForce.mX *= highSpeedScale;
+                out[side]->mFootForce.mY *= highSpeedScale;
+                out[side]->mPelvisForce.mX *= highSpeedScale;
+                out[side]->mPelvisForce.mY *= highSpeedScale;
+            }
         }
         return out;
     }

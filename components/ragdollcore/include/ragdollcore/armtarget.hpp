@@ -7,7 +7,7 @@
 #include <Jolt/Math/Vec3.h>
 // clang-format on
 
-#include <ragdollcore/gaitcontroller.hpp>
+#include <ragdollcore/twoboneik.hpp>
 #include <ragdollcore/combatstate.hpp>
 #include <ragdollcore/passiveragdoll.hpp>
 

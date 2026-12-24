@@ -859,7 +859,9 @@ namespace RagdollCore
             || !isFinite(input.mPelvisVerticalVelocity) || !isFinite(input.mCenterOfMassOffset)
             || !isFinite(input.mCenterOfMassVelocity) || !isFinite(input.mTargetHorizontalVelocity)
             || !isFinite(input.mTargetUp)
-            || !input.mTargetUp.IsNormalized() || !isFinite(input.mPelvisUp) || !input.mPelvisUp.IsNormalized()
+            || !input.mTargetUp.IsNormalized()
+            || (input.mTorsoTargetUp && (!isFinite(*input.mTorsoTargetUp) || !input.mTorsoTargetUp->IsNormalized()))
+            || !isFinite(input.mPelvisUp) || !input.mPelvisUp.IsNormalized()
             || !isFinite(input.mPelvisAngularVelocity) || !isFinite(input.mTorsoUp)
             || !input.mTorsoUp.IsNormalized() || !isFinite(input.mTorsoAngularVelocity)
             || !isFinite(input.mTotalMass) || input.mTotalMass <= 0.0f
@@ -949,8 +951,9 @@ namespace RagdollCore
             uprightTorque(input.mPelvisUp, input.mTargetUp, input.mPelvisAngularVelocity,
                 profile.mPelvisUprightStiffness, profile.mPelvisUprightDamping),
             profile.mMaximumPelvisTorque, result.mPelvisTorqueSaturated);
+        const JPH::Vec3 torsoTargetUp = input.mTorsoTargetUp.value_or(input.mTargetUp);
         result.mSpineTorque = clampMagnitude(
-            uprightTorque(input.mTorsoUp, input.mTargetUp, input.mTorsoAngularVelocity,
+            uprightTorque(input.mTorsoUp, torsoTargetUp, input.mTorsoAngularVelocity,
                 profile.mSpineUprightStiffness, profile.mSpineUprightDamping),
             profile.mMaximumSpineTorque, result.mSpineTorqueSaturated);
         if (!isFinite(result.mPelvisForce) || !isFinite(result.mPelvisTorque) || !isFinite(result.mSpineTorque))
@@ -1110,6 +1113,12 @@ namespace RagdollCore
             // height. Keep observing the stationary physical pose until a
             // settled target exists; adapters can withhold gait actuation in
             // that short interval.
+            if (input.mLocomotionRequested && !settled && input.mReferenceHeight && input.mSupport.hasSupport()
+                && isFinite(*input.mReferenceHeight) && *input.mReferenceHeight > 0.0f)
+            {
+                targetHeight = std::max(targetHeight.value_or(0.0f), *input.mReferenceHeight);
+                settled = true;
+            }
             if (input.mLocomotionRequested && settled)
                 frozen = true;
         }
@@ -1156,13 +1165,14 @@ namespace RagdollCore
             return false;
 
         mTimeInMode += duration;
-        const JPH::Vec3 targetVelocity
-            = clampHorizontalVelocity(input.mTargetHorizontalVelocity, profile.mMaximumLocomotionSpeed);
+        const bool kinematicRoute = profile.mLocomotionRoute == LocomotionRoute::KinematicRoot;
+        const JPH::Vec3 targetVelocity = kinematicRoute
+            ? JPH::Vec3(input.mTargetHorizontalVelocity.GetX(), input.mTargetHorizontalVelocity.GetY(), 0.0f)
+            : clampHorizontalVelocity(input.mTargetHorizontalVelocity, profile.mMaximumLocomotionSpeed);
         const float centerOfMassSpeed = input.mCenterOfMassVelocity.Length();
         const float trackingErrorSpeed = (input.mCenterOfMassVelocity - targetVelocity).Length();
         float standingTrackingErrorSpeed = trackingErrorSpeed;
-        if (profile.mLocomotionRoute == LocomotionRoute::KinematicRoot
-            && input.mRootExternallyOwned && input.mOwnedRootVerticalVelocity)
+        if (kinematicRoute && input.mRootExternallyOwned && input.mOwnedRootVerticalVelocity)
         {
             // The animation owns vertical root motion. Compare the body's
             // response to that measured motion, retaining the original
@@ -1171,6 +1181,9 @@ namespace RagdollCore
             error.SetZ(error.GetZ() - *input.mOwnedRootVerticalVelocity);
             standingTrackingErrorSpeed = error.Length();
         }
+        const float standingSpeedLimit = kinematicRoute
+            ? std::max(profile.mStandingMaximumSpeed, 0.22f * targetVelocity.Length())
+            : profile.mStandingMaximumSpeed;
         const bool locomoting = !targetVelocity.IsNearZero();
         const bool footSupported = input.mSupport.hasSupport();
         const bool grounded = input.mSupport.hasGroundContact();
@@ -1181,6 +1194,9 @@ namespace RagdollCore
             mUnsupportedTime = 0.0f;
         else
             mUnsupportedTime += duration;
+        if (mPostRecoveryGrace > 0.0f)
+            mPostRecoveryGrace = std::max(0.0f, mPostRecoveryGrace - duration);
+        const bool postRecoveryGrace = mPostRecoveryGrace > 0.0f && !input.mRecoveryInterrupted;
         const bool activationSupportGrace = !mHasObservedFootSupport
             && mUnsupportedTime <= profile.mActivationSupportGraceDuration;
         const bool gaitSupportGrace = locomoting
@@ -1198,14 +1214,14 @@ namespace RagdollCore
             && (input.mRootExternallyOwned || !input.mActuationInterrupted);
         const bool standing = (footSupported && input.mSupport.mCenterOfMassSupported
                 && input.mPelvisUpDot >= profile.mStandingMinimumUpDot
-                && standingTrackingErrorSpeed <= profile.mStandingMaximumSpeed)
+                && standingTrackingErrorSpeed <= standingSpeedLimit)
             // The kinematic route holds the root externally; the animation is
             // the authority on whether the actor stands, and contact-derived
             // support can read zero while the body is animation-held upright.
             || (input.mRootExternallyOwned && input.mPelvisUpDot >= profile.mStandingMinimumUpDot
-                && standingTrackingErrorSpeed <= profile.mStandingMaximumSpeed);
+                && standingTrackingErrorSpeed <= standingSpeedLimit);
         const bool bracing = (footSupported || gaitSupported || activationSupportGrace || gaitSupportGrace
-                                 || kinematicRootUpright)
+                                 || postRecoveryGrace || kinematicRootUpright)
             && input.mPelvisUpDot >= profile.mBracingMinimumUpDot;
         const bool recoveryStanding = (footSupported && input.mSupport.mCenterOfMassSupported
                 // The ordinary standing margin tolerates a small overhang, but
@@ -1242,7 +1258,7 @@ namespace RagdollCore
             && input.mPelvisAboveFeet > profile.mFallenMaximumPelvisHeight
             && input.mPelvisUpDot >= profile.mBracingMinimumUpDot;
         const bool settled = grounded && centerOfMassSpeed <= profile.mSettledMaximumSpeed
-            && input.mPelvisHeight <= profile.mFallenMaximumPelvisHeight && !onItsFeet;
+            && input.mPelvisHeight <= profile.mFallenMaximumPelvisHeight && !onItsFeet && !input.mHeldInCatch;
         const bool recoveryStallCandidate = mMode == ActiveControllerMode::BlendBack && grounded
             && centerOfMassSpeed <= profile.mSettledMaximumSpeed
             && !recoveryStanding;
@@ -1335,7 +1351,8 @@ namespace RagdollCore
             case ActiveControllerMode::Fallen:
                 if (!grounded)
                     requested = ActiveControllerMode::Falling;
-                else if (input.mRecoveryRequested && mTimeInMode >= profile.mRecoveryDelay)
+                else if (input.mRecoveryRequested
+                    && mTimeInMode >= input.mRecoveryDelayOverride.value_or(profile.mRecoveryDelay))
                 {
                     requested = ActiveControllerMode::GettingUp;
                     requestedRecoveryDirection = input.mForcedRecoveryDirection
@@ -1371,6 +1388,7 @@ namespace RagdollCore
 
         if (requested != mMode && mTimeInMode >= profile.mMinimumStateDuration)
         {
+            const ActiveControllerMode previousMode = mMode;
             mMode = requested;
             mTimeInMode = 0.0f;
             mFallingExitCandidateTime = 0.0f;
@@ -1380,11 +1398,28 @@ namespace RagdollCore
             mRecoveryProgressDistance.reset();
             if (mMode == ActiveControllerMode::GettingUp)
             {
+                mPostRecoveryGrace = 0.0f;
                 mRecoveryHeightAssist = false;
                 mRecoveryDirection = requestedRecoveryDirection;
             }
-            else if (mMode != ActiveControllerMode::BlendBack)
+            else if (mMode == ActiveControllerMode::BlendBack)
             {
+                // GettingUp legitimately lifts feet clear of the floor; reset
+                // unsupported accumulation so BlendBack gets its full handover
+                // window instead of refalling on frame 1 (1-frame RAGDOLL_REFALL).
+                mUnsupportedTime = 0.0f;
+            }
+            else
+            {
+                if (previousMode == ActiveControllerMode::BlendBack && mMode == ActiveControllerMode::Standing)
+                {
+                    // Brief upright grace right after standing up so a 1-frame
+                    // foot unload never snaps straight back into Falling.
+                    mPostRecoveryGrace = 0.45f;
+                    mUnsupportedTime = 0.0f;
+                }
+                else if (mMode == ActiveControllerMode::Falling || mMode == ActiveControllerMode::Fallen)
+                    mPostRecoveryGrace = 0.0f;
                 mRecoveryHeightAssist = false;
                 mRecoveryDirection.reset();
             }
@@ -1398,6 +1433,7 @@ namespace RagdollCore
         mMode = mode;
         mTimeInMode = 0.0f;
         mUnsupportedTime = 0.0f;
+        mPostRecoveryGrace = 0.0f;
         mHasObservedFootSupport = false;
         mFallingExitCandidateTime = 0.0f;
         mRecoveryHeightAssist = false;

@@ -14,6 +14,8 @@
 #include <components/misc/convert.hpp>
 
 #include "../mwbase/environment.hpp"
+#include "../mwmechanics/actorutil.hpp"
+#include "../mwworld/ptr.hpp"
 
 #include "../mwworld/esmstore.hpp"
 
@@ -118,24 +120,25 @@ namespace MWPhysics
         JPH::RayCastResult hit;
         const bool rayHit
             = physicsSystem->GetNarrowPhaseQuery().CastRay(ray, hit, broadphaseLayerFilter, objectLayerFilter);
+        const float maxSlope = ptr == MWMechanics::getPlayer() ? 52.5f : Constants::sMaxSlope;
         if (rayHit)
         {
             JPH::RVec3 hitPointWorld = ray.GetPointOnRay(hit.mFraction);
             if (((Misc::Convert::toOsg(hitPointWorld) - tracer.mEndPos + offset).length2() > 35 * 35
-                    || !isWalkableSlope(tracer.mPlaneNormal)))
+                    || !isWalkableSlope(tracer.mPlaneNormal, maxSlope)))
             {
                 JPH::BodyLockRead lock(physicsSystem->GetBodyLockInterface(), hit.mBodyID);
                 if (lock.Succeeded())
                 {
                     const JPH::Body& hitBody = lock.GetBody();
                     const JPH::Vec3 normal = hitBody.GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, hitPointWorld);
-                    actor->setOnSlope(!isWalkableSlope(Misc::Convert::toOsg(normal)));
+                    actor->setOnSlope(!isWalkableSlope(Misc::Convert::toOsg(normal), maxSlope));
                     return Misc::Convert::toOsg(hitPointWorld) + osg::Vec3f(0.f, 0.f, sGroundOffset);
                 }
             }
         }
 
-        actor->setOnSlope(!isWalkableSlope(tracer.mPlaneNormal));
+        actor->setOnSlope(!isWalkableSlope(tracer.mPlaneNormal, maxSlope));
 
         return tracer.mEndPos - offset + osg::Vec3f(0.f, 0.f, sGroundOffset);
     }
@@ -256,8 +259,9 @@ namespace MWPhysics
                 break;
             }
 
+            const float maxSlope = actor.mIsPlayer ? 52.5f : Constants::sMaxSlope;
             bool seenGround = !actor.mFlying && !underwater
-                && ((actor.mIsOnGround && !actor.mIsOnSlope) || isWalkableSlope(tracer.mPlaneNormal));
+                && ((actor.mIsOnGround && !actor.mIsOnSlope) || isWalkableSlope(tracer.mPlaneNormal, maxSlope));
 
             // We hit something. Check if we can step up.
             float hitHeight = tracer.mHitPoint.z() - tracer.mEndPos.z() + actor.mHalfExtentsZ;
@@ -271,7 +275,7 @@ namespace MWPhysics
                     // Try to step up onto it.
                     // NOTE: this modifies newPosition and velocity on its own if successful
                     usedStepLogic = stepper.step(
-                        newPosition, velocity, remainingTime, seenGround, iterations == 0, collisionMask);
+                        newPosition, velocity, remainingTime, seenGround, iterations == 0, collisionMask, maxSlope);
                 }
 
                 if (tracer.mHitObjectLayer != Layers::WATER)
@@ -305,7 +309,7 @@ namespace MWPhysics
                 // pretend that its collision normal is pointing horizontally
                 // (fixes snagging on slightly downward-facing walls, and crawling up the bases of very steep walls
                 // because of the collision margin)
-                if (seenGround && !isWalkableSlope(planeNormal) && planeNormal.z() != 0)
+                if (seenGround && !isWalkableSlope(planeNormal, maxSlope) && planeNormal.z() != 0)
                 {
                     planeNormal.z() = 0;
                     planeNormal.normalize();
@@ -391,7 +395,7 @@ namespace MWPhysics
                 // usedSeamLogic) and doing so would actually break air control in some situations where vanilla allows
                 // air control. Vanilla actually allows you to slide up slopes as long as you're in the "walking"
                 // animation, which can be true even in the air, so allowing this for seams isn't a compatibility break.
-                if (newPosition.z() >= swimlevel && !actor.mFlying && !isWalkableSlope(planeNormal) && !usedSeamLogic)
+                if (newPosition.z() >= swimlevel && !actor.mFlying && !isWalkableSlope(planeNormal, maxSlope) && !usedSeamLogic)
                     newVelocity.z() = std::min(newVelocity.z(), velocity.z());
 
                 numTimesSlid += 1;
@@ -403,6 +407,7 @@ namespace MWPhysics
 
         bool isOnGround = false;
         bool isOnSlope = false;
+        const float groundMaxSlope = actor.mIsPlayer ? 52.5f : Constants::sMaxSlope;
         if (forceGroundTest || (actor.mInertia.z() <= 0.f && newPosition.z() >= swimlevel))
         {
             auto dropDistance = 2 * sGroundOffset + (actor.mIsOnGround ? sStepSizeDown : 0);
@@ -413,7 +418,7 @@ namespace MWPhysics
                 if (!isActor(tracer.mHitObjectLayer))
                 {
                     isOnGround = true;
-                    isOnSlope = !isWalkableSlope(tracer.mPlaneNormal);
+                    isOnSlope = !isWalkableSlope(tracer.mPlaneNormal, groundMaxSlope);
                     actor.mStandingOn = tracer.mHitObject;
 
                     if (tracer.mHitObjectLayer == Layers::WATER)
@@ -434,7 +439,7 @@ namespace MWPhysics
                 else
                 {
                     // Vanilla allows actors to float on top of other actors. Do not push them off.
-                    if (!actor.mFlying && isWalkableSlope(tracer.mPlaneNormal)
+                    if (!actor.mFlying && isWalkableSlope(tracer.mPlaneNormal, groundMaxSlope)
                         && tracer.mEndPos.z() + sGroundOffset <= newPosition.z())
                         newPosition.z() = tracer.mEndPos.z() + sGroundOffset;
 

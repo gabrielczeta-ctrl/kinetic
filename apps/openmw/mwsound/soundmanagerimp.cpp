@@ -671,6 +671,15 @@ namespace MWSound
         }
     }
 
+    void SoundManager::setSoundLowpass(Sound* sound, float gain, float gainHF)
+    {
+        if (!sound)
+            return;
+        sound->setLowpass(gain, gainHF);
+        if (mOutput && mOutput->isInitialized())
+            mOutput->updateSound(sound);
+    }
+
     void SoundManager::stopSound3D(const MWWorld::ConstPtr& ptr, const ESM::RefId& soundId)
     {
         if (!mOutput->isInitialized())

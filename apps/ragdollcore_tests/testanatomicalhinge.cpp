@@ -134,4 +134,69 @@ namespace
         EXPECT_TRUE(joint.mParentAnchor.IsNearZero());
         EXPECT_TRUE(joint.mParentTwistAxis.IsClose(JPH::Vec3::sAxisX()));
     }
+
+    TEST(AnatomicalElbowTest, hangingIdleArmWithCarryingAngleKeepsLateralFlexionAxis)
+    {
+        RagdollCore::ConstraintProfile elbow;
+        elbow.mType = RagdollCore::ConstraintType::Hinge;
+        elbow.mDeriveFrameFromSkeleton = true;
+        elbow.mHingeMinAngle = -0.15f;
+        elbow.mHingeMaxAngle = 2.0f;
+        elbow.mMotor.mMaximumTorque = 14484.6973f;
+        // Right arm hanging nearly straight down with a ~6 deg outward carrying
+        // angle and only ~1 deg forward bend (as in a standing idle animation).
+        Transform upper{ JPH::Vec3(17.0f, 0.0f, 100.0f), JPH::Quat::sIdentity() };
+        Transform lower{ JPH::Vec3(17.5f, 0.0f, 81.0f), JPH::Quat::sIdentity() };
+        Transform end{ JPH::Vec3(19.3f, 0.3f, 64.0f), JPH::Quat::sIdentity() };
+        const JPH::Vec3 shoulderLateral(34.0f, 0.0f, 0.0f);
+        ASSERT_TRUE(RagdollCore::setAnatomicalHingeFrame(
+            elbow, upper, lower, end, JPH::Vec3::sZero(), JPH::Vec3::sZero(), 1.0f, shoulderLateral));
+        const JPH::Vec3 axis = (upper.mRotation * elbow.mParentPlaneAxis.Cross(elbow.mParentTwistAxis)).Normalized();
+        EXPECT_GT(axis.Dot(JPH::Vec3::sAxisX()), 0.98f);
+    }
+
+    TEST(AnatomicalElbowTest, internallyRotatedBentSupportAndBowArmsKeepTrueBoneHingeAxis)
+    {
+        // Morrowind xbase_anim.kf WeaponTwoHand/BluntTwoHand left arm: upper arm
+        // points downward (proximal.z < -0.65) and is internally rotated ~75 deg
+        // while the elbow is genuinely flexed ~82 deg across the chest. Its true
+        // bone-local hinge axis (-Z in Bip01 L UpperArm) must NOT be overwritten
+        // by the hanging carrying-angle fallback, or rebuilding into a bow locks
+        // the left elbow 75 deg off-axis.
+        const JPH::Vec3 shoulderPos(-11.11f, 4.72f, 109.87f);
+        const JPH::Vec3 shoulderLateral(22.68f, 0.0f, 0.0f);
+        // Build upper arm whose local +X is proximal (down-and-left) and local -Z
+        // is the true flexion hinge axis pointing forward-and-up (internal rotation).
+        const JPH::Vec3 prox = JPH::Vec3(-5.0f, 3.0f, -17.0f).Normalized();
+        const JPH::Vec3 trueHinge = JPH::Vec3(0.18f, 0.96f, 0.21f).Normalized()
+            - prox * prox.Dot(JPH::Vec3(0.18f, 0.96f, 0.21f).Normalized());
+        const JPH::Vec3 hAxis = trueHinge.Normalized();
+        const JPH::Vec3 yAxis = (-hAxis).Cross(prox).Normalized();
+        const JPH::Mat44 upperBasis(
+            JPH::Vec4(prox, 0.0f), JPH::Vec4(yAxis, 0.0f), JPH::Vec4(-hAxis, 0.0f), JPH::Vec4(0, 0, 0, 1));
+        const JPH::Quat upperRot = upperBasis.GetRotation().GetQuaternion().Normalized();
+
+        for (const float flexion : { 1.43f, 2.69f }) // 82 deg two-hand support & 154 deg BowNock
+        {
+            const JPH::Quat lowerRot = (JPH::Quat::sRotation(hAxis, flexion) * upperRot).Normalized();
+            const JPH::Vec3 elbowPos = shoulderPos + upperRot * JPH::Vec3(18.01f, 0.0f, 0.0f);
+            const JPH::Vec3 handPos = elbowPos + lowerRot * JPH::Vec3(16.94f, 0.0f, 0.0f);
+
+            RagdollCore::ConstraintProfile elbow;
+            elbow.mType = RagdollCore::ConstraintType::Hinge;
+            elbow.mDeriveFrameFromSkeleton = true;
+            elbow.mHingeMinAngle = -0.15f;
+            elbow.mHingeMaxAngle = 2.80f;
+            elbow.mMotor.mMaximumTorque = 24000.0f;
+
+            Transform upper{ shoulderPos, upperRot };
+            Transform lower{ elbowPos, lowerRot };
+            Transform end{ handPos, lowerRot };
+            ASSERT_TRUE(RagdollCore::setAnatomicalHingeFrame(
+                elbow, upper, lower, end, JPH::Vec3::sZero(), JPH::Vec3::sZero(), 1.0f, shoulderLateral));
+            const JPH::Vec3 localHinge = elbow.mParentPlaneAxis.Cross(elbow.mParentTwistAxis).Normalized();
+            EXPECT_NEAR(localHinge.Dot(JPH::Vec3(0.0f, 0.0f, -1.0f)), 1.0f, 1e-4f) << "flexion=" << flexion;
+            EXPECT_NEAR(signedFrameAngle(elbow, upper, lower), flexion, 1e-4f) << "flexion=" << flexion;
+        }
+    }
 }

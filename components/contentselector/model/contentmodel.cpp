@@ -412,7 +412,9 @@ void ContentSelectorModel::ContentModel::addFiles(const QString& path, bool newf
             file->setGameFiles({});
         }
 
-        if (info.fileName().compare("builtin.omwscripts", Qt::CaseInsensitive) == 0)
+        // KINETIC's own scripts are loaded by the engine too, whatever the list says.
+        if (info.fileName().compare("builtin.omwscripts", Qt::CaseInsensitive) == 0
+            || info.fileName().compare("kinetic.omwscripts", Qt::CaseInsensitive) == 0)
             file->setBuiltIn(true);
 
         file->setFromAnotherConfigFile(mNonUserContent.contains(info.fileName().toLower()));

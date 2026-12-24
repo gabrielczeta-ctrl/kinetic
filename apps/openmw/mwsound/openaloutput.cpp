@@ -925,6 +925,38 @@ namespace MWSound
                 alGetError();
             }
 
+            // 4-band EFX low-pass EQ rack for layered combat sound design:
+            // [0] Sub-thud (gainHF=0.07), [1] Dark body/plate (0.26),
+            // [2] Warm mid crunch (0.48), [3] Controlled steel edge (0.72).
+            if (mWaterFilter != 0)
+            {
+                static constexpr float eqGain[4] = { 1.0f, 0.97f, 0.98f, 1.0f };
+                static constexpr float eqGainHF[4] = { 0.07f, 0.26f, 0.48f, 0.72f };
+                for (int fi = 0; fi < 4; ++fi)
+                {
+                    alGenFilters(1, &mEqFilters[fi]);
+                    if (alGetError() == AL_NO_ERROR)
+                    {
+                        alFilteri(mEqFilters[fi], AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+                        if (alGetError() == AL_NO_ERROR)
+                        {
+                            alFilterf(mEqFilters[fi], AL_LOWPASS_GAIN, eqGain[fi]);
+                            alFilterf(mEqFilters[fi], AL_LOWPASS_GAINHF, eqGainHF[fi]);
+                        }
+                        else
+                        {
+                            alDeleteFilters(1, &mEqFilters[fi]);
+                            mEqFilters[fi] = 0;
+                        }
+                        alGetError();
+                    }
+                    else
+                    {
+                        mEqFilters[fi] = 0;
+                    }
+                }
+            }
+
             alGenAuxiliaryEffectSlots(1, &mEffectSlot);
             alGetError();
 
@@ -992,6 +1024,12 @@ namespace MWSound
         if (mWaterFilter)
             alDeleteFilters(1, &mWaterFilter);
         mWaterFilter = 0;
+        for (int fi = 0; fi < 4; ++fi)
+        {
+            if (mEqFilters[fi])
+                alDeleteFilters(1, &mEqFilters[fi]);
+            mEqFilters[fi] = 0;
+        }
 
         if (alEventCallbackSOFT)
             alEventCallbackSOFT(nullptr, nullptr);
@@ -1184,6 +1222,22 @@ namespace MWSound
         alSourcefv(source, AL_VELOCITY, vel.ptr());
     }
 
+    ALuint OpenALOutput::selectDirectFilter(bool useenv, float lowpassGainHF) const
+    {
+        if (useenv && mListenerEnv == Env_Underwater && mWaterFilter)
+            return mWaterFilter;
+        if (lowpassGainHF < 0.92f)
+        {
+            const int band = lowpassGainHF < 0.16f ? 0
+                : lowpassGainHF < 0.37f ? 1
+                : lowpassGainHF < 0.60f ? 2
+                                        : 3;
+            if (mEqFilters[band] != 0)
+                return mEqFilters[band];
+        }
+        return AL_FILTER_NULL;
+    }
+
     void OpenALOutput::updateCommon(ALuint source, const osg::Vec3f& pos, const osg::Vec3f& vel, ALfloat maxdist,
         ALfloat gain, ALfloat pitch, bool useenv)
     {
@@ -1290,6 +1344,8 @@ namespace MWSound
         // the next time it's used.
         alSourceRewind(source);
         alSourcei(source, AL_BUFFER, 0);
+        if (mWaterFilter)
+            alSourcei(source, AL_DIRECT_FILTER, AL_FILTER_NULL);
         getALError();
 
         mFreeSources.push_back(source);
@@ -1315,8 +1371,13 @@ namespace MWSound
             return;
         ALuint source = GET_PTRID(sound->mHandle);
 
+        const float effectiveGain = sound->getRealVolume() * sound->getLowpassGain();
         updateCommon(source, sound->getPosition(), sound->getVelocity(), sound->getMaxDistance(),
-            sound->getRealVolume(), getTimeScaledPitch(sound), sound->getUseEnv());
+            effectiveGain, getTimeScaledPitch(sound), sound->getUseEnv());
+        if (mWaterFilter)
+            alSourcei(source, AL_DIRECT_FILTER, selectDirectFilter(sound->getUseEnv(), sound->getLowpassGainHF()));
+        else if (sound->getLowpassGainHF() < 0.85f)
+            alSourcef(source, AL_PITCH, getTimeScaledPitch(sound) * (0.75f + 0.25f * sound->getLowpassGainHF()));
         getALError();
     }
 
@@ -1396,6 +1457,8 @@ namespace MWSound
         // the next time it's used.
         alSourceRewind(source);
         alSourcei(source, AL_BUFFER, 0);
+        if (mWaterFilter)
+            alSourcei(source, AL_DIRECT_FILTER, AL_FILTER_NULL);
         getALError();
 
         mFreeSources.push_back(source);
@@ -1589,6 +1652,7 @@ namespace MWSound
         , mContext(nullptr)
         , mListenerEnv(Env_Normal)
         , mWaterFilter(0)
+        , mEqFilters{ 0, 0, 0, 0 }
         , mWaterEffect(0)
         , mDefaultEffect(0)
         , mEffectSlot(0)

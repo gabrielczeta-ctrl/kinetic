@@ -2,6 +2,8 @@
 #define MAINDIALOG_H
 
 #ifndef Q_MOC_RUN
+#include <filesystem>
+
 #include <components/process/processinvoker.hpp>
 
 #include <components/config/gamesettings.hpp>
@@ -26,6 +28,7 @@ namespace Launcher
     class DataFilesPage;
     class UnshieldThread;
     class ImportPage;
+    class KineticPage;
     class SettingsPage;
 
     enum FirstRunDialogResult
@@ -44,7 +47,12 @@ namespace Launcher
         Q_OBJECT
 
     public:
-        explicit MainDialog(const Files::ConfigurationManager& configurationManager, QWidget* parent = nullptr);
+        /// @param settingsConfiguration where settings.cfg is read and written; the same as
+        /// configurationManager outside a KINETIC package
+        /// @param kineticDir the KINETIC package this launcher belongs to, or empty
+        explicit MainDialog(const Files::ConfigurationManager& configurationManager,
+            const Files::ConfigurationManager& settingsConfiguration, const std::filesystem::path& kineticDir,
+            QWidget* parent = nullptr);
         ~MainDialog() override;
 
         FirstRunDialogResult showFirstRunDialog();
@@ -57,7 +65,9 @@ namespace Launcher
         void enableGraphicsPage();
         void enableSettingsPage();
         void enableImportPage();
+        void enableKineticPage();
         void play();
+        void playArena();
         void help();
 
     protected:
@@ -100,6 +110,10 @@ namespace Launcher
         Process::ProcessInvoker* mWizardInvoker;
 
         const Files::ConfigurationManager& mCfgMgr;
+        const Files::ConfigurationManager& mSettingsCfgMgr;
+        std::filesystem::path mKineticDir;
+        QAction* mKineticAction = nullptr;
+        KineticPage* mKineticPage = nullptr;
 
         Config::GameSettings mGameSettings;
         Config::LauncherSettings mLauncherSettings;

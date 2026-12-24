@@ -85,7 +85,24 @@ namespace RagdollCore
         BalanceVec2 accel = scale(sub(input.mRequestVelocity, input.mVelocity), s.mDamping);
         if (!moving)
             accel = add(accel, scale(sub(centre, input.mCenterOfMass), s.mStiffness));
-        accel = capLength(accel, s.mFrictionShare * input.mGravity, out.mCapped);
+        if (s.mLateralFrictionShare > 0.0f && s.mLateralFrictionShare < s.mFrictionShare)
+        {
+            const float velLen = length(input.mVelocity);
+            if (velLen > 150.0f)
+            {
+                const float blend = std::clamp((velLen - 150.0f) / 70.0f, 0.0f, 1.0f);
+                const float latShare = s.mFrictionShare + (s.mLateralFrictionShare - s.mFrictionShare) * blend;
+                const BalanceVec2 velDir = scale(input.mVelocity, 1.0f / velLen);
+                const float alongMag = accel.mX * velDir.mX + accel.mY * velDir.mY;
+                const BalanceVec2 along = scale(velDir, alongMag);
+                bool latCapped = false;
+                const BalanceVec2 perp = capLength(sub(accel, along), latShare * input.mGravity, latCapped);
+                out.mCapped = out.mCapped || latCapped;
+                accel = add(along, perp);
+            }
+        }
+        float cap = s.mFrictionShare * input.mGravity;
+        accel = capLength(accel, cap, out.mCapped);
         // By load, inside the grip: a lightly loaded planted foot was pushed
         // back by half the force and slid.
         float load = 0.0f;
@@ -95,9 +112,32 @@ namespace RagdollCore
                     load += input.mFootLoad[side];
         if (load > 0.0f)
         {
+            const float effectiveLoad = s.mMinimumLoadShare > 0.0f
+                ? std::max(load, s.mMinimumLoadShare * input.mTotalMass * input.mGravity)
+                : load;
             bool capped = false;
-            accel = capLength(accel, s.mGripMargin * input.mFriction * load / input.mTotalMass, capped);
+            cap = std::min(cap, s.mGripMargin * input.mFriction * effectiveLoad / input.mTotalMass);
+            accel = capLength(accel, cap, capped);
             out.mCapped = out.mCapped || capped;
+        }
+        // The body already ahead of its feet along the push: the legs wait
+        // for a foot to land under it (mLeadTaper*).
+        if (moving && s.mLeadTaperEnd > s.mLeadTaperStart && s.mLeadTaperStart >= 0.0f)
+        {
+            const float push = length(accel);
+            if (push > 1e-3f)
+            {
+                const BalanceVec2 ahead = sub(input.mCenterOfMass, centre);
+                const float lead = (ahead.mX * accel.mX + ahead.mY * accel.mY) / push;
+                const float t = std::clamp((lead - s.mLeadTaperStart) / (s.mLeadTaperEnd - s.mLeadTaperStart), 0.0f, 1.0f);
+                if (t > 0.0f)
+                {
+                    const float least = std::clamp(s.mLeadTaperFloor, 0.0f, 1.0f);
+                    bool capped = false;
+                    accel = capLength(accel, cap * (1.0f - (1.0f - least) * t), capped);
+                    out.mCapped = out.mCapped || capped;
+                }
+            }
         }
         out.mActive = true;
         out.mBodyForce = scale(accel, input.mTotalMass);

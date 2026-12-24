@@ -13,9 +13,8 @@ namespace RagdollCore
     // back. A body tipped past the line falls (the topple); a toppled body
     // that stands upright again is taken back (the rehold); a body physics
     // owned is retaken once it stands settled, braces upright, or gets up.
-    // Moved from the old integration's updateKinematicRoot behind
-    // OPENMW_RAGDOLL_K2_REACTION; the old path stays beside it until the
-    // user's verdict.
+    // Moved from the old integration's updateKinematicRoot. It is the only
+    // path: the old copy and its switch, OPENMW_RAGDOLL_K2_REACTION, are gone.
     //
     // Pure: no engine types.
 
@@ -40,6 +39,9 @@ namespace RagdollCore
         // taken back (play test 2026-09-28, "stuck in smooth criminal lean").
         // OPENMW_RAGDOLL_TOPPLE_REHOLD = "upDot,seconds" (seconds 0 = off).
         std::array<float, 2> mRehold{ 0.7f, 0.5f };
+        // OPENMW_RAGDOLL_K2_FIRM_RISE: keep mToppleTime and mTippedFor at zero
+        // while recovery (GettingUp/BlendBack) owns the body.
+        bool mRecoveryClearsToppleClocks = true;
     };
 
     struct RootHoldState
@@ -57,6 +59,11 @@ namespace RagdollCore
         float mFallDecidedTime = 1000.0f; // seconds since a fall was decided
     };
 
+    // The torso's up-dot for the topple with a bend the playing clip asks for taken off: cocking a crossbow bends the
+    // body to ~75 degrees, which read as a topple after every shot (12-17, RANGED-01). Only a bend of over 30 degrees
+    // counts as asked for; how far the body leans past it is what may topple it.
+    float toppleUpDotPastBend(float measuredUpDot, float askedUpDot);
+
     struct RootHoldInput
     {
         std::optional<ActiveControllerMode> mMode; // unset: no controller output
@@ -65,6 +72,19 @@ namespace RagdollCore
         float mCenterOfMassSpeed = 0.0f; // 3D, u/s
         bool mRootKinematic = false;
         bool mRollOwns = false; // the drop roll owns the body
+        // Paralyzed as a stiff fall (R3 Movement, 11-25): no retake, no
+        // rehold, and no recovery mode clears the topple while it lasts. A
+        // body paralyzed 82 ms after its build was still in a recovery mode,
+        // which cleared the decided fall's topple and re-held the root: the
+        // stiff body stood upright for the whole 4 s (Paralyze case, round 3
+        // baseline, Research paralyze.md run 1).
+        bool mParalyzed = false;
+        // Seconds after a decided fall before the topple rehold may stand the
+        // body up again (1.5 as before). Balance V3 stage 3 passes 4 for a
+        // knockdown or a cannot-capture fall (Morrowind's knockdown ends in
+        // the get-up: the rehold stood knocked-down guards up at ~2 s, research
+        // recovery-q1 26 Nov); the rehold stays the safety net after that.
+        float mReholdAfter = 1.5f;
     };
 
     // The retake, judged before the strength.
@@ -94,6 +114,60 @@ namespace RagdollCore
     // Whether the held root owns the body this step.
     bool rootHeld(const RootRetake& retake, const RootHoldState& state, bool routeMatches, bool powered,
         bool interrupted);
+
+    // OPENMW_RAGDOLL_K2_FIRM_RISE (default 1): awning-trap prevention & bounded rescue.
+    bool firmRiseEnabled();
+
+    // Whether the steep-hill pelvis up-dot allowance may apply this step.
+    // Disabled in GettingUp, BlendBack, and Fallen unless the torso really is up;
+    // a climber who was never down keeps it.
+    bool allowHillPelvisAllowance(std::optional<ActiveControllerMode> mode, float torsoUpDot, float uprightUpDot,
+        bool enabled);
+
+    struct FirmRiseSettings
+    {
+        bool mEnabled = true;
+        float mFirmStandDuration = 0.5f;
+        float mMaxFirmSlopeDegrees = 24.0f;
+        float mRefallWindow = 1.5f;
+        unsigned mRescueThreshold = 3;
+    };
+
+    struct FirmRiseState
+    {
+        float mFirmStandTime = 0.0f;
+        std::optional<JPH::RVec3> mLastFirmPosition;
+        bool mWasGettingUp = false;
+        bool mRisingAttemptOpen = false;
+        bool mBlowDuringAttempt = false;
+        float mSinceRecoveryEnded = 0.0f;
+        unsigned mFailedGetUps = 0;
+    };
+
+    struct FirmRiseInput
+    {
+        std::optional<ActiveControllerMode> mMode;
+        bool mBothFeetSupported = false;
+        bool mSlopeKnown = false;
+        float mSlopeDegrees = 0.0f;
+        bool mOnMovingSurface = false;
+        bool mExempt = false; // jumping, flying, swimming, paralyzed, or dying
+        bool mNewBlow = false;
+        // Pelvis and chest lie under the surface they fell on (a thin awning): no get-up can work there.
+        bool mSunkInGround = false;
+        JPH::RVec3 mActorPosition = JPH::RVec3::sZero();
+    };
+
+    struct FirmRiseResult
+    {
+        bool mRecordedFirmSpot = false;
+        bool mTriggerRescue = false;
+        JPH::RVec3 mRescuePosition = JPH::RVec3::sZero();
+        unsigned mFailedGetUps = 0;
+    };
+
+    FirmRiseResult stepFirmRise(const FirmRiseInput& input, const FirmRiseSettings& settings, FirmRiseState& state,
+        float dt);
 }
 
 #endif

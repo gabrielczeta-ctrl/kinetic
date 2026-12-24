@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <string_view>
 #include <vector>
@@ -195,15 +196,15 @@ namespace RagdollCore
                 const std::string calf = parentOfBody(*footName);
                 frameBodies.insert(frameBodies.end(), { *footName, calf, parentOfBody(calf) });
             }
-        // K2_LEFT_ARM_FRAMES: the arm that holds no weapon, from the standing pose too.
-        static const auto leftArm_tuned = tuned<bool>([] {
-            const char* text = tuningText("OPENMW_RAGDOLL_K2_LEFT_ARM_FRAMES");
-            return text && std::atof(text) > 0.0;
-        });
-        if (leftArm_tuned.get() && landmarks.mLeftHand)
-            for (std::string body = *landmarks.mLeftHand; !body.empty() && body != landmarks.mSpine.back();
-                 body = parentOfBody(body))
-                frameBodies.push_back(body);
+        // K2_LEFT_ARM_FRAMES + right arm: derive both arms' joint constraint
+        // frames from the neutral standing pose when available so equipping a
+        // weapon while drawn never bakes a raised ready-stance shoulder/elbow/
+        // wrist cone onto the right arm.
+        for (const auto& handName : { landmarks.mLeftHand, landmarks.mRightHand })
+            if (handName)
+                for (std::string body = *handName; !body.empty() && body != landmarks.mSpine.back();
+                     body = parentOfBody(body))
+                    frameBodies.push_back(body);
         BuildFrames result;
         result.mFrames.mId = skeleton.mId;
         result.mKey = skeleton.mId;
@@ -252,6 +253,278 @@ namespace RagdollCore
     bool rebuildForRig(const RebuildInput& in)
     {
         return (in.mRigChanged || in.mUnready || in.mRegrip) && !in.mBusy && in.mStanding && in.mRootKinematic;
+    }
+
+    RebuildQuietSettings rebuildQuietSettings()
+    {
+        RebuildQuietSettings settings;
+        if (const char* text = tuningText("OPENMW_RAGDOLL_REBUILD_QUIET"))
+        {
+            float calm = settings.mAfterCalm, cap = settings.mRigCap;
+            const int read = std::sscanf(text, "%f,%f", &calm, &cap);
+            if (read >= 1 && !(calm > 0.0f))
+                settings.mOn = false;
+            else
+            {
+                if (read >= 1 && std::isfinite(calm))
+                    settings.mAfterCalm = calm;
+                if (read >= 2 && std::isfinite(cap))
+                    settings.mRigCap = std::max(0.0f, cap);
+            }
+        }
+        return settings;
+    }
+
+    const char* rebuildDeferral(const RebuildInput& in, const RebuildQuietSettings& settings)
+    {
+        if (!settings.mOn)
+            return nullptr;
+        if (in.mRigChanged && in.mWaited >= settings.mRigCap)
+            return nullptr;
+        if (in.mStaggering)
+            return "stagger";
+        if (in.mOffBalance)
+            return "balance";
+        if (in.mSinceCalmLetGo < settings.mAfterCalm)
+            return "calm";
+        return nullptr;
+    }
+
+    bool rebuildForRig(const RebuildInput& in, const RebuildQuietSettings& settings)
+    {
+        return rebuildForRig(in) && rebuildDeferral(in, settings) == nullptr;
+    }
+
+    void stepRebuildWait(RebuildWaitState& state, bool pending, bool deferred, float dt)
+    {
+        if (!pending)
+        {
+            state = RebuildWaitState{};
+            return;
+        }
+        if (deferred)
+            state.mDeferred = true;
+        if (state.mDeferred)
+            state.mWaited += std::max(dt, 0.0f);
+    }
+
+    bool rebuildWaitFix()
+    {
+        const char* text = tuningText("OPENMW_RAGDOLL_REBUILD_WAIT_FIX");
+        return !text || std::atoi(text) != 0;
+    }
+
+    float rebuildKeepsMotionCap()
+    {
+        const char* text = tuningText("OPENMW_RAGDOLL_REBUILD_KEEPS_MOTION");
+        if (!text)
+            return 1000.0f;
+        const float value = static_cast<float>(std::atof(text));
+        return std::isfinite(value) ? std::max(0.0f, value) : 0.0f;
+    }
+
+    JPH::Vec3 rebuildVelocityChange(JPH::Vec3Arg oldBody, JPH::Vec3Arg newBody, float cap)
+    {
+        if (!(cap > 0.0f) || oldBody.IsNaN() || newBody.IsNaN())
+            return JPH::Vec3::sZero();
+        JPH::Vec3 change = oldBody - newBody;
+        const float length = change.Length();
+        if (length > cap)
+            change *= cap / length;
+        return change;
+    }
+
+    bool rebuiltReady(bool readyNow, bool trusted, bool rigChanged, bool wasDeferred, bool fix)
+    {
+        if (trusted)
+            return true;
+        if (fix && rigChanged && wasDeferred)
+            return false;
+        return readyNow;
+    }
+
+    bool needsReadyRebuild(bool handControl, bool readyNow, bool builtReady, bool hasWeapon)
+    {
+        return handControl && readyNow && !builtReady && hasWeapon;
+    }
+
+    bool reseatNeedsSupportRelease(bool twoHandWeapon, float wristErrorDegrees, float handErrorUnits)
+    {
+        const float wristLimit = twoHandWeapon ? 135.0f : 90.0f;
+        const float handLimit = twoHandWeapon ? 34.0f : 20.0f;
+        return (std::isfinite(wristErrorDegrees) && wristErrorDegrees > wristLimit)
+            || (std::isfinite(handErrorUnits) && handErrorUnits > handLimit);
+    }
+
+    bool reseatTwistCleared(float elapsedSeconds, float wristErrorDegrees, float handErrorUnits)
+    {
+        return std::isfinite(elapsedSeconds) && elapsedSeconds >= 0.12f
+            && std::isfinite(wristErrorDegrees) && wristErrorDegrees >= 0.0f && wristErrorDegrees < 45.0f
+            && std::isfinite(handErrorUnits) && handErrorUnits >= 0.0f && handErrorUnits < 18.0f;
+    }
+
+    SupportBehindTrapDecision stepSupportBehindTrap(
+        const SupportBehindTrapInput& input, SupportBehindTrapState& state, float dt)
+    {
+        SupportBehindTrapDecision out;
+        if (!input.mTwoHandWeapon || !(dt >= 0.0f) || !std::isfinite(dt))
+        {
+            state = {};
+            return out;
+        }
+        const float leftDepth = std::isfinite(input.mLeftHandDepth) ? input.mLeftHandDepth : 0.0f;
+        const float rightDepth = std::isfinite(input.mRightHandDepth) ? input.mRightHandDepth : 0.0f;
+        const float pointDepth = std::isfinite(input.mSupportPointDepth) ? input.mSupportPointDepth : 0.0f;
+
+        const bool leftBehind = leftDepth < -6.0f;
+        const bool rightBehind = rightDepth < -6.0f;
+        const bool pointBehind = pointDepth < -6.0f;
+        const bool leftDeep = leftDepth < -8.0f;
+        const bool rightDeep = rightDepth < -10.0f;
+
+        const auto advanceTimer = [dt](float& timer, bool condition) {
+            if (condition)
+                timer += dt;
+            else if (timer > 0.0f)
+                timer = 0.0f;
+            else
+                timer = std::min(0.0f, timer + dt);
+        };
+        advanceTimer(state.mLeftBehindTime, leftBehind);
+        advanceTimer(state.mRightBehindTime, rightBehind);
+        advanceTimer(state.mPointBehindTime, pointBehind);
+        advanceTimer(state.mBothBehindTime, leftBehind && rightBehind);
+
+        const float activeLeftLimit = input.mWideGrip ? 0.18f : 0.25f;
+        const bool reseatBehind = input.mReseatActive
+            && (leftDepth < -5.0f || rightDepth < -5.0f || pointDepth < -5.0f);
+        const bool restingTrapped = input.mResting
+            && (state.mLeftBehindTime >= 0.15f || state.mRightBehindTime >= 0.15f
+                || state.mPointBehindTime >= 0.15f
+                || (leftDepth < -10.0f && state.mLeftBehindTime >= 0.05f));
+        const bool activeTrapped = !input.mResting
+            && (state.mBothBehindTime >= 0.12f
+                || (leftDeep && state.mLeftBehindTime >= activeLeftLimit)
+                || (rightDeep && state.mRightBehindTime >= 0.25f));
+        const bool releaseNow = input.mRightArmRouting || reseatBehind || restingTrapped || activeTrapped;
+
+        if (!state.mLeftRouting && leftBehind && state.mLeftBehindTime >= 0.0f
+            && (releaseNow || state.mLeftBehindTime >= 0.15f
+                || (!input.mSupportAttached && input.mResting && state.mLeftBehindTime >= 0.08f)))
+        {
+            state.mLeftRouting = true;
+            state.mLeftRouteTime = 0.0f;
+        }
+        else if (state.mLeftRouting && leftDepth >= 4.0f)
+        {
+            state.mLeftRouting = false;
+            state.mLeftRouteTime = 0.0f;
+        }
+        else if (state.mLeftRouting && state.mLeftRouteTime > 2.5f)
+        {
+            // Pinned against a wall or body: pause routing briefly and retry later.
+            state.mLeftRouting = false;
+            state.mLeftRouteTime = 0.0f;
+            state.mLeftBehindTime = -1.5f;
+        }
+        if (state.mLeftRouting)
+            state.mLeftRouteTime += dt;
+
+        out.mRouteLeftArm = state.mLeftRouting;
+        out.mReleaseGrip = releaseNow || state.mLeftRouting;
+        out.mBlockAcquire = out.mReleaseGrip
+            || (!input.mSupportAttached && (leftDepth < -2.0f || pointDepth < -2.0f || rightDepth < -6.0f));
+        return out;
+    }
+
+    ParalyzeStiffSettings paralyzeStiffSettings()
+    {
+        ParalyzeStiffSettings settings;
+        if (const char* text = tuningText("OPENMW_RAGDOLL_PARALYZE_STIFF"))
+        {
+            float on = 1.0f, push = settings.mPush;
+            const int read = std::sscanf(text, "%f,%f", &on, &push);
+            settings.mOn = read >= 1 && on != 0.0f;
+            if (read >= 2 && std::isfinite(push))
+                settings.mPush = std::max(0.0f, push);
+        }
+        return settings;
+    }
+
+    ParalyzeStiffStep stepParalyzeStiff(
+        const ParalyzeStiffInput& in, const ParalyzeStiffSettings& settings, ParalyzeStiffState& state, float dt)
+    {
+        ParalyzeStiffStep out;
+        const bool wanted = settings.mOn && in.mParalyzed && in.mPowered && !in.mDying;
+        if (wanted && !state.mStiff)
+        {
+            state.mStiff = true;
+            state.mTime = 0.0f;
+            out.mBegan = true;
+        }
+        else if (!wanted && state.mStiff)
+        {
+            state.mStiff = false;
+            out.mEnded = true;
+        }
+        if (state.mStiff)
+            state.mTime += dt;
+        out.mStiff = state.mStiff;
+        return out;
+    }
+
+    JPH::Vec3 paralyzePush(JPH::Vec3Arg facing, JPH::Vec3Arg velocity, float push)
+    {
+        const JPH::Vec3 moving(velocity.GetX(), velocity.GetY(), 0.0f);
+        JPH::Vec3 along;
+        if (moving.Length() > 20.0f)
+            along = moving.Normalized();
+        else
+        {
+            const JPH::Vec3 flat(facing.GetX(), facing.GetY(), 0.0f);
+            along = flat.Length() > 1e-4f ? -flat.Normalized() : JPH::Vec3(0.0f, -1.0f, 0.0f);
+        }
+        return along * std::max(0.0f, push);
+    }
+
+    UnheldToppleSettings unheldToppleSettings()
+    {
+        UnheldToppleSettings settings;
+        if (const char* text = tuningText("OPENMW_RAGDOLL_UNHELD_TOPPLE"))
+        {
+            float up = settings.mUpDot, seconds = settings.mSeconds;
+            const int read = std::sscanf(text, "%f,%f", &up, &seconds);
+            if (read >= 1 && up == 0.0f)
+                settings.mSeconds = 0.0f;
+            else
+            {
+                if (read >= 1 && std::isfinite(up))
+                    settings.mUpDot = std::clamp(up, -1.0f, 1.0f);
+                if (read >= 2 && std::isfinite(seconds))
+                    settings.mSeconds = std::max(0.0f, seconds);
+            }
+        }
+        return settings;
+    }
+
+    bool stepUnheldTopple(
+        const UnheldToppleInput& in, const UnheldToppleSettings& settings, float& tippedFor, float dt)
+    {
+        using Mode = ActiveControllerMode;
+        const bool driven = in.mMode
+            && (*in.mMode == Mode::Standing || *in.mMode == Mode::Bracing || *in.mMode == Mode::Stumbling);
+        const bool unheld = settings.mSeconds > 0.0f && in.mPowered && !in.mRootKinematic && driven && in.mKnown
+            && !in.mRecoveryOwns && !in.mRollOwns && !in.mDying && !in.mAirborne && in.mSinceFallDecided >= settings.mAfterDecided;
+        if (!unheld || !(in.mTorsoUpDot < settings.mUpDot))
+        {
+            tippedFor = 0.0f;
+            return false;
+        }
+        tippedFor += dt;
+        if (tippedFor < settings.mSeconds)
+            return false;
+        tippedFor = 0.0f;
+        return true;
     }
 
     bool regripAfterRelease(const RegripInput& in, float delay)

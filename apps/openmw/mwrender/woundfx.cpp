@@ -7,14 +7,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
+#include <unordered_set>
 
 #include <osg/BufferObject>
 #include <osg/Geometry>
 #include <osg/Group>
+#include <osg/NodeVisitor>
 #include <osg/Program>
 #include <osg/StateSet>
 #include <osg/TriangleIndexFunctor>
 #include <osg/Uniform>
+#include <osgUtil/IncrementalCompileOperation>
 
 #include <components/debug/debuglog.hpp>
 #include <components/sceneutil/morphgeometry.hpp>
@@ -28,6 +32,44 @@
 namespace
 {
     constexpr const char* sBindArrayName = "woundBindPosition";
+
+    Shader::ShaderManager::DefineMap woundProgramDefines()
+    {
+        return {
+            { "woundVolumes", MWRender::WoundFxSet::bloodEnabled() ? "2" : "1" },
+            { "woundArmourBold", MWRender::WoundFxSet::armourMarkScale() > 1.01f ? "1" : "0" },
+        };
+    }
+
+    struct WoundProgramCollector : osg::NodeVisitor
+    {
+        std::vector<const osg::Program*> mPrograms;
+
+        WoundProgramCollector()
+            : osg::NodeVisitor(osg::NodeVisitor::TRAVERSE_ALL_CHILDREN)
+        {
+            setNodeMaskOverride(~0u);
+        }
+
+        void collectStateSet(const osg::StateSet* ss)
+        {
+            if (!ss)
+                return;
+            if (const auto* prog = dynamic_cast<const osg::Program*>(ss->getAttribute(osg::StateAttribute::PROGRAM)))
+                mPrograms.push_back(prog);
+        }
+
+        void apply(osg::Node& node) override
+        {
+            collectStateSet(node.getStateSet());
+            traverse(node);
+        }
+
+        void apply(osg::Drawable& drawable) override
+        {
+            collectStateSet(drawable.getStateSet());
+        }
+    };
 
     // Closest point of triangle abc to p as barycentric weights (Ericson,
     // Real-Time Collision Detection 5.1.5).
@@ -219,13 +261,14 @@ namespace MWRender
 
     namespace
     {
-        const std::array<float, 2>& armourMarkSettings()
+        const std::array<float, 3>& armourMarkSettings()
         {
-            static const auto value_tuned = RagdollCore::tuned<std::array<float, 2>>([] {
-                std::array<float, 2> value{ 1.7f, 0.55f };
+            static const auto value_tuned = RagdollCore::tuned<std::array<float, 3>>([] {
+                std::array<float, 3> value{ 1.7f, 0.55f, 0.42f };
                 if (const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_ARMOUR_MARKS"))
-                    std::sscanf(text, "%f,%f", &value[0], &value[1]);
+                    std::sscanf(text, "%f,%f,%f", &value[0], &value[1], &value[2]);
                 value[0] = std::isfinite(value[0]) ? std::clamp(value[0], 0.5f, 3.0f) : 1.0f;
+                value[2] = std::isfinite(value[2]) ? std::clamp(value[2], 0.2f, 1.0f) : 0.42f;
                 value[1] = std::isfinite(value[1]) && value[1] > 0.0f ? value[1] : 2.0f;
                 return value;
             });
@@ -236,6 +279,11 @@ namespace MWRender
     float WoundFxSet::armourMarkScale()
     {
         return armourMarkSettings()[0];
+    }
+
+    float WoundFxSet::helmetDentScale()
+    {
+        return armourMarkSettings()[2];
     }
 
     float WoundFxSet::armourBleedSeverity()
@@ -683,11 +731,7 @@ namespace MWRender
             // FX4 (level 4): the variant with the blood code (woundVolumes=2);
             // levels 1-3 keep theirs exactly.
             if (program)
-                entry->mProgram
-                    = shaderManager.getProgramVariant(program,
-                        { { "woundVolumes", bloodEnabled() ? "2" : "1" },
-                            // ARMOUR_MARKS: darker dents and scored lines
-                            { "woundArmourBold", armourMarkScale() > 1.01f ? "1" : "0" } });
+                entry->mProgram = shaderManager.getProgramVariant(program, woundProgramDefines());
             if (!entry->mProgram)
             {
                 static bool warned = false;
@@ -796,5 +840,66 @@ namespace MWRender
             if (entry.mDrawable.valid())
                 count += entry.mRecords.size();
         return count;
+    }
+
+    void WoundFxSet::prewarm(osg::Node* root, Shader::ShaderManager& shaderManager,
+        osgUtil::IncrementalCompileOperation* ico)
+    {
+        if (!enabled() || !root)
+            return;
+
+        WoundProgramCollector collector;
+        root->accept(collector);
+        if (collector.mPrograms.empty())
+        {
+            const osg::NodePathList paths = root->getParentalNodePaths();
+            if (!paths.empty())
+            {
+                const osg::NodePath& path = paths.front();
+                for (auto it = path.rbegin(); it != path.rend(); ++it)
+                {
+                    if (!(*it)->getStateSet())
+                        continue;
+                    if (const auto* prog = dynamic_cast<const osg::Program*>(
+                            (*it)->getStateSet()->getAttribute(osg::StateAttribute::PROGRAM)))
+                    {
+                        collector.mPrograms.push_back(prog);
+                        break;
+                    }
+                }
+            }
+        }
+        if (collector.mPrograms.empty())
+            return;
+
+        static std::mutex sMutex;
+        static std::unordered_set<const osg::Program*> sPrewarmedBases;
+        static std::unordered_set<const osg::Program*> sPrewarmedVariants;
+
+        std::vector<osg::ref_ptr<osg::Program>> toCompile;
+        const auto defines = woundProgramDefines();
+        {
+            std::lock_guard<std::mutex> lock(sMutex);
+            for (const osg::Program* base : collector.mPrograms)
+            {
+                if (!base || !sPrewarmedBases.insert(base).second)
+                    continue;
+                osg::ref_ptr<osg::Program> variant = shaderManager.getProgramVariant(base, defines);
+                if (variant && sPrewarmedVariants.insert(variant.get()).second)
+                    toCompile.push_back(std::move(variant));
+            }
+        }
+
+        if (ico == nullptr || toCompile.empty())
+            return;
+
+        osg::ref_ptr<osg::Group> carrier = new osg::Group;
+        for (const auto& prog : toCompile)
+        {
+            osg::ref_ptr<osg::Group> holder = new osg::Group;
+            holder->getOrCreateStateSet()->setAttributeAndModes(prog, osg::StateAttribute::ON);
+            carrier->addChild(holder);
+        }
+        ico->add(carrier);
     }
 }

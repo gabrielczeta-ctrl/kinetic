@@ -16,6 +16,7 @@
 #include <components/loadinglistener/loadinglistener.hpp>
 #include <components/misc/convert.hpp>
 #include <components/misc/resourcehelpers.hpp>
+#include <components/physicshelpers/aabb.hpp>
 #include <components/resource/resourcesystem.hpp>
 #include <components/resource/scenemanager.hpp>
 #include <components/sceneutil/positionattitudetransform.hpp>
@@ -149,11 +150,10 @@ namespace
             if (isInterior)
             {
                 const auto transform = object->getTransform();
-                JPH::AABox aabbBounds = object->getShapeInstance()->mCollisionShape->GetLocalBounds();
+                const JPH::AABox aabbBounds
+                    = PhysicsSystemHelpers::getAabb(object->getShapeInstance()->mCollisionShape.GetPtr(), transform);
 
-                osg::Vec3f aabbMin = Misc::Convert::toOsg(aabbBounds.mMin) * transform;
-
-                lowestPoint = std::min(lowestPoint, static_cast<float>(aabbMin.z()));
+                lowestPoint = std::min(lowestPoint, static_cast<float>(aabbBounds.mMin.GetZ()));
             }
 
             const DetourNavigator::ObjectTransform objectTransform{ ptr.getRefData().getPosition(),
@@ -161,7 +161,9 @@ namespace
 
             if (ptr.getClass().isDoor() && !ptr.getCellRef().getTeleport())
             {
-                JPH::AABox aabbBounds = object->getShapeInstance()->mCollisionShape->GetLocalBounds();
+                const JPH::Shape* doorShape = object->getShapeInstance()->mCollisionShape.GetPtr();
+                JPH::AABox aabbBounds = doorShape->GetLocalBounds();
+                aabbBounds.Translate(doorShape->GetCenterOfMass());
 
                 osg::Vec3f aabbMin = Misc::Convert::toOsg(aabbBounds.mMin);
                 osg::Vec3f aabbMax = Misc::Convert::toOsg(aabbBounds.mMax);

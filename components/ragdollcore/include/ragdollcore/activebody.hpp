@@ -131,6 +131,8 @@ namespace RagdollCore
         float mAirborneTime = 0.0f; // seconds since a foot was last grounded
         // Multiplier on the vertical caps (a jump launch needs more than 3 g).
         float mUpCapScale = 1.0f;
+        // True during an active jump window (suppresses ramp-crest downward braking).
+        bool mJumping = false;
         // The whole-body drive (K2_ROOT_FIELD, roottarget.hpp): this share of
         // the horizontal correction acts on every part but a grounded foot,
         // by mass (a field, like gravity: no part pulls another), instead of
@@ -151,6 +153,45 @@ namespace RagdollCore
     };
 
     ActiveBodyOutput computeActiveBodyWrench(const ActiveBodySettings& settings, const ActiveBodyInput& input);
+
+    // Round four, the pelvis hold during a reaction (OPENMW_RAGDOLL_RXN2_PELVIS_HOLD = k;
+    // 0 = off). The pelvis anchor's torque cap is scaled by the root strength
+    // (passiveragdoll.cpp, driveSoftAnchor's torque limit), so a blow that lowers
+    // the strength lets the pelvis pitch under the soft root's position pull
+    // (chest front solid: -29.9 deg at 0.53 s). This factor gives the cap back by
+    // the deficit: x (1 + k (1 - strength)), 1 when the strength is back at 1, and
+    // still 0 at strength 0 (a fall), since the cap keeps its strength factor.
+    // A timed raise was tried and left a late backward lean once it ended.
+    float parsePelvisHold(const char* text);
+    float pelvisHoldScale(float gain, float strength);
+
+    // Guard-movement fix, cause 4 (11-25 video review: guards looked airborne,
+    // legs dangling or in the leap pose, over Balmora's kerbs and canal edges;
+    // play_1125_2326.log PLAY_METRICS air=0.18 with long_flights=3 per 60 s of
+    // running, FALL_GRAB air 0.07-0.35 s on guards). A capsule off the ground
+    // 0.15 s and falling past 100 u/s counted as a ledge jump (LEDGE_LANDING:
+    // the leap pose), and with no foot grounded the air catch gave the upper
+    // body its full support back after 0.12 + 0.1 s, so it hung at capsule
+    // height. For fighting NPCs only (the player keeps today's behaviour):
+    // OPENMW_RAGDOLL_COMBAT_GROUNDING = "on, ledge s, ledge u/s, reach u"
+    // (unset or 0 = as before).
+    struct CombatGroundingSettings
+    {
+        bool mOn = false;
+        float mLedgeTime = 0.15f; // airborne at least this long ...
+        float mLedgeSpeed = -100.0f; // ... and falling faster than this (u/s, negative) for a ledge jump
+        float mReach = 0.0f; // feet reach down this far while the capsule stands and no foot is grounded
+        // How long the air catch waits while the capsule is on the ground (s).
+        float mAirCatchHold = 0.5f;
+    };
+    CombatGroundingSettings parseCombatGrounding(const char* text);
+    // Whether an airborne capsule is a ledge jump: `baseTime` / -100 u/s as
+    // before, the stricter of those and the settings' for a fighting NPC.
+    bool ledgeDropCounts(
+        float airTime, float verticalSpeed, float baseTime, bool combat, const CombatGroundingSettings& settings);
+    // The jump pose's weight for a ledge drop by a fighting NPC: 0 at the
+    // ledge time, full at twice it (a commanded jump stays full).
+    float ledgeDropPoseScale(float airTime, const CombatGroundingSettings& settings);
 }
 
 #endif

@@ -347,9 +347,19 @@ namespace MWClass
 
         MWMechanics::applyElementalShields(ptr, victim);
 
-        const bool blocked = MWMechanics::blockMeleeAttack(ptr, victim, weapon, damage, attackStrength);
-        if (blocked)
-            damage = 0;
+        bool blocked = false;
+        const auto physicalBlock = MWMechanics::evaluatePhysicalCreatureBlock(ptr, victim, attackStrength, damage);
+        if (physicalBlock.mHandled)
+        {
+            blocked = physicalBlock.mBlocked;
+            damage *= physicalBlock.mDamageMultiplier;
+        }
+        else
+        {
+            blocked = MWMechanics::blockMeleeAttack(ptr, victim, weapon, damage, attackStrength);
+            if (blocked)
+                damage = 0;
+        }
 
         MWMechanics::diseaseContact(victim, ptr);
 
@@ -362,7 +372,8 @@ namespace MWClass
     }
 
     void Creature::onHit(const MWWorld::Ptr& ptr, const std::map<std::string, float>& damages, ESM::RefId object,
-        const MWWorld::Ptr& attacker, bool successful, const MWMechanics::DamageSourceType sourceType) const
+        const MWWorld::Ptr& attacker, bool successful, const MWMechanics::DamageSourceType sourceType,
+        bool /*glancingMiss*/) const
     {
         MWMechanics::CreatureStats& stats = getCreatureStats(ptr);
 

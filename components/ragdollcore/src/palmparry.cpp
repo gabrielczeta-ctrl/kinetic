@@ -259,10 +259,11 @@ namespace RagdollCore
             {
                 const PalmThreat& threat = *input.mThreat;
                 // Between the foe's hand and the striking part, read ahead by
-                // the palm's own way out (that point moves at its share of the
-                // striking part's speed about the foe's hand).
+                // the palm's own way out (for incoming bare fists mHand == mStrike,
+                // so `on` aims directly at the incoming fist/wrist!).
                 const JPH::Vec3 on = threat.mHand + (threat.mStrike - threat.mHand) * sAlong;
-                mTarget = withinReach(on + threat.mVelocity * (sAlong * sTravel), input.mShoulder[palm],
+                const float velLead = (threat.mStrike - threat.mHand).LengthSq() < 1.0f ? sTravel : (sAlong * sTravel);
+                mTarget = withinReach(on + threat.mVelocity * velLead, input.mShoulder[palm],
                     input.mArmLength[palm]);
             }
             // Out while the blow is coming, a moment after, and no longer than its hold.
@@ -355,5 +356,134 @@ namespace RagdollCore
             case PalmPhase::Recover: return "recover";
         }
         return "down";
+    }
+
+    BareHandDefenseResult resolveBareHandDefense(const BareHandDefenseInput& input) noexcept
+    {
+        BareHandDefenseResult out;
+        if (!input.mGuardActive || !std::isfinite(input.mFacingDot) || input.mFacingDot < -0.20f)
+            return out;
+
+        const float skill = clamp01(input.mH2hSkill01);
+        const float parrySkill = clamp01(skill + std::max(0.0f, input.mStancePalmBonus));
+        const float fatigue = clamp01(input.mFatigueRatio);
+        const float strain = clamp01(input.mCurrentStrain);
+        const float fatigueStrainMult = 1.0f + 0.75f * (1.0f - std::clamp(fatigue / 0.45f, 0.0f, 1.0f));
+        const float speedFactor = std::clamp(input.mIncomingSpeed / 420.0f, 0.55f, 1.45f);
+
+        const bool palmPhysicalDeflect = input.mPalmOutcome == PalmContactOutcome::Deflect;
+        const bool skillCanDeflectWeapon = input.mIncomingUnarmed
+            || parrySkill >= (input.mTwoHanded ? 0.30f : 0.15f);
+
+        // 1. Timed RMB Palm-Deflect (works on BOTH incoming punches and melee weapons!).
+        if ((palmPhysicalDeflect || input.mTimedWindow) && skillCanDeflectWeapon)
+        {
+            out.mOutcome = BareHandDefenseOutcome::TimedDeflect;
+            out.mHandled = true;
+            out.mBlockedCleanly = true;
+            out.mCounterWindow = 1.35f;
+            out.mAwardH2hXp = true;
+            if (input.mIncomingUnarmed)
+            {
+                out.mDamageScale = 0.0f;
+                out.mImpulseScale = 0.10f;
+                out.mStrainCost = (input.mIncomingHeavy ? 0.12f : 0.07f) * fatigueStrainMult;
+                out.mAttackerLockout = 0.50f + 0.30f * parrySkill;
+                out.mAttackerPushImpulse = 580.0f;
+                out.mWeaponKnock = 22.0f + 12.0f * parrySkill;
+            }
+            else
+            {
+                const float heavy = clamp01((input.mWeaponWeight - 15.0f) / 30.0f);
+                const float baseLeak = palmPhysicalDeflect
+                    ? input.mPalmDamageScale
+                    : std::max(0.0f, 0.24f + 0.14f * heavy + (input.mTwoHanded ? 0.08f : 0.0f) - 0.45f * parrySkill);
+                out.mDamageScale = clamp01(baseLeak);
+                out.mImpulseScale = 0.14f;
+                out.mStrainCost = (input.mTwoHanded ? 0.22f : 0.13f) * fatigueStrainMult;
+                out.mAttackerLockout = std::max(input.mPalmOpen, 0.48f + 0.38f * parrySkill);
+                out.mAttackerPushImpulse = 680.0f;
+                out.mWeaponKnock = std::max(input.mPalmKnock, 24.0f + 14.0f * parrySkill);
+            }
+            return out;
+        }
+
+        // 2. Held RMB Forearm/Cheek Shell against incoming unarmed blows.
+        if (input.mIncomingUnarmed)
+        {
+            out.mHandled = true;
+            // High boxing shell leaves low ribs / abdomen partially open -> rewards body shots!
+            if (input.mIncomingBodyShot)
+            {
+                out.mOutcome = BareHandDefenseOutcome::BodyBypass;
+                out.mBlockedCleanly = false;
+                out.mDamageScale = 0.56f;
+                out.mImpulseScale = 0.52f;
+                out.mStrainCost = 0.16f * fatigueStrainMult;
+                return out;
+            }
+
+            const float baseStrain = (input.mIncomingHeavy ? 0.38f : 0.17f) * speedFactor * fatigueStrainMult
+                * (1.0f - 0.25f * skill);
+            out.mStrainCost = std::clamp(baseStrain, 0.08f, 0.72f);
+
+            // Guard break when arm strain overflows or exhausted defender eats a heavy power blow!
+            if (strain + out.mStrainCost >= 0.99f || (input.mIncomingHeavy && fatigue < 0.15f))
+            {
+                out.mOutcome = BareHandDefenseOutcome::GuardBreak;
+                out.mBlockedCleanly = false;
+                out.mBreaksGuard = true;
+                out.mDamageScale = 0.45f;
+                out.mImpulseScale = 0.85f;
+                return out;
+            }
+
+            out.mOutcome = BareHandDefenseOutcome::ShellBlock;
+            out.mBlockedCleanly = true;
+            // Light/normal punches are completely absorbed; charged heavy power blows
+            // still rattle through for modest 12% bleed damage.
+            out.mDamageScale = input.mIncomingHeavy ? 0.12f : 0.0f;
+            out.mImpulseScale = input.mIncomingHeavy ? 0.34f : 0.22f;
+            return out;
+        }
+
+        // 3. Held RMB bare forearms against melee weapons (no timed deflect):
+        //    only partially softens sharp steel and incurs heavy strain (guard-breakable).
+        out.mHandled = true;
+        const float bladeStrain = (input.mTwoHanded ? 0.52f : 0.34f) * speedFactor * fatigueStrainMult
+            * (1.0f - 0.20f * skill);
+        out.mStrainCost = std::clamp(bladeStrain, 0.20f, 0.85f);
+        if (strain + out.mStrainCost >= 0.99f)
+        {
+            out.mOutcome = BareHandDefenseOutcome::GuardBreak;
+            out.mBreaksGuard = true;
+            out.mDamageScale = std::clamp(0.76f - 0.16f * skill, 0.52f, 0.78f);
+            out.mImpulseScale = 0.85f;
+            return out;
+        }
+        out.mOutcome = BareHandDefenseOutcome::SoftenedBlade;
+        out.mDamageScale = std::clamp(0.62f - 0.18f * skill, 0.40f, 0.65f);
+        out.mImpulseScale = 0.55f;
+        return out;
+    }
+
+    std::string_view bareHandDefenseOutcomeName(BareHandDefenseOutcome outcome) noexcept
+    {
+        switch (outcome)
+        {
+            case BareHandDefenseOutcome::None:
+                return "none";
+            case BareHandDefenseOutcome::TimedDeflect:
+                return "timed_deflect";
+            case BareHandDefenseOutcome::ShellBlock:
+                return "shell_block";
+            case BareHandDefenseOutcome::GuardBreak:
+                return "guard_break";
+            case BareHandDefenseOutcome::BodyBypass:
+                return "body_bypass";
+            case BareHandDefenseOutcome::SoftenedBlade:
+                return "softened_blade";
+        }
+        return "none";
     }
 }

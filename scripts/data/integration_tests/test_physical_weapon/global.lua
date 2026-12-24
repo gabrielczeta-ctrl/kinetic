@@ -645,6 +645,14 @@ local function runPhysicalDefenseScenario(label, expectedOutcome, guardAt, seed)
     -- play value) a guard stops only what it covers, and this dummy holds no
     -- weapon (the cover has its own case, NPCHIT-02).
     ragdoll.setTuning('OPENMW_RAGDOLL_GUARD_COVER', '0')
+    -- The case builds the player's body itself, with its weapon prepared:
+    -- under the play values POWER_PLAYER re-powered the player between the
+    -- previous case's end and prepareEquippedWeapon, which refuses a body
+    -- already built (R3 11-25, trial attacks2: "late could not select
+    -- equipped weapon").
+    ragdoll.setTuning('OPENMW_RAGDOLL_POWER_PLAYER', '0')
+    ragdoll.setPowered(world.players[1], false)
+    coroutine.yield()
     local multiplier = ragdoll.testStepMultiplier()
     if multiplier > 0 then ragdoll.setTestStepActive(true, seed) end
     local player = world.players[1]
@@ -804,6 +812,7 @@ local function runPhysicalDefenseScenario(label, expectedOutcome, guardAt, seed)
     if multiplier > 0 then ragdoll.setTestStepActive(false, 0) end
     ragdoll.setTuning('OPENMW_RAGDOLL_GUARD_COVER', nil)
     ragdoll.setTuning('OPENMW_RAGDOLL_POWER_NPCS', nil)
+    ragdoll.setTuning('OPENMW_RAGDOLL_POWER_PLAYER', nil)
 end
 
 -- The guard up 9 steps before the cut (block: ~19 steps old at the contact),

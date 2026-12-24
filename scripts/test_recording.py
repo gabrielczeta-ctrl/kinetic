@@ -44,17 +44,17 @@ class TestRecording:
         self.metadata = {
             'test': name, 'requested_start_utc': stamp,
             'requested_start_monotonic': time.monotonic(),
-            'capture': 'OpenMW window only', 'video_fps': 15,
+            'capture': 'OpenMW window only', 'video_fps': int(os.environ.get('OPENMW_TEST_VIDEO_FPS', '15')),
             'maximum_seconds': self.MAX_SECONDS, 'maximum_bytes': self.MAX_BYTES,
             'synchronization': 'host receipt timestamps; not exact physics/video frame alignment',
         }
         self.log = self.path.with_suffix('.ffmpeg.log').open('w', encoding='utf-8')
         command = [
             ffmpeg, '-hide_banner', '-loglevel', 'warning', '-n',
-            '-f', 'gdigrab', '-framerate', '15', '-draw_mouse', '0', '-i', 'title=OpenMW',
+            '-f', 'gdigrab', '-framerate', str(self.metadata['video_fps']), '-draw_mouse', '0', '-i', 'title=OpenMW',
             '-an', '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2',
             '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28',
-            '-maxrate', '1800k', '-bufsize', '3600k', '-pix_fmt', 'yuv420p',
+            '-maxrate', os.environ.get('OPENMW_TEST_VIDEO_RATE', '1800k'), '-bufsize', '12M', '-pix_fmt', 'yuv420p',
             '-t', str(self.MAX_SECONDS), '-fs', str(self.MAX_BYTES),
             '-movflags', '+faststart', str(self.path),
         ]

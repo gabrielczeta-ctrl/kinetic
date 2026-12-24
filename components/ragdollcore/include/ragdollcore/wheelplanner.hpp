@@ -37,6 +37,17 @@ namespace RagdollCore
         Recover,
     };
 
+    enum class WheelCutOrigin : std::uint8_t
+    {
+        None,
+        Click,
+        Stroke,
+        Flick,
+        Reverse,
+    };
+
+    const char* wheelCutOriginName(WheelCutOrigin origin);
+
     enum class WheelGuardZone : std::uint8_t
     {
         Middle,
@@ -58,6 +69,10 @@ namespace RagdollCore
         float mStrikeStart = 0.0f;
         float mWeight = 20.0f; // Morrowind weight (fists 0)
         bool mTwoHanded = false;
+        bool mWideSpearGrip = false; // long two-handed haft (spear or staff)
+        // Optional vector from the primary right hand to the off-hand support
+        // grip in the right-hand frame (two-handed hilt/shaft or half-sword).
+        std::optional<JPH::Vec3> mSupportFromHand;
         bool mShort = false; // fists and daggers
         bool mSpearThrusts = false; // every line is the thrust (NPC spears, half-sword)
         bool mSpearSwings = false; // the player's spear swings the lines
@@ -68,8 +83,9 @@ namespace RagdollCore
     struct WheelActor
     {
         bool mPlayer = true;
-        float mSkill = 100.0f; // the weapon skill (chains from 50)
+        float mSkill = 100.0f; // the weapon skill (chains from 50; full cadence at 100+)
         float mControl = 1.0f; // 0..1: skill, Agility, Luck, fatigue
+        float mFatigue = 1.0f; // current / base fatigue 0..1 (drags cadence & cuts chaining when exhausted)
         float mResponse = 1.0f; // the weapon's response, x the attack speed (K2_WEAPON_PACE)
         std::uint64_t mSerial = 0; // the actor's draws (NPC feints)
         float mSideTurn = 0.0f; // a sideways cut's extra chest turn, x the keys' (K2_SIDE_TURN)
@@ -117,10 +133,67 @@ namespace RagdollCore
         // 0 = the zone's place, as before.
         float mParrySteer = 0.0f;
         bool mHeldRecover = false; // a finished cut recovers with the button held (K2_HELD_RECOVER, B14)
+        // The route waits for the arm (K2_ARM_LEASH; play 12-17: "all attacks
+        // pass through the crosshair if the slash is straight"). A click's
+        // wind-up and cut are planned in about 0.25 s, the arm takes twice
+        // that: the commanded blade was at the cut's end while the real one
+        // was still winding up, so the real blade went straight from there
+        // to the end pose - never to the chamber across the body, never
+        // along the aimed plane (AIM-05: the backhand's real tip wound up 51
+        // degrees left of the crosshair, not 91, and crossed it 19 degrees
+        // high; with 0.3, 0.8, 0.1 it wound up 109 left and crossed 7 high,
+        // as fast). With this the route moves on at full pace while the real
+        // tip is within `free` blade lengths of the commanded one, slowing
+        // to `floor` of its pace at `full` blade lengths: the command stays
+        // a set lead ahead, far enough to keep the arm at full drive, near
+        // enough that the blade follows the planned path. The player's
+        // swings only (not thrusts, fists or NPCs). full <= free = off.
+        float mArmLeashFree = 0.0f, mArmLeashFull = 0.0f, mArmLeashFloor = 0.25f;
+        // The wait is the cut's (play 12-20, "janky as hell": in a wind-up
+        // that followed a cut the wait held the route near its start while
+        // the hand-over ran out by its clock, so the blade stood up at the
+        // wind-up's half-way key and crept on from there). 1 = a wind-up
+        // from the guard waits too, a hand-over from a cut does not; 2 =
+        // every wind-up waits, as before.
+        int mArmLeashWind = 0;
+        // The commanded blade is never more than this ahead of the real one
+        // in a cut (degrees, by the tips' gap; play 12-20 with the wait off:
+        // the route was at the cut's end in 4 steps and the blade turned to
+        // it the nearest way - for a left-to-right cut behind and below the
+        // player, 139 degrees one-handed and 172 two-handed - and 31 of 37
+        // level cuts missed the crosshair by a median 20 to 25 degrees).
+        // Past it the route stands still, with no floor: well under a half
+        // turn, the nearest way is the route's way. Not once the cut is 0.5 s
+        // late (a blade held by a shield or a wall). 0 = the floor only.
+        float mArmLeashLead = 0.0f;
+        // The same for a click's swing (K2_CLICK_LEASH; user 12-21, "too
+        // heavy ... bordering on unresponsive"): free, full, floor and lead.
+        // Full <= free = a click waits as a held stroke does.
+        float mClickLeashFree = 0.0f, mClickLeashFull = 0.0f, mClickLeashFloor = 0.25f, mClickLeashLead = 0.0f;
+        // A held stroke runs on into the next wind-up, or flicks away to
+        // one, once the cut's place has reached this (play 12-20: all 33
+        // hand-overs of a session were held run-ons, begun 7 to 12 steps
+        // into the cut by the mouse's travel with the blade at mid-arc; a
+        // click has asked the place since 12-18). 0 = by the mouse alone.
+        float mRunOnPlace = 0.0f;
+        // A chain's wind-up goes straight from where the blade is to its
+        // chamber, not by the wind-up's half-way key (play 12-20: after a
+        // right-to-left cut the blade stood up over the head before it
+        // went to the left shoulder). False = the outer half of the
+        // wind-up's own way, as before.
+        bool mChainStraight = false;
+        // K2_SWING_WIDE: the hand's path through a swing is this much wider
+        // (play 12-20, "arms/elbows stuck so close to the chest": in a level
+        // cut the hand travelled 0.45 m and the tip 2 m, the wrist did the
+        // swing). 0 = the lines as written.
+        float mSwingWide = 0.0f;
         float mTwoHandReach = 1.0f; // the arm's share a two-handed grip reaches with (K2_TWO_HAND_REACH, B6)
         // An NPC's combo (K2_NPC_COMBO): the chance of a second cut at skill
         // 100, and of a third after a second.
         float mComboSecond = 0.0f, mComboThird = 0.0f;
+        // Remaining blows allowed in the current NPC quick flurry (< 0 = uncapped,
+        // 0 = flurry full/cooling down, 1..3 = cap combined tactics + wheel chains at 3).
+        int mComboMaxFollowUps = -1;
         // The cut's path marks where the blade first meets a foe's body of
         // this radius (K2_AIM_PREVIEW, units; 0 = no mark).
         float mPreviewFoeRadius = 0.0f;
@@ -128,6 +201,22 @@ namespace RagdollCore
         // weapon around to aim, "mainly ... stab incoming attackers"): the
         // player's stance circle, mouse counts; 0 = sStanceRadius.
         float mStanceRadius = 0.0f;
+        // K2_REVERSE_CUT: a stroke straight back through the middle cuts from
+        // the charged side before crossing into the opposite wind-up. Speed 0 = off.
+        float mReverseCutSpeed = 0.0f;
+        float mReverseCutShare = 0.4f;
+        float mReverseCutDegrees = 35.0f;
+        // Protect committed 1-click swings from self-interrupting when the player
+        // clicks rapidly: in-flight click Wind or Cut (< mClickCommitCut) finishes
+        // first and queues the follow-up click cleanly (0 = legacy immediate chain).
+        float mClickCommitCut = 0.0f;
+        // When true (live player input via RagdollTapDrag), quick-click attacks
+        // arrive explicitly via WheelInput::mClickTap instead of mHeld release:
+        //   - Releasing an undragged hold (> 500 ms) cancels cleanly without firing
+        //     an accidental click swing (except K2_POINT_AIM spear point thrust).
+        //   - Mid-swing clicks (Wind, Cut, or slash Recover before returning to
+        //     WheelStage::Guard) are ignored rather than queued or cutting short.
+        bool mExplicitClickTap = false;
         // K2_FLICK_CHAIN (user bookmark 11-05: "chop chop chop hack hack slash
         // slash like crazeyyy right now its capped by how we release the click
         // and click again"): the button held, a finished cut (or its return)
@@ -156,23 +245,8 @@ namespace RagdollCore
         // the dagger, a press chains from any stage at any skill. A wind-up
         // of 0 = the weapon's weight pace and the skill 50 chain rule.
         float mSpearThrustWind = 0.0f, mSpearThrustCut = 0.0f, mSpearThrustReturn = 0.0f;
-        // K2_FISTS (user 11-05: "I can only move 1 hand and its impossible to
-        // aim"): with bare fists a held drag to the left throws the left fist
-        // (FIST-02's punch, at the crosshair) and the right stays on guard; a
-        // drag to the right winds the right fist up as before.
-        bool mFistSides = false;
-        // FIST-05 (K2_FIGHT_NIGHT; user 11-07: "something like fight night
-        // fistfighting"): with bare fists the player's press is a flick - a
-        // held drag does not steer, its release throws the punch its
-        // direction picks (fistcontrol classifyFlick), with either hand,
-        // powered by its length; a press without a drag throws the next
-        // straight of the jab-cross alternation.
-        bool mFightNight = false;
-        // FIST-06 (K2_FIST_STEER; user 11-12: "when I click and hold with
-        // fists nothing happens"): with bare fists the player's hands are
-        // steered (fiststeer.hpp) - the right fist's held place and its
-        // punches come in WheelInput (mFistHold, mFistPunch) and the press
-        // itself is not read here: no stance circle, no flick, no click.
+        // FIST-06 (K2_FIST_STEER): right-hand punches may still be fed to WheelPlanner
+        // in legacy/unit tests; bare-hand runtime uses FistStrikePlanner.
         bool mFistSteer = false;
         // K2_FIST_TRUE (user 11-16: "the fists feel wobbly and they are not
         // straight/weighted at all"): the player's fist holds this long at
@@ -185,6 +259,7 @@ namespace RagdollCore
         // least seconds and its wind-up's share of a quick punch's (0 = as
         // it was: woundStrikeSeconds, woundWindShare).
         float mFistWoundCut = 0.0f, mFistWoundWind = 0.0f;
+        UnarmedStance mUnarmedStance = UnarmedStance::Boxing;
         // K2_THRUST_KEEP (radians; user 11-06, the spear: "a thrust wind-up
         // that stays a thrust"): the player's long haft (spear, staff) wound
         // up on the thrust line commits as a thrust for any stroke within this
@@ -252,10 +327,13 @@ namespace RagdollCore
         std::optional<JPH::Vec3> mThreatStrike;
         JPH::Vec3 mThreatVelocity = JPH::Vec3::sZero();
         bool mNativeStarted = false; // Morrowind's attack began this step (a tap)
+        bool mClickTap = false; // explicit quick-click tap pulse (RagdollTapDrag::QuickAttack)
         bool mArmTrapped = false; // an NPC's weapon hand behind its back: a click waits
         JPH::Vec3 mHandVelocity = JPH::Vec3::sZero(); // measured, chest-centre frame (the momentum chains carry)
         float mArmLength = 55.0f;
         std::optional<JPH::Vec3> mShoulder; // the weapon arm's shoulder, chest-centre frame (K2_CUT_REACH)
+        std::optional<JPH::Vec3> mSupportShoulder; // the support (left) arm's shoulder, chest-centre frame
+        float mSupportArmLength = 0.0f; // <= 0 defaults to mArmLength
         float mSinceParryWon = 1e9f; // seconds since this fighter won a parry
         bool mNpcRiposteReady = false; // an NPC's AI granted a riposte
         // Part 4.
@@ -285,6 +363,7 @@ namespace RagdollCore
         float mRoll = 0.0f; // the side tilt (the sword shoulder up or down)
         float mThrustDrive = 0.0f; // the thrust's drive as the body takes it (-0.35..1)
         float mLow = 0.0f; // the low stance 0..1 (the knees bend with it)
+        float mHigh = 0.0f; // the high stance 0..1 (the chest lifts for overhead swings)
         // The torso assist's own share (the guard learns the chest's place
         // only with it at rest).
         float mAssistTwist = 0.0f, mAssistLean = 0.0f, mAssistRoll = 0.0f;
@@ -330,6 +409,13 @@ namespace RagdollCore
         // Takes the arm from where the hand is (a draw, the end of a block or
         // a get-up): it eases to the guard through the return.
         void take(const ChamberPose& taken);
+        // ROLL_STRIKE (play 12-17: "start charging their attack so when they
+        // get out of a roll they attack immediately"): the attack asked for
+        // during a roll begins as the arm is handed back - a click from the
+        // pose just taken, with no return to the guard first, the button up
+        // or still down. After take().
+        void primeFromRoll();
+        bool rollPrimed() const { return mRollPrimed; }
 
         // One physics step. The pose is in the chest-centre frame. `aim`
         // null: the keyed lines.
@@ -346,6 +432,7 @@ namespace RagdollCore
         float shownU() const { return mShownU; }
         bool autoAttack() const { return mAuto; }
         bool blocking() const { return mBlocking; }
+        bool recoveringFromBlock() const { return mRecoverFromBlock; }
         bool chaining() const { return mChainFrom.has_value(); }
         float sinceRelease() const { return mReleased; }
         // The line in play (the nearer of the two), -1 in the guard.
@@ -361,6 +448,29 @@ namespace RagdollCore
         // The step's aim (steering applied), from the last wind-up or cut.
         const WheelAim& aim() const { return mAim; }
         int comboLeft() const { return mComboLeft; } // an NPC's cuts still to chain
+        bool comboQueued() const { return mClickQueued && mComboClick; } // 1-frame handoff into a queued combo cut
+        // R3 order 3 (STRIKE_OPENER): called from the click hook, the NPC
+        // click being made opens an exchange: no feint, a wind-up of at least
+        // `minWind` seconds. Its combo still chains and draws.
+        void markNpcOpener(float minWind)
+        {
+            mOpenerNext = true;
+            mOpenerMinWind = minWind;
+        }
+        // K2_THREAT: per-swing NPC pacing (full wind-up on openings vs quick cut).
+        void setNpcStrikePace(float windScale, float chamberHoldScale, float cutTimeScale, float minWindCap,
+            float releaseHoldScale = 1.0f)
+        {
+            mNpcWindScale = windScale;
+            mNpcChamberHoldScale = chamberHoldScale;
+            mNpcCutTimeScale = cutTimeScale;
+            mNpcMinWindCap = minWindCap;
+            mNpcReleaseHoldScale = releaseHoldScale;
+        }
+        const Pace& lastPace() const { return mLastPace; }
+        bool openerSwing() const { return mOpenerSwing; }
+        // The last click's read: first motion to mid-cut (s), at its pace.
+        float clickRead() const { return mClickRead; }
         float steerX() const { return mSteerX; }
         float steerY() const { return mSteerY; }
         // The player's thrust drive this step (THRUST-02: the body's share).
@@ -393,11 +503,25 @@ namespace RagdollCore
         float drivePhase() const { return mDrivePhase; }
         const WheelTrunk& trunk() const { return mTrunk; }
         // Contacts count as a swing: held, within 0.4 s of a release, or in a cut.
-        bool swinging(bool held) const { return held || mReleased < 0.4f || mStage == WheelStage::Cut; }
+        // R3 order 3 (OPENMW_RAGDOLL_STRIKE_GUARD_CONTACT, 0 = as before): an
+        // NPC's `held` is its vanilla attack, true from the attack's start
+        // while the wheel still sits at the guard until the release clicks it;
+        // that guard blade is no swing (research 11-25: 33 of the 65 blows on
+        // the player in the 18:30 fight, median 151 u/s, came before any cut
+        // the player could see or parry).
+        bool swinging(bool held) const
+        {
+            if (mNpcGuardNoSwing && mStage == WheelStage::Guard)
+                return false;
+            return held || mReleased < 0.4f || mStage == WheelStage::Cut;
+        }
         std::uint64_t swing() const { return mSwing; }
         // Diagnostics and the old path's published fields.
         float stanceX() const { return mStanceX; }
         float stanceY() const { return mStanceY; }
+        float strokeSpeed() const;
+        WheelCutOrigin lastCutOrigin() const { return mLastCutOrigin; }
+        const char* lastCutBegan() const { return wheelCutOriginName(mLastCutOrigin); }
         bool snapCut() const { return mSnapCut; }
         bool playerRiposte() const { return mPlayerRiposte; }
         float chainFlowGain() const { return mChainFlowGain; }
@@ -412,8 +536,12 @@ namespace RagdollCore
         float pointTrimY() const { return mPointTrimY; }
 
     private:
-        void beginCut(float sx, float sy, bool snap, float progress, const WheelStriker& striker);
+        struct StepWork;
+
+        void beginCut(float sx, float sy, bool snap, float progress, const WheelStriker& striker,
+            WheelCutOrigin origin = WheelCutOrigin::Stroke);
         void startChain(float momentumShare, float dt);
+        void clearReverseRun();
 
         WheelStage mStage = WheelStage::Guard;
         float mAngle = 0.0f, mCutAngle = 0.0f;
@@ -433,6 +561,14 @@ namespace RagdollCore
         float mCutStrokeX = 0.0f, mCutStrokeY = 0.0f; // the cut stroke's direction
         float mCutAccX = 0.0f, mCutAccY = 0.0f;
         float mCutTravel = 0.0f, mInwardPending = 0.0f;
+        // K2_REVERSE_CUT: raw-drag back run from P0 (px is held outside the circle).
+        bool mRevActive = false;
+        float mRevR0 = 0.0f;
+        float mRevBackX = 0.0f, mRevBackY = 0.0f;
+        float mRevDragX = 0.0f, mRevDragY = 0.0f;
+        float mRevPeakBack = 0.0f;
+        float mRevIdle = 0.0f;
+        WheelCutOrigin mLastCutOrigin = WheelCutOrigin::None;
         bool mSnapCut = false;
         float mCutOverflow = 0.0f;
         float mLastCutAlong = 0.0f;
@@ -448,8 +584,13 @@ namespace RagdollCore
         bool mChainFlowPending = false;
         float mChainFlowGain = 0.0f;
         std::optional<JPH::Quat> mChainWayTarget;
+        // mChainStraight, decided once per hand-over: straight to the chamber, or by the wind-up's
+        // half-way key when the nearest way would take the blade through the body.
+        std::optional<bool> mChainStraightNow;
         bool mWaitRecover = false;
         bool mClickQueued = false;
+        bool mRollPrimed = false; // ROLL_STRIKE: the queued click starts from the pose taken
+        bool mRollSwing = false; // ... and plays as a click with the button still down
         bool mPlayerRiposte = false;
         bool mRiposteAttack = false;
 
@@ -457,6 +598,7 @@ namespace RagdollCore
         std::optional<ChamberPose> mRecoverFrom, mLastPose, mPrevPose;
         float mReturnTime = 0.4f;
         bool mBlocking = false;
+        bool mRecoverFromBlock = false;
         ChamberPose mBlockFrom;
         float mBlockTime = 0.0f;
         WheelGuardZone mBlockZone = WheelGuardZone::Middle;
@@ -496,25 +638,31 @@ namespace RagdollCore
         std::optional<float> mTwistCut; // the chest's turn taken ahead in a cut (K2_CUT_LEAD)
         float mHipCap = 0.45f; // the hips' turn cap in play (K2_CUT_HIP_CAP, eased)
         bool mCutDone = false; // this cut reached its end (B14)
+        bool mLeashed = false; // this step the route waited for the arm (K2_ARM_LEASH)
+        float mCutLate = 0.0f; // s since the cut's clock ran out while it is still a cut
         int mComboLeft = 0; // an NPC's cuts still to chain in this attack
         bool mComboClick = false; // the queued click is the combo's
+        bool mComboSwing = false; // the active click swing is a queued 2nd/3rd combo cut
+        bool mOpenerNext = false, mOpenerSwing = false; // STRIKE_OPENER
+        float mOpenerMinWind = 0.0f;
+        float mNpcWindScale = 1.0f;
+        float mNpcChamberHoldScale = 1.0f;
+        float mNpcCutTimeScale = 1.0f;
+        float mNpcMinWindCap = 1.0f;
+        float mNpcReleaseHoldScale = 1.0f;
+        Pace mLastPace;
+        float mClickRead = 0.0f;
+        bool mNpcGuardNoSwing = false; // an NPC under STRIKE_GUARD_CONTACT (set each step)
         float mHeldDone = 0.0f; // held since then
         float mAssistTwist = 0.0f, mAssistLean = 0.0f, mAssistRoll = 0.0f;
         float mFoeTwist = 0.0f, mFoeLean = 0.0f;
         float mGuardOpen = 0.0f;
         float mMomentumHaste = 1.0f; // K2_MOMENTUM_WIND, this step
         float mFlickX = 0.0f, mFlickY = 0.0f; // K2_FLICK_CHAIN: drag since the cut finished
-        bool mLeftArmed = true; // K2_FISTS: a left drag may throw the left fist
-        float mLeftRearm = 0.0f; // counts dragged back right since it was thrown
-        bool mLeftThrown = false; // this press threw the left fist (its release is no click)
-        // FIST-05: the press's flick, the next straight's hand, the right punch's power.
-        float mFightRight = 0.0f, mFightUp = 0.0f;
-        std::optional<FlickPunch> mFightPending; // thrown while its hand was busy
-        float mFightPendingAge = 0.0f;
-        bool mNextStraightLeft = true;
-        float mSinceFightPunch = 1e9f;
         float mPunchPower = 0.0f;
         bool mPunchWound = false; // K2_FIST_STEER: the punch was thrown from a held fist
+        float mPunchCoilPrewound = 0.0f; // 0..1 actual visual coil achieved while holding
+        bool mPunchRapidCombo = false; // Mode 5 spammable single-button combo beat
         PunchKind mPunchKind = PunchKind::Straight; // ... and its kind (K2_FIST_WOUND)
         bool mFistHeld = false; // ... the last step showed a held fist
         std::optional<ChamberPose> mFistHoldFrom; // ... taken from here over 0.12 s

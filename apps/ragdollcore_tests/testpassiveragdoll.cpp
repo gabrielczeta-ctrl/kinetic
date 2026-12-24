@@ -1,8 +1,9 @@
 #include "fixtures.hpp"
 
+#include <ragdollcore/armtarget.hpp>
 #include <ragdollcore/controller.hpp>
 #include <ragdollcore/contact.hpp>
-#include <ragdollcore/gaitcontroller.hpp>
+#include <ragdollcore/twoboneik.hpp>
 #include <ragdollcore/passiveragdoll.hpp>
 #include <ragdollcore/scenario.hpp>
 #include <ragdollcore/weaponalignment.hpp>
@@ -422,6 +423,56 @@ namespace
             EXPECT_TRUE(rebased->mUpperOffset.IsClose(geometry->mUpperOffset, 0));
             EXPECT_TRUE(rebased->mLowerOffset.IsClose(geometry->mLowerOffset, 0));
             EXPECT_TRUE(rebased->mHingeAxis.IsClose(geometry->mHingeAxis, 0));
+        }
+    }
+
+    // 12-15: a weapon drawn rebuilds the body from the live pose on the standing
+    // pose's joint frames; a knee 3 degrees off the hinge's plane lost its geometry
+    // (no left-leg kick until the next rebuild).
+    TEST_F(PassiveRagdollTest, hingeLegGeometrySurvivesAKneeBuiltSlightlyOffItsPlane)
+    {
+        using namespace RagdollCore;
+        auto profile = RagdollCoreTest::makeProfile();
+        profile.mBodies.push_back(profile.mBodies[1]);
+        profile.mBodies[2].mName = profile.mBodies[2].mBone = "foot";
+        profile.mBodies[2].mParentBody = "torso";
+        profile.mBodies[0].mMassFraction = 0.4f;
+        profile.mBodies[1].mMassFraction = profile.mBodies[2].mMassFraction = 0.3f;
+        for (std::size_t i = 1; i < 3; ++i)
+            profile.mBodies[i].mConstraint->mDeriveFrameFromSkeleton = true;
+        auto& knee = *profile.mBodies[1].mConstraint;
+        knee.mType = ConstraintType::Hinge;
+        knee.mHingeMinAngle = -0.05f;
+        knee.mHingeMaxAngle = 2.0f;
+        auto standing = RagdollCoreTest::makeSkeleton();
+        standing.mBones[0].mModelTransform = { JPH::Vec3(0, 0, 25), JPH::Quat::sIdentity() };
+        standing.mBones[1].mModelTransform = { JPH::Vec3(0, 0.5f, 15), JPH::Quat::sIdentity() };
+        standing.mBones.push_back({ "foot", 1, { JPH::Vec3(0, -1, 3), JPH::Quat::sIdentity() } });
+        BuildOptions options;
+        options.mObjectLayer = sObjectLayer;
+        options.mFrameSkeleton = &standing;
+        std::optional<HingeLegGeometry> straight;
+        for (const float degrees : { 0.0f, 3.2f, 15.0f })
+        {
+            auto live = standing;
+            live.mBones[1].mModelTransform.mRotation
+                = JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), JPH::DegreesToRadians(degrees));
+            auto created = createPassiveRagdoll(mPhysics, live, profile, options, {}, 7, 1234);
+            ASSERT_TRUE(created.isValid());
+            ASSERT_TRUE(created.mRagdoll->addToPhysicsSystem());
+            const auto geometry = created.mRagdoll->getHingeLegGeometry(0, 1, 2);
+            if (degrees > 10.0f)
+            {
+                EXPECT_FALSE(geometry);
+                continue;
+            }
+            ASSERT_TRUE(geometry) << degrees;
+            EXPECT_TRUE(geometry->mLowerRotation.IsNormalized());
+            if (!straight)
+                straight = geometry;
+            EXPECT_NEAR(geometry->mLowerOffset.Length(), straight->mLowerOffset.Length(), 1e-4f);
+            EXPECT_NEAR(geometry->mMinimumAngle, straight->mMinimumAngle, 0.01f);
+            EXPECT_NEAR(geometry->mMaximumAngle, straight->mMaximumAngle, 0.01f);
         }
     }
 
@@ -3799,6 +3850,143 @@ namespace
         RagdollCore::RagdollSolverImpulse impulse;
         ASSERT_TRUE(ragdoll.endSolverImpulseMeasurement(dt, impulse));
         EXPECT_FALSE(impulse.mVelocityLimitTouched);
+    }
+
+    TEST_F(PassiveRagdollTest, bonemoldShieldLowReadyGuardDoesNotPopArmUpFromTrunkSelfCollision)
+    {
+        auto skeleton = RagdollCore::makeScenarioHumanoidSkeleton();
+        auto profile = RagdollCore::makeScenarioHumanoidProfile();
+        const auto findBody = [&](std::string_view name) -> std::size_t {
+            for (std::size_t i = 0; i < profile.mBodies.size(); ++i)
+                if (profile.mBodies[i].mName == name)
+                    return i;
+            return profile.mBodies.size();
+        };
+        const std::size_t frame = findBody("left_clavicle");
+        const std::size_t shoulder = findBody("left_upper_arm");
+        const std::size_t forearm = findBody("left_forearm");
+        const std::size_t hand = findBody("left_hand");
+        ASSERT_LT(hand, profile.mBodies.size());
+
+        // Test all 3 axis orientations of the exact bonemold_shield AABB (23.46, 27.35, 8.11)
+        // starting from a raised forward arm (run1h) transitioning to 1st-person low-ready guard.
+        const std::array<std::pair<const char*, JPH::Vec3>, 3> variants{ {
+            { "X_along_Z_thin", JPH::Vec3(8.11375f, 27.348f, 23.4632f) },
+            { "Y_wide_X_inward", JPH::Vec3(27.348f, 8.11375f, 23.4632f) },
+            { "X_raw_box", JPH::Vec3(23.4632f, 27.348f, 8.11375f) },
+        } };
+        for (const auto& [label, extents] : variants)
+        {
+            auto skel = RagdollCore::makeScenarioHumanoidSkeleton();
+            auto prof = RagdollCore::makeScenarioHumanoidProfile();
+            const JPH::Quat bipedToScenario = JPH::Quat::sRotation(JPH::Vec3::sAxisY(), 1.5707963f);
+            const JPH::Vec3 off = bipedToScenario * JPH::Vec3(14.5306f, 4.3438f, 2.35321f);
+            RagdollCore::SkeletonBone sb;
+            sb.mName = "equipped_shield";
+            sb.mParent = static_cast<int>(forearm);
+            sb.mModelTransform = skel.mBones[forearm].mModelTransform;
+            sb.mModelTransform.mTranslation += sb.mModelTransform.mRotation * off;
+            skel.mBones.push_back(sb);
+
+            RagdollCore::BodyProfile sh;
+            sh.mName = sh.mBone = "equipped_shield";
+            sh.mParentBody = "left_forearm";
+            float bf = 0.0f;
+            for (const auto& b : prof.mBodies) bf += b.mMassFraction;
+            const float sc = 1.4f / (75.0f + 1.4f);
+            for (auto& b : prof.mBodies) b.mMassFraction *= 1.0f - sc;
+            sh.mMassFraction = sc * bf;
+            sh.mShape.mType = RagdollCore::ShapeType::Box;
+            sh.mShape.mHalfExtents = extents;
+            sh.mSelfCollisionGroup = prof.mBodies[forearm].mSelfCollisionGroup;
+            sh.mConstraint = RagdollCore::ConstraintProfile{};
+            sh.mConstraint->mChildAnchor = -off;
+            sh.mConstraint->mNormalHalfConeAngle = 0;
+            sh.mConstraint->mPlaneHalfConeAngle = 0;
+            sh.mConstraint->mTwistMinAngle = 0;
+            sh.mConstraint->mTwistMaxAngle = 0;
+            sh.mConstraint->mMotor.mMaximumTorque = 0;
+            prof.mBodies.push_back(sh);
+
+            RagdollCore::BuildOptions opt;
+            opt.mObjectLayer = sObjectLayer;
+            opt.mTotalMass = 76.4f;
+            opt.mRootPosition = JPH::RVec3(0.0, 0.0, 100.0);
+            auto cr = RagdollCore::createPassiveRagdoll(mPhysics, skel, prof, opt, {}, 7, 1234);
+            ASSERT_TRUE(cr.isValid());
+            auto& rg = *cr.mRagdoll;
+            ASSERT_TRUE(rg.addToPhysicsSystem());
+            rg.setRootKinematic(true);
+            rg.setSwingTwistJointLimits(shoulder, 2.3f, 2.0f, -1.3f, 1.3f);
+            for (const std::size_t b : { shoulder, forearm, hand })
+            {
+                rg.setMotorSpring(b, 35.0f, 1.0f);
+                rg.setMotorMaximumTorque(b, prof.mBodies[b].mConstraint->mMotor.mMaximumTorque * 80.0f);
+            }
+            RagdollCore::RagdollPose bp;
+            ASSERT_TRUE(rg.captureModelPose(bp));
+            const auto hg = rg.getHingeLegGeometry(shoulder, forearm, hand);
+            ASSERT_TRUE(hg);
+            const float len = RagdollCore::hingeChainReachRange(*hg)->second;
+            constexpr float dt = 1.0f / 60.0f;
+            JPH::TempAllocatorImpl alloc(1024 * 1024);
+            JPH::JobSystemSingleThreaded job(JPH::cMaxPhysicsJobs);
+            std::optional<JPH::Vec3> pEP;
+            std::optional<JPH::Quat> pER;
+            for (int step = 0; step < 180; ++step)
+            {
+                RagdollCore::RagdollPose cur;
+                ASSERT_TRUE(rg.captureModelPose(cur));
+                RagdollCore::RagdollPose drv = bp;
+                const auto sw = rg.getWorldBodyPosition(cur, shoulder);
+                const JPH::RVec3 tw = step < 30
+                    ? *sw + JPH::RVec3(JPH::Vec3::sAxisY() * (0.65f * len) - JPH::Vec3::sAxisX() * (0.05f * len)
+                          + JPH::Vec3::sAxisZ() * (0.35f * len))
+                    : *sw + JPH::RVec3(JPH::Vec3::sAxisY() * (0.42f * len) + JPH::Vec3::sAxisX() * (0.02f * len)
+                          + JPH::Vec3::sAxisZ() * (-0.35f * len));
+                const JPH::Vec3 bw = (-JPH::Vec3::sAxisX() * 0.25f - JPH::Vec3::sAxisZ() * 1.15f).Normalized();
+                RagdollCore::ArmTargetInput in;
+                in.mShoulderBodyIndex = shoulder;
+                in.mElbowBodyIndex = forearm;
+                in.mHandBodyIndex = hand;
+                in.mTargetHandPosition = *rg.getModelPosition(tw);
+                in.mPreferredBendDirection = *rg.getModelVector(bw);
+                in.mBendPreferenceWeight = 2.2f;
+                in.mWeight = 1.0f;
+                in.mHingeGeometry = hg;
+                in.mShoulderGeometry = rg.getSwingTwistJointGeometry(shoulder);
+                if (step >= 30)
+                {
+                    in.mPreviousElbowPosition = pEP;
+                    in.mPreviousElbowRotation = pER;
+                    in.mRollContinuityWeight = 0.25f;
+                    in.mTwistContinuityWeight = 1.0f;
+                    in.mMaximumElbowStep = 250.0f * dt;
+                }
+                const auto sol = RagdollCore::applyArmTargetPose(
+                    drv.mBodyTransforms, bp.mBodyTransforms, cur.mBodyTransforms, frame, in);
+                ASSERT_TRUE(sol && sol->mApplied);
+                if (step >= 30)
+                {
+                    pEP = sol->mElbowPosition;
+                    pER = sol->mElbowRotation;
+                }
+                ASSERT_TRUE(rg.driveToPoseUsingMotors(drv));
+                ASSERT_EQ(mPhysics.Update(dt, 1, &alloc, &job), JPH::EPhysicsUpdateError::None);
+            }
+            RagdollCore::RagdollPose st;
+            ASSERT_TRUE(rg.captureModelPose(st));
+            const auto sp = rg.getWorldBodyPosition(st, shoulder);
+            const auto hp = rg.getWorldBodyPosition(st, hand);
+            ASSERT_TRUE(sp && hp) << label;
+            const float handDz = static_cast<float>(hp->GetZ() - sp->GetZ());
+            const float handDx = static_cast<float>(hp->GetX() - sp->GetX());
+            const float handDy = static_cast<float>(hp->GetY() - sp->GetY());
+            EXPECT_NEAR(handDz, -0.35f * len, 3.0f) << label;
+            EXPECT_NEAR(handDx, 0.02f * len, 3.0f) << label;
+            EXPECT_NEAR(handDy, 0.42f * len, 3.0f) << label;
+            rg.removeFromPhysicsSystem();
+        }
     }
 
 }

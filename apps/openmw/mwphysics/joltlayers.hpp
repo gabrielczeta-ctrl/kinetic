@@ -59,6 +59,12 @@ namespace MWPhysics
         // the ordinary ACTOR capsule, and queries that look for actors include
         // this layer where they mean "a body that is present".
         static constexpr JPH::ObjectLayer POWERED_ACTOR = 1 << 12;
+
+        // Passive corpse ragdoll bodies. Separated from DEBRIS (where dead
+        // actors' disabled standing capsules live) so living ragdolls never
+        // hit an invisible standing cylinder over a corpse, while weapons and
+        // striking fists can still physically hit the corpse limbs on the floor.
+        static constexpr JPH::ObjectLayer CORPSE_RAGDOLL = 1 << 13;
     }
 
     enum CollisionMask
@@ -95,6 +101,7 @@ namespace MWPhysics
                 case Layers::SENSOR:
                     return BroadPhaseLayers::SENSOR;
                 case Layers::DEBRIS:
+                case Layers::CORPSE_RAGDOLL:
                     return BroadPhaseLayers::DEBRIS;
                 case Layers::ACTOR:
                 case Layers::PROJECTILE:
@@ -138,13 +145,16 @@ namespace MWPhysics
                 case Layers::PROJECTILE:
                 case Layers::POWERED_ACTOR:
                     return broadPhaseLayer == BroadPhaseLayers::WORLD || broadPhaseLayer == BroadPhaseLayers::MOVING
-                        || broadPhaseLayer == BroadPhaseLayers::SENSOR;
+                        || broadPhaseLayer == BroadPhaseLayers::SENSOR || broadPhaseLayer == BroadPhaseLayers::DEBRIS;
                 case Layers::DOOR:
                     return broadPhaseLayer == BroadPhaseLayers::DEBRIS || broadPhaseLayer == BroadPhaseLayers::MOVING;
                 case Layers::DEBRIS:
                     return broadPhaseLayer == BroadPhaseLayers::WORLD;
-                case Layers::RAGDOLL:
+                case Layers::CORPSE_RAGDOLL:
                     return broadPhaseLayer == BroadPhaseLayers::WORLD || broadPhaseLayer == BroadPhaseLayers::MOVING;
+                case Layers::RAGDOLL:
+                    return broadPhaseLayer == BroadPhaseLayers::WORLD || broadPhaseLayer == BroadPhaseLayers::MOVING
+                        || broadPhaseLayer == BroadPhaseLayers::DEBRIS;
                 case Layers::SENSOR:
                     return broadPhaseLayer == BroadPhaseLayers::MOVING || broadPhaseLayer == BroadPhaseLayers::SENSOR;
                 default:
@@ -171,45 +181,54 @@ namespace MWPhysics
                 case Layers::HEIGHTMAP:
                     return inObject2 == Layers::DYNAMIC_WORLD || inObject2 == Layers::ACTOR
                         || inObject2 == Layers::PROJECTILE || inObject2 == Layers::DEBRIS
-                        || inObject2 == Layers::RAGDOLL || inObject2 == Layers::POWERED_ACTOR;
+                        || inObject2 == Layers::CORPSE_RAGDOLL || inObject2 == Layers::RAGDOLL
+                        || inObject2 == Layers::POWERED_ACTOR;
 
                 // Any dynamic/moving layers should collide with all static geometry, sensors and other dynamics
                 case Layers::DYNAMIC_WORLD:
-                case Layers::PROJECTILE:
                 case Layers::ACTOR:
                     return inObject2 == Layers::WORLD || inObject2 == Layers::HEIGHTMAP || inObject2 == Layers::DOOR
                         || inObject2 == Layers::WATER || inObject2 == Layers::ACTOR || inObject2 == Layers::PROJECTILE
+                        || inObject2 == Layers::DYNAMIC_WORLD || inObject2 == Layers::SENSOR;
+
+                case Layers::PROJECTILE:
+                    return inObject2 == Layers::WORLD || inObject2 == Layers::HEIGHTMAP || inObject2 == Layers::DOOR
+                        || inObject2 == Layers::WATER || inObject2 == Layers::ACTOR || inObject2 == Layers::PROJECTILE
                         || inObject2 == Layers::DYNAMIC_WORLD || inObject2 == Layers::SENSOR
-                        || inObject2 == Layers::POWERED_ACTOR;
+                        || inObject2 == Layers::RAGDOLL || inObject2 == Layers::CORPSE_RAGDOLL;
 
                 // A powered actor's capsule: world collision and a mutual
                 // capsule so two powered bodies cannot interpenetrate (the
                 // limbs push through and the whole ragdoll spins when the
-                // stand-ins overlap). It still does not collide with ordinary
-                // actor capsules; projectiles hit it.
+                // stand-ins overlap). Projectiles collide directly with the
+                // powered actor's physical RAGDOLL limbs and shield instead.
                 case Layers::POWERED_ACTOR:
                     return inObject2 == Layers::WORLD || inObject2 == Layers::HEIGHTMAP
-                        || inObject2 == Layers::DOOR || inObject2 == Layers::PROJECTILE
+                        || inObject2 == Layers::DOOR || inObject2 == Layers::WATER
                         || inObject2 == Layers::POWERED_ACTOR;
 
                 // Sensors should collide with other sensors, actors and projectiles (not dynamic objects)
                 case Layers::SENSOR:
                     return inObject2 == Layers::SENSOR || inObject2 == Layers::PROJECTILE || inObject2 == Layers::ACTOR;
 
-                // Debris layer should only collide with static world for performance
+                // Debris (including disabled dead-actor capsules) collides ONLY
+                // with static world geometry — never with living ragdolls or projectiles.
                 case Layers::DEBRIS:
                     return inObject2 == Layers::WORLD || inObject2 == Layers::HEIGHTMAP;
 
+                // Passive corpse ragdoll limbs collide with world, projectiles,
+                // and (filtered in OnContactValidate to weapons/fists) active ragdolls.
+                case Layers::CORPSE_RAGDOLL:
+                    return inObject2 == Layers::WORLD || inObject2 == Layers::HEIGHTMAP
+                        || inObject2 == Layers::RAGDOLL || inObject2 == Layers::PROJECTILE;
+
                 // A powered ragdoll stands on the world and can reach other
-                // powered ragdolls. Deliberately NOT actor capsules: a capsule
-                // is a gameplay approximation of a body that already has a
-                // physical one here, so colliding with both would have a
-                // fighter shoved by its opponent's stand-in as well as by the
-                // opponent. Within one ragdoll the profile's self-collision
-                // groups still apply, so this only opens body-to-body.
+                // powered ragdolls. Deliberately NOT actor capsules or DEBRIS
+                // (disabled corpse capsules): only CORPSE_RAGDOLL (weapons/fists).
                 case Layers::RAGDOLL:
                     return inObject2 == Layers::WORLD || inObject2 == Layers::HEIGHTMAP
-                        || inObject2 == Layers::DOOR || inObject2 == Layers::RAGDOLL;
+                        || inObject2 == Layers::DOOR || inObject2 == Layers::RAGDOLL
+                        || inObject2 == Layers::PROJECTILE || inObject2 == Layers::CORPSE_RAGDOLL;
 
                 default:
                     return false;

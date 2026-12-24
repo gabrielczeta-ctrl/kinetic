@@ -56,11 +56,19 @@ local function configure(data)
         retreating = false
     end
     if data and data.fight then types.Actor.stats.ai.fight(self).base = data.fight end
+    if data and data.level then types.Actor.stats.level(self).current = data.level end
     -- BODYPUSH-01: set the body's Strength and Endurance.
     if data and data.strength then types.Actor.stats.attributes.strength(self).base = data.strength end
     if data and data.endurance then types.Actor.stats.attributes.endurance(self).base = data.endurance end
-    -- SKILL-01: the attacker's Long Blade skill.
+    if data and data.speed then types.Actor.stats.attributes.speed(self).base = data.speed end
+    if data and data.willpower then types.Actor.stats.attributes.willpower(self).base = data.willpower end
+    if data and data.luck then types.Actor.stats.attributes.luck(self).base = data.luck end
+    -- ROLL-02: nimble enough to roll.
+    if data and data.acrobatics then types.NPC.stats.skills.acrobatics(self).base = data.acrobatics end
+    if data and data.agility then types.Actor.stats.attributes.agility(self).base = data.agility end
+    -- SKILL-01: the attacker's Long Blade skill (and Block for DUEL-T01).
     if data and data.longblade then types.NPC.stats.skills.longblade(self).base = data.longblade end
+    if data and data.block then types.NPC.stats.skills.block(self).base = data.block end
     if data and data.health then
         local health = types.Actor.stats.dynamic.health(self)
         health.base = data.health

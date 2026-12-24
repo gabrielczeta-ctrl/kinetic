@@ -104,17 +104,22 @@ namespace RagdollCore
 
         const float along = input.mRelativeVelocity.Dot(axis);
         const JPH::Vec3 across = input.mRelativeVelocity - axis * along;
+        const float pull = std::clamp(s.mPinPull, 0.0f, 1.0f);
+        const auto effectiveFor = [&](float pointMass) {
+            const float pm = finiteOr(pointMass, 0.0f);
+            return pm > 0.0f ? std::min(mass, pm) : mass;
+        };
+        const float sideMass = effectiveFor(input.mSidewaysPointMass);
+        const float alongMass = effectiveFor(input.mAlongPointMass);
         // Sideways: back onto the line, a share of the error a step, and the
         // sideways speed taken out.
-        JPH::Vec3 impulse = -(off * (std::clamp(s.mPinPull, 0.0f, 1.0f) / dt) + across) * mass;
+        JPH::Vec3 impulse = -(off * (pull / dt) + across) * sideMass;
         // Along the line: friction, more of it the deeper it sits; past the
         // depth it earned, a stop.
         const float friction = (s.mFriction + s.mFrictionPerDepth * std::max(0.0f, step.mDepth)) * dt;
-        float alongImpulse = -std::clamp(along * mass, -friction, friction);
+        float alongImpulse = -std::clamp(along * alongMass, -friction, friction);
         if (step.mDepth > input.mDepthMax)
-            alongImpulse = -(std::clamp(s.mPinPull, 0.0f, 1.0f) * (step.mDepth - input.mDepthMax) / dt
-                               + std::max(0.0f, along))
-                * mass;
+            alongImpulse = -(pull * (step.mDepth - input.mDepthMax) / dt + std::max(0.0f, along)) * alongMass;
         impulse += axis * alongImpulse;
         const float most = std::max(0.0f, s.mPinForce) * dt;
         if (const float length = impulse.Length(); length > most && length > 0.0f)

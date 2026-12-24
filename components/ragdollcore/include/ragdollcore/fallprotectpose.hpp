@@ -17,9 +17,9 @@
 namespace RagdollCore
 {
     // KINETIC-2 phase 3, the reaction path's fall protection: what the
-    // integration did with FallProtectController's command, moved here behind
-    // OPENMW_RAGDOLL_K2_REACTION (the old path beside it until the user's
-    // verdict) - the protective pose on the animation's pose, the first
+    // integration did with FallProtectController's command, moved here (the
+    // only path: the old copy and its switch, OPENMW_RAGDOLL_K2_REACTION,
+    // are gone) - the protective pose on the animation's pose, the first
     // contact's radii by region and the motor springs' scales.
     //
     // Pure: model-space transforms in, out.

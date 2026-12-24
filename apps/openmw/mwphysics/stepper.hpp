@@ -22,7 +22,7 @@ namespace MWPhysics
         Stepper(const JPH::PhysicsSystem* colWorld, JPH::BodyID colObj);
 
         bool step(osg::Vec3f& position, osg::Vec3f& velocity, float& remainingTime, const bool& onGround,
-            bool firstIteration, const int collisionMask);
+            bool firstIteration, const int collisionMask, float maxSlopeDeg = 46.0f);
     };
 }
 

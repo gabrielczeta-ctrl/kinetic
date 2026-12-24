@@ -71,7 +71,8 @@ namespace MWInput
         A_PhysicalGuard = 52, // hold: physical block/parry stance
         A_PhysicalGrip = 53, // tap: cycle a long blade's grip (GRIP-05)
         A_PhysicalDodge = 54, // tap: a dodge step along the movement keys, a roll when running
-        A_PhysicalKick = 55, // tap: the kick (KICK-01; the middle button is the parry, K2_MIDDLE_PARRY)
+        A_PhysicalKick = 55, // hold: the left / right mouse button kicks with that leg (KICK-01)
+        A_PhysicalTarget = 56, // tap: lock / release target (K2_TARGET_LOCK)
 
         A_Last // Marker for the last item
     };

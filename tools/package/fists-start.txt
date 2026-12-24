@@ -1,0 +1,4 @@
+player->sethandtohand 100
+player->setagility 80
+player->sethealth 500
+player->setfatigue 400

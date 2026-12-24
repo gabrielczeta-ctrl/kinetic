@@ -110,6 +110,10 @@ namespace RagdollCore
         // (HandDriveOutput::mRotationTorque) for a caller that applies it
         // another way (the bench's assist: on the weapon alone).
         bool mComputeRotation = false;
+        // Opt-in total-acceleration caps (2x mMaxAcceleration / mMaxAngularAcceleration)
+        // for wide-grip polearms during hard swing reversals, leaving swords/axes unchanged.
+        bool mClampTotalLinear = false;
+        bool mClampTotalAngular = false;
     };
 
     struct HandDriveOutput

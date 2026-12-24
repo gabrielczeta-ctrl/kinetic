@@ -1,6 +1,6 @@
 #include <ragdollcore/contact.hpp>
 #include <ragdollcore/controller.hpp>
-#include <ragdollcore/gaitcontroller.hpp>
+#include <ragdollcore/twoboneik.hpp>
 #include <ragdollcore/roottarget.hpp>
 #include <ragdollcore/unitmodel.hpp>
 
@@ -520,50 +520,6 @@ namespace
         EXPECT_TRUE(atTarget->mPelvisForce.IsNearZero());
     }
 
-    TEST(RagdollCoreJointSupportTest, measuredFootLoadUsesOnlyRealSolverImpulse)
-    {
-        std::vector<RagdollCore::GroundContact> contacts{
-            { .mBodyIndex = 1, .mNormalImpulse = 2.0f },
-            { .mBodyIndex = 1 },
-            { .mBodyIndex = 2, .mNormalImpulse = 8.0f },
-        };
-        const auto load = RagdollCore::calculateMeasuredFootNormalLoadFraction(
-            contacts, 1, 10.0f, 10.0f, 0.1f);
-        ASSERT_TRUE(load);
-        EXPECT_FLOAT_EQ(*load, 0.2f);
-        contacts[0].mNormalImpulse = -1.0f;
-        EXPECT_FALSE(RagdollCore::calculateMeasuredFootNormalLoadFraction(
-            contacts, 1, 10.0f, 10.0f, 0.1f));
-    }
-
-    TEST(RagdollCoreJointSupportTest, supportBlendUsesOneWeightForEveryActuationChannel)
-    {
-        RagdollCore::JointSupportOutput bilateral;
-        bilateral.mSupported = true;
-        bilateral.mAcceleration = JPH::Vec3(2, 4, 6);
-        bilateral.mCenterOfPressure = JPH::RVec3(2, 0, 0);
-        bilateral.mContactForces = { { 1, JPH::RVec3::sZero(), JPH::Vec3(0, 0, 8) } };
-        bilateral.mJointTorques = { JPH::Vec3(2, 0, 0), JPH::Vec3(4, 0, 0) };
-        bilateral.mRootForceResidual = JPH::Vec3(6, 0, 0);
-        bilateral.mRootMomentResidual = JPH::Vec3(8, 0, 0);
-        auto unilateral = bilateral;
-        unilateral.mAcceleration = JPH::Vec3(10, 12, 14);
-        unilateral.mCenterOfPressure = JPH::RVec3(10, 0, 0);
-        unilateral.mContactForces = { { 2, JPH::RVec3::sZero(), JPH::Vec3(0, 0, 16) } };
-        unilateral.mJointTorques = { JPH::Vec3(10, 0, 0), JPH::Vec3(12, 0, 0) };
-        unilateral.mRootForceResidual = JPH::Vec3(14, 0, 0);
-        unilateral.mRootMomentResidual = JPH::Vec3(16, 0, 0);
-        const auto blended = RagdollCore::blendJointSupportOutputs(bilateral, unilateral, 0.25f);
-        ASSERT_TRUE(blended);
-        EXPECT_TRUE(blended->mAcceleration.IsClose(JPH::Vec3(4, 6, 8)));
-        EXPECT_NEAR(blended->mCenterOfPressure.GetX(), 4.0, 1e-6);
-        EXPECT_TRUE(blended->mJointTorques[0].IsClose(JPH::Vec3(4, 0, 0)));
-        EXPECT_TRUE(blended->mRootForceResidual.IsClose(JPH::Vec3(8, 0, 0)));
-        ASSERT_EQ(blended->mContactForces.size(), 2u);
-        EXPECT_FLOAT_EQ(blended->mContactForces[0].mForce.GetZ(), 6.0f);
-        EXPECT_FLOAT_EQ(blended->mContactForces[1].mForce.GetZ(), 4.0f);
-    }
-
     TEST(RagdollCoreUprightControllerTest, heldBodyTakesTheAnimationRoute)
     {
         EXPECT_TRUE(RagdollCore::animationRouteHasControl(true, false));
@@ -642,6 +598,39 @@ namespace
         EXPECT_GT(run(-0.1f), cycle);
         RagdollCore::ArmStepState idle;
         EXPECT_FLOAT_EQ(RagdollCore::stepArmStep(idle, 1.0f, 0.0f, 0.0f, 0.3f, 0.5f, dt), 0.0f);
+    }
+
+    TEST(RagdollCoreRootTargetTest, armStepFromFeetPhaseLocksClipToPhysicalLegs)
+    {
+        constexpr float twoPi = 6.28318530718f;
+        const float dt = 1.0f / 60.0f;
+        const auto runCase = [&](float physCycle, float nominalCycle, float initialClipOffset) {
+            RagdollCore::ArmStepState state;
+            float physPhase = 0.0f;
+            float clipPhase = std::fmod(initialClipOffset + 2.0f, 1.0f);
+            for (int i = 0; i < 120; ++i)
+            {
+                const float physAhead = 36.0f * std::cos(twoPi * physPhase);
+                const float clipAhead = 32.0f * std::cos(twoPi * clipPhase);
+                const float loop
+                    = RagdollCore::stepArmStepFromFeet(state, physAhead, clipAhead, nominalCycle, true, dt);
+                EXPECT_GT(loop, 0.1f);
+                physPhase = std::fmod(physPhase + dt / physCycle, 1.0f);
+                clipPhase = std::fmod(clipPhase + dt / loop, 1.0f);
+            }
+            float err = std::fmod(physPhase - clipPhase + 1.5f, 1.0f) - 0.5f;
+            if (err < -0.5f)
+                err += 1.0f;
+            return std::abs(err);
+        };
+        // Late, early, 180 deg opposite, and Balance V3 clock-held (nominalCycle=0)
+        // with a different actual physical stride period (0.82 s) must all lock cleanly.
+        EXPECT_LT(runCase(0.82f, 0.82f, -0.25f), 0.04f);
+        EXPECT_LT(runCase(0.82f, 0.82f, 0.25f), 0.04f);
+        EXPECT_LT(runCase(0.82f, 0.82f, 0.50f), 0.04f);
+        EXPECT_LT(runCase(0.82f, 0.0f, 0.50f), 0.05f);
+        RagdollCore::ArmStepState stopped;
+        EXPECT_FLOAT_EQ(RagdollCore::stepArmStepFromFeet(stopped, 20.0f, 20.0f, 0.8f, false, dt), 0.0f);
     }
 
     TEST(RagdollCoreRootTargetTest, anNpcRampsFromAStop)
@@ -893,6 +882,35 @@ namespace
         EXPECT_FLOAT_EQ(*output.mTargetHeight, 71.5f);
         EXPECT_TRUE(output.mSettled);
         EXPECT_TRUE(output.mFrozen);
+    }
+
+    // K2_EARLY_RUN: asked to run before it stood still for the settle time.
+    TEST(RagdollCoreSettledPelvisHeightTest, earlyRunSettlesOnTheReferenceHeight)
+    {
+        RagdollCore::ActiveControllerProfile profile;
+        profile.mPelvisHeightSettleDuration = 0.25f;
+        RagdollCore::SettledPelvisHeightInput input;
+        input.mSupport = supported();
+        input.mPelvisHeight = 61.0f;
+        input.mLocomotionRequested = true;
+        RagdollCore::SettledPelvisHeightOutput output;
+
+        RagdollCore::SettledPelvisHeightTracker before;
+        ASSERT_TRUE(before.step(input, 1.0f / 60.0f, profile, output));
+        EXPECT_FALSE(output.mSettled);
+
+        RagdollCore::SettledPelvisHeightTracker tracker;
+        input.mReferenceHeight = 72.0f;
+        ASSERT_TRUE(tracker.step(input, 1.0f / 60.0f, profile, output));
+        EXPECT_TRUE(output.mSettled);
+        EXPECT_TRUE(output.mFrozen);
+        EXPECT_FLOAT_EQ(*output.mTargetHeight, 72.0f);
+
+        // In the air there is nothing to stand on yet.
+        RagdollCore::SettledPelvisHeightTracker airborne;
+        input.mSupport = {};
+        ASSERT_TRUE(airborne.step(input, 1.0f / 60.0f, profile, output));
+        EXPECT_FALSE(output.mSettled);
     }
 
     TEST(RagdollCoreSettledPelvisHeightTest, updatesWhileSettledAndFreezesAtLocomotionRequest)
@@ -1199,6 +1217,29 @@ namespace
         EXPECT_NE(modeWith(60.0f, bracingUp), RagdollCore::ActiveControllerMode::Fallen);
         EXPECT_EQ(modeWith(12.0f, bracingUp), RagdollCore::ActiveControllerMode::Fallen); // sitting on the floor
         EXPECT_EQ(modeWith(60.0f, profile.mBracingMinimumUpDot - 0.2f), RagdollCore::ActiveControllerMode::Fallen);
+    }
+
+    // R3: a body held on one knee by the stumble catch (pelvis 28 u over
+    // its feet, under the fallen line) is not Fallen; the same body not held is.
+    TEST(RagdollCoreControllerTest, aBodyHeldInACatchIsNotFallen)
+    {
+        RagdollCore::ActiveControllerProfile profile;
+        profile.mLocomotionRoute = RagdollCore::LocomotionRoute::KinematicRoot;
+        profile.mMinimumStateDuration = 0;
+        const auto modeWith = [&](bool held) {
+            RagdollCore::ActiveRagdollController controller;
+            RagdollCore::ActiveControllerInput input;
+            input.mSupport = supported(28);
+            input.mPelvisHeight = 28;
+            input.mPelvisAboveFeet = 28;
+            input.mPelvisUpDot = (profile.mStandingMinimumUpDot + profile.mBracingMinimumUpDot) / 2;
+            input.mHeldInCatch = held;
+            RagdollCore::ActiveControllerOutput output;
+            EXPECT_TRUE(controller.step(input, 1.0f / 60.0f, profile, output));
+            return output.mMode;
+        };
+        EXPECT_EQ(modeWith(false), RagdollCore::ActiveControllerMode::Fallen);
+        EXPECT_NE(modeWith(true), RagdollCore::ActiveControllerMode::Fallen);
     }
 
     TEST(RagdollCoreControllerTest, ownedRootVerticalReferenceDoesNotReplaceRawSettlingSpeed)
@@ -1948,6 +1989,30 @@ namespace
         const auto without = RagdollCore::estimateFootSupport(JPH::RVec3(0, 0, 80), contacts, { 1, 2 }, {});
         ASSERT_TRUE(without);
         EXPECT_FALSE(without->hasGroundContact());
+    }
+
+    TEST(RagdollCoreControllerTest, kinematicRootStaysStandingAtBoostedAndSuperhumanSpeeds)
+    {
+        using namespace RagdollCore;
+        ActiveControllerProfile profile;
+        profile.mLocomotionRoute = LocomotionRoute::KinematicRoot;
+        profile.mMinimumStateDuration = 0.0f;
+        profile.mMaximumLocomotionSpeed = 400.0f;
+        ActiveRagdollController controller;
+
+        for (const float speed : { 450.0f, 600.0f, 1100.0f, 3000.0f, 10000.0f })
+        {
+            controller.reset();
+            ActiveControllerInput input;
+            input.mRootExternallyOwned = true;
+            input.mSupport = supported();
+            input.mPelvisHeight = 80.0f;
+            input.mTargetHorizontalVelocity = JPH::Vec3(0.0f, speed, 0.0f);
+            input.mCenterOfMassVelocity = JPH::Vec3(0.0f, speed * 0.92f, 0.0f);
+            ActiveControllerOutput output;
+            ASSERT_TRUE(controller.step(input, 1.0f / 60.0f, profile, output)) << "speed=" << speed;
+            EXPECT_EQ(output.mMode, ActiveControllerMode::Standing) << "speed=" << speed;
+        }
     }
 
 }

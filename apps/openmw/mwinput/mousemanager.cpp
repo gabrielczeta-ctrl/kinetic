@@ -1,6 +1,7 @@
 #include "mousemanager.hpp"
 #include <ragdollcore/tuning.hpp>
 #include <ragdollcore/palmparry.hpp>
+#include <ragdollcore/targetlock.hpp>
 #include "../manualdiagnostics.hpp"
 
 #include "actions.hpp"
@@ -53,18 +54,9 @@ namespace MWInput
             return on;
         }
 
-        // K2_HOLD_AIM (registry): an undecided attack press keeps the mouse
+        // K2_HOLD_AIM (settled): an undecided attack press keeps the mouse
         // off the view, and RagdollTapDrag::sDragCounts of travel make it a
-        // drag at once, its wind-up from the way the mouse went (0 = the view
-        // turns for the press's first 0.16 s, as before).
-        bool holdAimEnabled()
-        {
-            static const auto on_tuned = RagdollCore::tuned<bool>([] {
-                const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_K2_HOLD_AIM");
-                return text && std::atof(text) > 0.0;
-            });
-            return on_tuned.get();
-        }
+        // drag at once, its wind-up from the way the mouse went.
 
         // K2_MIDDLE_PARRY (registry): what the middle button does. 0 = nothing
         // here (it is kept for the left-hand spell; the kick is its own
@@ -93,15 +85,9 @@ namespace MWInput
         // the window and 12 under 60. 0 or 150 = the guard's 150.
         const std::array<float, 2>& tapParryAimSettings()
         {
-            static const auto value_tuned = RagdollCore::tuned<std::array<float, 2>>([] {
-                std::array<float, 2> value{ 0.0f, 0.0f };
-                if (const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_K2_TAP_PARRY_AIM"))
-                    std::sscanf(text, "%f,%f", &value[0], &value[1]);
-                value[0] = std::isfinite(value[0]) && value[0] != 0.0f ? 1.0f : 0.0f;
-                value[1] = std::isfinite(value[1]) ? std::clamp(value[1], 0.0f, 150.0f) : 0.0f;
-                return value;
-            });
-            return value_tuned.get();
+            // K2_TAP_PARRY_AIM, settled (was a switch, "1,60").
+            static constexpr std::array<float, 2> valueSettled{ 1.0f, 60.0f };
+            return valueSettled;
         }
         bool tapParryAimEnabled()
         {
@@ -114,30 +100,7 @@ namespace MWInput
             return tapParryAimEnabled() && flick >= 10.0f && sincePress < 0.35f ? 150.0f / flick : 1.0f;
         }
 
-        // K2_FIST_STEER (registry): FIST-06's steered fists - with bare fists
-        // the right button is the left fist, both buttons the guard.
-        // Its mode: 1 = the steered fists (a held button gives the mouse to
-        // the fist), 2 = FIST-07 (the movement keys pick the punch; the mouse
-        // stays the view's).
-        int fistSteerMode()
-        {
-            static const auto mode_tuned = RagdollCore::tuned<int>([] {
-                const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_K2_FIST_STEER");
-                const double value = text ? std::atof(text) : 0.0;
-                // 4 (FIST-12): a held button gives the mouse to the fist, as 1.
-                return value >= 4.0 ? 1 : value >= 2.0 ? 2 : value > 0.0 ? 1 : 0;
-            });
-            return mode_tuned.get();
-        }
-        bool fistSteerEnabled()
-        {
-            return fistSteerMode() > 0;
-        }
-
-        // K2_PALM_TAP (registry): with bare fists a tap of both buttons is a
-        // timed palm parry (the guard stays up for its window, counted from
-        // the press) and the shove is the second press of both. Window 0 = a
-        // tap of both shoves, as FIST-06 had it.
+        // K2_PALM_TAP (registry): bare-hand RMB tap parry window & carry.
         const RagdollCore::PalmTapSettings& palmTapSettings()
         {
             static const auto value_tuned = RagdollCore::tuned<RagdollCore::PalmTapSettings>([] {
@@ -186,15 +149,38 @@ namespace MWInput
             return equipped == inventory.end() ? MWWorld::Ptr{} : *equipped;
         }
 
-        // FIST-06: the player's powered body has its bare fists up.
-        bool steeredFists(MWBase::World& world)
+        bool playerShieldEquipped(MWBase::World& world)
         {
-            if (!fistSteerEnabled())
+            const auto player = world.getPlayerPtr();
+            if (player.isEmpty() || !player.getClass().hasInventoryStore(player))
                 return false;
+            auto& inventory = player.getClass().getInventoryStore(player);
+            const auto left = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+            return left != inventory.end() && left->getType() == ESM::Armor::sRecordId;
+        }
+
+        bool playerSpellStance(MWBase::World& world)
+        {
+            const auto player = world.getPlayerPtr();
+            return !player.isEmpty()
+                && player.getClass().getCreatureStats(player).getDrawState() == MWMechanics::DrawState::Spell;
+        }
+
+        // Physical bare-handed boxing: true whenever the player has bare fists drawn.
+        bool singleButtonFists(MWBase::World& world)
+        {
             const MWWorld::Ptr player = world.getPlayerPtr();
             return !player.isEmpty() && world.isActorPoweredRagdoll(player)
                 && player.getClass().getCreatureStats(player).getDrawState() == MWMechanics::DrawState::Weapon
                 && playerWeapon(world).isEmpty();
+        }
+
+        // Dual-hand boxing (no weapon, no shield): LMB = Left Hand, RMB = Right Hand
+        // (both quick tap jabs & 360-deg Aim Wheel); C (A_PhysicalGuard) or MMB guards/parries/shoves.
+        // With a shield equipped, RMB stays Shield Guard/Parry/Bash.
+        bool dualHandFists(MWBase::World& world)
+        {
+            return singleButtonFists(world) && !playerShieldEquipped(world);
         }
     }
 
@@ -281,31 +267,66 @@ namespace MWInput
             float x = arg.xrel * cameraSensitivity * (Settings::input().mInvertXAxis ? -1 : 1) / 256.f;
             float y = arg.yrel * cameraSensitivity * (Settings::input().mInvertYAxis ? -1 : 1)
                 * Settings::input().mCameraYMultiplier / 256.f;
+            // Combat gestures (Aim Wheel, Fist Wheel, Guard Zone) use raw isotropic
+            // mouse counts independent of camera sensitivity, Y-multiplier, and axis
+            // inversion so changing look sensitivity never slows down or speeds up swings.
+            const float gestureX = static_cast<float>(arg.xrel) / 256.f;
+            const float gestureY = static_cast<float>(arg.yrel) / 256.f;
 
-            // The right-click guard's zone takes the mouse while it is held.
-            if ((mRmbGuardHeld || (mRmbGuardTapLeft > 0.0f && tapParryAimEnabled())) && !mGuardYielded)
+            // The right-click guard's directional zone and continuous shield
+            // orbit/roll take the mouse while a weapon, shield, or spell is
+            // held; bare-handed high boxing guard (no shield) keeps camera look
+            // free so you can track opponents smoothly while guarding.
+            const bool hasShield = playerShieldEquipped(*world);
+            if ((mRmbGuardHeld || (mRmbGuardTapLeft > 0.0f && tapParryAimEnabled())) && !mGuardYielded
+                && (!playerWeapon(*world).isEmpty() || hasShield || playerSpellStance(*world)))
             {
-                const float gain
-                    = guardZoneGain(mRmbGuardHeld ? mRmbGuardHeldTime : mGuardTapWindow - mRmbGuardTapLeft);
-                if (world->driveActorRagdollGuardZone(x * gain, -y * gain, false))
+                const float gain = hasShield
+                    ? 1.0f
+                    : guardZoneGain(mRmbGuardHeld ? mRmbGuardHeldTime : mGuardTapWindow - mRmbGuardTapLeft);
+                if (world->driveActorRagdollGuardZone(gestureX * gain, -gestureY * gain, false))
                     return;
             }
 
-            // FIST-07: with the fists the mouse is the view's, whatever is held.
-            const bool viewFists = fistSteerMode() == 2 && !mRagdollThrustClaimed && steeredFists(*world);
-
-            // FIST-06: the right button holds the left fist - the mouse moves it.
-            if (mFistLeftHeld && !viewFists && world->driveActorRagdollLeftFist(x, -y, true, false))
-                return;
-
-            // K2_HOLD_AIM: the undecided press - no view turn; far enough, a drag.
-            if (holdAimEnabled() && mRagdollTapDrag.pending() && !viewFists)
+            // Dual-hand bare fists RMB (Right Hand) pending tap-vs-drag check:
+            if (mRightFistTapDrag.pending())
             {
-                if (mRagdollTapDrag.move(static_cast<float>(arg.xrel), static_cast<float>(arg.yrel), x, y)
+                if (mRightFistTapDrag.move(static_cast<float>(arg.xrel), static_cast<float>(arg.yrel), gestureX, gestureY)
+                    == RagdollTapDragAction::BeginDrag)
+                {
+                    if (world->driveActorRagdollFist(true, 0.0f, 0.0f, true, false))
+                    {
+                        mRightFistDragClaimed = true;
+                        world->driveActorRagdollFist(
+                            true, mRightFistTapDrag.pendingX(), -mRightFistTapDrag.pendingY(), true, false);
+                    }
+                    else
+                        mRightFistTapDrag.cancel();
+                }
+                return;
+            }
+
+            // K2_HOLD_AIM (weapons + bare fists): undecided press keeps view steady;
+            // moving >= 24 counts or holding >= 0.50 s starts Aim Wheel drag.
+            if (mRagdollTapDrag.pending())
+            {
+                if (mRagdollTapDrag.move(static_cast<float>(arg.xrel), static_cast<float>(arg.yrel), gestureX, gestureY)
                     == RagdollTapDragAction::BeginDrag)
                 {
                     world->cancelPlayerRagdollAttackInput();
-                    if (world->driveActorRagdollSwing(0.0f, 0.0f, true))
+                    if (dualHandFists(*world))
+                    {
+                        if (world->driveActorRagdollFist(false, 0.0f, 0.0f, true, false))
+                        {
+                            mLeftFistDragClaimed = true;
+                            mRagdollUseClaimed = true;
+                            world->driveActorRagdollFist(
+                                false, mRagdollTapDrag.pendingX(), -mRagdollTapDrag.pendingY(), true, false);
+                        }
+                        else
+                            mRagdollTapDrag.cancel();
+                    }
+                    else if (world->driveActorRagdollSwing(0.0f, 0.0f, true))
                     {
                         mRagdollUseClaimed = true;
                         mRagdollSwingHeld = true;
@@ -317,14 +338,18 @@ namespace MWInput
                 return;
             }
 
-            // While the attack is held the mouse belongs to the weapon, not
-            // the view. This consumes the motion only when the player's body
-            // is a powered ragdoll; otherwise nothing changes and the camera
-            // turns exactly as it always did.
-            if (!viewFists && (!mRagdollAnimationUseClaimed || mRagdollThrustClaimed)
+            // Active dual-hand bare-fist Aim Wheel drags (LMB = Left, RMB = Right).
+            if (mRightFistDragClaimed && world->driveActorRagdollFist(true, gestureX, -gestureY, true, false))
+                return;
+            if (mLeftFistDragClaimed && world->driveActorRagdollFist(false, gestureX, -gestureY, true, false))
+                return;
+
+            // While the attack drag is held the mouse belongs to the weapon / fist Aim Wheel,
+            // not the view. Quick taps release inside pending() without locking camera look.
+            if ((!mRagdollAnimationUseClaimed || mRagdollThrustClaimed)
                 && (mRagdollThrustClaimed || mBindingsManager->actionIsActive(A_PhysicalThrust) || mRagdollUseClaimed
                     || mPendingRagdollMouseUse.value_or(mBindingsManager->actionIsActive(A_Use)))
-                && world->driveActorRagdollSwing(x, -y, true,
+                && world->driveActorRagdollSwing(gestureX, -gestureY, true,
                     mRagdollThrustClaimed || mBindingsManager->actionIsActive(A_PhysicalThrust)))
             {
                 mRagdollSwingHeld = true;
@@ -337,7 +362,11 @@ namespace MWInput
             rot[2] = -x;
 
             // Only actually turn player when we're not in vanity mode
-            if (!world->vanityRotateCamera(rot) && input->getControlSwitch("playerlooking"))
+            if (input->getControlSwitch("playerlooking") && world->handlePlayerTargetLockLook(x, y))
+            {
+                // Consumed by target lock (look-away up to ~25 deg or sideways flick).
+            }
+            else if (!world->vanityRotateCamera(rot) && input->getControlSwitch("playerlooking"))
             {
                 MWWorld::Player& player = world->getPlayer();
                 player.yaw(x);
@@ -348,45 +377,89 @@ namespace MWInput
         }
     }
 
+    bool MouseManager::beginBothGuard()
+    {
+        MWBase::World* world = MWBase::Environment::get().getWorld();
+        if (!world || mBothGuard || mBothRelease || !mLeftDown || !mRightDown || !dualHandFists(*world))
+            return false;
+        cancelRagdollUse();
+        // Double-tapping both buttons together shoves directly on the second press
+        // (no update-frame edge latency or swallowed rapid double-taps).
+        if (mBothSincePress < 0.42f && world->shoveActorRagdoll())
+        {
+            mBothSincePress = 10.0f;
+            mBothGuard = false;
+            mBothRelease = true;
+            mBothShoveConsumed = true;
+            mGuardYielded = true;
+            mRmbGuardTapLeft = 0.0f;
+            mFistTapParry = false;
+            if (mRagdollGuardHeld)
+                mRagdollGuardHeld = !world->setActorRagdollGuard(false);
+            return true;
+        }
+        mBothGuard = true;
+        mBothRelease = false;
+        mBothShoveConsumed = false;
+        mBothHeldTime = 0.0f;
+        mBothSincePress = 0.0f;
+        mGuardYielded = false;
+        mRmbGuardTapLeft = 0.0f;
+        mFistTapParry = false;
+        // Raise the physical guard immediately on the press event (zero 1-frame lag).
+        mRagdollGuardHeld = world->setActorRagdollGuard(true);
+        return true;
+    }
+
     void MouseManager::mouseReleased(const SDL_MouseButtonEvent& arg, Uint8 id)
     {
         ManualDiagnostics::recorder().mouse(0, 0, id, false, mMouseLookEnabled, mGuiCursorEnabled);
-        // FIST-06: the guard of both buttons ends with either. A tap of both
-        // is a timed palm parry (K2_PALM_TAP: the guard stays up for the rest
-        // of its window, as a weapon's tapped guard does; 11-17, the player's
-        // presses of both were down a median 0.127 s and the guard was down
-        // for 22 of the 24 blows that landed), or with the window 0 the shove
-        // as before. The other button, still down, does nothing more.
-        if (mFistGuard && (id == SDL_BUTTON_LEFT || id == SDL_BUTTON_RIGHT))
+        if (id == SDL_BUTTON_LEFT || id == SDL_BUTTON_RIGHT)
         {
-            mFistGuard = false;
-            // (pressed again while the other is still down, it is both again)
-            mFistGuardLinger = id == SDL_BUTTON_LEFT ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
-            if (mRmbGuardHeld)
+            (id == SDL_BUTTON_LEFT ? mLeftDown : mRightDown) = false;
+            bool& kick = id == SDL_BUTTON_LEFT ? mLeftKickPress : mRightKickPress;
+            const bool guard = mBothGuard || mBothRelease;
+            if (mBothGuard)
             {
-                mRmbGuardHeld = false;
-                if (mRmbGuardHeldTime < RagdollCore::sPalmTapHeld && !mGuardYielded)
+                MWBase::World* world = MWBase::Environment::get().getWorld();
+                if (!mBothShoveConsumed && world && dualHandFists(*world) && palmTapSettings().mWindow > 0.0f
+                    && mBothHeldTime < RagdollCore::sPalmTapHeld && !mGuardYielded)
                 {
-                    if (palmTapSettings().mWindow > 0.0f)
-                    {
-                        mGuardTapWindow = palmTapSettings().mWindow;
-                        mRmbGuardTapLeft = RagdollCore::palmTapLeft(palmTapSettings(), mRmbGuardHeldTime);
-                        mFistTapParry = true;
-                    }
-                    else
-                        MWBase::Environment::get().getWorld()->shoveActorRagdoll();
+                    mGuardTapWindow = palmTapSettings().mWindow;
+                    mRmbGuardTapLeft = RagdollCore::palmTapLeft(palmTapSettings(), mBothHeldTime);
+                    mFistTapParry = true;
+                    mFistGuardSincePress = mBothHeldTime;
                 }
+                mBothGuard = false;
+                mBothShoveConsumed = false;
+                mBothRelease = mLeftDown || mRightDown;
             }
-            MWBase::Environment::get().getLuaManager()->inputEvent(
-                { MWBase::LuaManager::InputEvent::MouseButtonReleased, arg.button });
-            return;
+            else if (mBothRelease)
+            {
+                mBothRelease = mLeftDown || mRightDown;
+                if (!mBothRelease)
+                    mBothShoveConsumed = false;
+            }
+            if (kick || guard)
+            {
+                kick = false;
+                MyGUI::InputManager::getInstance().injectMouseRelease(static_cast<int>(mGuiCursorX),
+                    static_cast<int>(mGuiCursorY), SDLUtil::sdlMouseButtonToMyGui(id));
+                MWBase::Environment::get().getLuaManager()->inputEvent(
+                    { MWBase::LuaManager::InputEvent::MouseButtonReleased, arg.button });
+                return;
+            }
         }
-        if (id == mFistGuardLinger)
-            mFistGuardLinger = 0;
-        if (mFistLeftHeld && id == SDL_BUTTON_RIGHT)
+        if (id == SDL_BUTTON_RIGHT
+            && (mRightFistTapDrag.pending() || mRightFistTapDrag.dragging() || mRightFistDragClaimed))
         {
-            mFistLeftHeld = false;
-            MWBase::Environment::get().getWorld()->driveActorRagdollLeftFist(0.0f, 0.0f, false, false);
+            const auto tapDrag = mRightFistTapDrag.release();
+            MWBase::World* world = MWBase::Environment::get().getWorld();
+            if (tapDrag == RagdollTapDragAction::QuickAttack)
+                world->driveActorRagdollFist(true, 0.0f, 0.0f, false, true);
+            else
+                world->driveActorRagdollFist(true, 0.0f, 0.0f, false, false);
+            mRightFistDragClaimed = false;
             MWBase::Environment::get().getLuaManager()->inputEvent(
                 { MWBase::LuaManager::InputEvent::MouseButtonReleased, arg.button });
             return;
@@ -396,7 +469,16 @@ namespace MWInput
             mRmbGuardHeld = false;
             // A tap holds the guard up long enough to meet the blow: the parry
             // window counts from the raise (not after an attack took over).
-            if (mRmbGuardHeldTime < 0.2f && !mGuardYielded)
+            MWBase::World* world = MWBase::Environment::get().getWorld();
+            const bool bareFistParry = world && singleButtonFists(*world) && palmTapSettings().mWindow > 0.0f;
+            if (bareFistParry && mRmbGuardHeldTime < RagdollCore::sPalmTapHeld && !mGuardYielded)
+            {
+                mGuardTapWindow = palmTapSettings().mWindow;
+                mRmbGuardTapLeft = RagdollCore::palmTapLeft(palmTapSettings(), mRmbGuardHeldTime);
+                mFistTapParry = true;
+                mFistGuardSincePress = mRmbGuardHeldTime;
+            }
+            else if (mRmbGuardHeldTime < 0.2f && !mGuardYielded)
             {
                 mGuardTapWindow = 0.35f;
                 mRmbGuardTapLeft = 0.35f - mRmbGuardHeldTime;
@@ -447,10 +529,13 @@ namespace MWInput
             mRagdollTapDragWeapon.reset();
             if (tapDrag == RagdollTapDragAction::QuickAttack)
             {
-                // A quick click enters and releases the native animation in
-                // one preserved input pair. No physical gesture was started.
                 auto world = MWBase::Environment::get().getWorld();
-                if (world->queuePlayerRagdollAttackInput(true))
+                if (dualHandFists(*world))
+                {
+                    // Dual-hand bare fists: LMB quick click throws Left Hand jab directly.
+                    world->driveActorRagdollFist(false, 0.0f, 0.0f, false, true);
+                }
+                else if (world->queuePlayerRagdollAttackInput(true))
                     world->queuePlayerRagdollAttackInput(false);
                 else
                     world->cancelPlayerRagdollAttackInput();
@@ -458,9 +543,17 @@ namespace MWInput
             else if (tapDrag == RagdollTapDragAction::EndDrag)
             {
                 mRagdollUseClaimed = false;
-                MWBase::Environment::get().getWorld()->driveActorRagdollSwing(
-                    0.0f, 0.0f, mRagdollThrustClaimed, mRagdollThrustClaimed);
-                mRagdollSwingHeld = mRagdollThrustClaimed;
+                if (mLeftFistDragClaimed)
+                {
+                    mLeftFistDragClaimed = false;
+                    MWBase::Environment::get().getWorld()->driveActorRagdollFist(false, 0.0f, 0.0f, false, false);
+                }
+                else
+                {
+                    MWBase::Environment::get().getWorld()->driveActorRagdollSwing(
+                        0.0f, 0.0f, mRagdollThrustClaimed, mRagdollThrustClaimed);
+                    mRagdollSwingHeld = mRagdollThrustClaimed;
+                }
             }
             else if (releasesAnimationUse)
             {
@@ -470,9 +563,17 @@ namespace MWInput
             else if (releasesClaimedRagdollUse)
             {
                 mRagdollUseClaimed = false;
-                MWBase::Environment::get().getWorld()->driveActorRagdollSwing(0.0f, 0.0f,
-                    mRagdollThrustClaimed, mRagdollThrustClaimed);
-                mRagdollSwingHeld = mRagdollThrustClaimed;
+                if (mLeftFistDragClaimed)
+                {
+                    mLeftFistDragClaimed = false;
+                    MWBase::Environment::get().getWorld()->driveActorRagdollFist(false, 0.0f, 0.0f, false, false);
+                }
+                else
+                {
+                    MWBase::Environment::get().getWorld()->driveActorRagdollSwing(0.0f, 0.0f,
+                        mRagdollThrustClaimed, mRagdollThrustClaimed);
+                    mRagdollSwingHeld = mRagdollThrustClaimed;
+                }
             }
         }
 
@@ -520,85 +621,77 @@ namespace MWInput
 
         mBindingsManager->setPlayerControlsEnabled(!guiMode);
 
-        // FIST-06 (K2_FIST_STEER): with bare fists the right button is the
-        // left fist (a tap its straight; held, the mouse moves it; let go, it
-        // is thrown), and both buttons together are the guard.
-        if ((id == SDL_BUTTON_LEFT || id == SDL_BUTTON_RIGHT) && !guiMode && !mBindingsManager->isDetectingBindingState()
-            && !MWBase::Environment::get().getWindowManager()->isSettingsWindowVisible() && !input->controlsDisabled()
-            && mMouseLookEnabled && !mFistGuard && steeredFists(*MWBase::Environment::get().getWorld()))
+        // The kick: its key held, the left button kicks with the left leg, the right with the right.
+        if ((id == SDL_BUTTON_LEFT || id == SDL_BUTTON_RIGHT) && !guiMode && mMouseLookEnabled
+            && !mBindingsManager->isDetectingBindingState()
+            && !MWBase::Environment::get().getWindowManager()->isSettingsWindowVisible() && !input->controlsDisabled())
         {
+            const bool left = id == SDL_BUTTON_LEFT;
             MWBase::World* world = MWBase::Environment::get().getWorld();
-            const bool rightFistDown = mRagdollUseClaimed || mRagdollTapDrag.pending() || mRagdollTapDrag.dragging();
-            // K2_PALM_TAP (11-17, the first session with the tap: of the
-            // guard's two buttons one came up and went down again with the
-            // other still held, 0.1-0.2 s apart; that press was the left
-            // fist's, ended the tapped guard and threw a cross): the button
-            // of an ended guard pressed again while the other is still down
-            // is both.
-            const bool again = palmTapSettings().mWindow > 0.0f && mFistGuardLinger != 0 && id != mFistGuardLinger;
-            const bool both = again
-                || (id == SDL_BUTTON_RIGHT ? rightFistDown
-                        : mFistLeftHeld && mBindingsManager->isMouseButtonBound(A_Use, id));
-            if (both)
+            const bool kick = kickEnabled() && mBindingsManager->actionIsActive(A_PhysicalKick)
+                && world->isActorPoweredRagdoll(world->getPlayerPtr());
+            bool taken = kick;
+            if (kick)
             {
-                // The guard goes up first, then the holds end: a hold let go
-                // under the guard throws nothing (ended first, a physics step
-                // in between threw the right fist: FIST-06 11-16).
-                mRagdollGuardHeld = world->setActorRagdollGuard(true);
-                cancelRagdollUse();
-                world->driveActorRagdollLeftFist(0.0f, 0.0f, false, true);
-                mFistLeftHeld = false;
-                mFistGuard = true;
-                mGuardButton = id;
-                // K2_PALM_TAP: both pressed again this soon after the last
-                // press is the shove (the weapons' double click), thrown from
-                // the raised guard as the tap's shove was; the guard is not
-                // held under it. A shove that does not start (its cooldown)
-                // leaves the press the guard.
-                // With a carry set, never while a blow is read: the player's
-                // parries came every 0.1-0.2 s (11-17: 5 blows landed on a
-                // shove the second tap threw).
-                const bool shoved = RagdollCore::palmTapShoves(palmTapSettings(), mFistGuardSincePress)
-                    && !(palmTapSettings().mCarry > 0.0f && world->isPlayerRagdollPalmBusy())
-                    && world->shoveActorRagdoll();
-                mFistGuardLinger = 0;
-                mFistTapParry = false;
-                mFistGuardSincePress = shoved ? 10.0f : 0.0f;
-                mRmbGuardHeld = !shoved;
-                mGuardYielded = false;
-                mRmbGuardHeldTime = 0.0f;
-                mRmbGuardTapLeft = 0.0f;
-                world->driveActorRagdollGuardZone(0.0f, 0.0f, true);
-                MWBase::Environment::get().getLuaManager()->inputEvent(
-                    { MWBase::LuaManager::InputEvent::MouseButtonPressed, arg.button });
-                return;
+                (left ? mLeftKickPress : mRightKickPress) = true;
+                world->kickActorRagdoll(left ? -1 : 1);
             }
-            if (id == SDL_BUTTON_RIGHT && world->driveActorRagdollLeftFist(0.0f, 0.0f, true, false))
+            else
             {
-                mFistLeftHeld = true;
-                // (a fist's press in a tapped guard's window ends it, as the
-                // right fist's does through GUARD-03)
-                if (palmTapSettings().mWindow > 0.0f)
-                    mRmbGuardTapLeft = 0.0f;
+                (left ? mLeftDown : mRightDown) = true;
+                taken = mBothRelease || beginBothGuard();
+            }
+            if (taken)
+            {
                 MWBase::Environment::get().getLuaManager()->inputEvent(
                     { MWBase::LuaManager::InputEvent::MouseButtonPressed, arg.button });
                 return;
             }
         }
 
-        // Right-click guard (user 10-07): with a weapon drawn in the game the
+        // Bare-handed dual fists (no weapon, no shield): RMB drives the RIGHT hand
+        // (tap = right jab/straight; hold + drag + flick = right-hand Aim Wheel),
+        // while LMB drives the LEFT hand and both together guard/parry/shove (C still does too).
+        const bool targetBound
+            = RagdollCore::targetLockEnabled() && mBindingsManager->isMouseButtonBound(A_PhysicalTarget, id);
+        if (id == SDL_BUTTON_RIGHT && !targetBound && !guiMode && !mBindingsManager->isDetectingBindingState()
+            && !MWBase::Environment::get().getWindowManager()->isSettingsWindowVisible() && !input->controlsDisabled())
+        {
+            MWBase::World* world = MWBase::Environment::get().getWorld();
+            if (world && dualHandFists(*world))
+            {
+                if (guardToAttackEnabled()
+                    && (mRagdollGuardHeld || mRmbGuardHeld || mRmbGuardTapLeft > 0.0f
+                        || mBindingsManager->actionIsActive(A_PhysicalGuard)))
+                {
+                    mGuardYielded = true;
+                    mRmbGuardTapLeft = 0.0f;
+                    if (mRagdollGuardHeld)
+                        mRagdollGuardHeld = !world->setActorRagdollGuard(false);
+                }
+                if (!mRightFistTapDrag.pending() && !mRightFistTapDrag.dragging())
+                    mRightFistTapDrag.press();
+                MWBase::Environment::get().getLuaManager()->inputEvent(
+                    { MWBase::LuaManager::InputEvent::MouseButtonPressed, arg.button });
+                return;
+            }
+        }
+
+        // Right-click guard (user 10-07): with a weapon, shield, or spell drawn the
         // right button is the guard - held, the mouse picks its zone; a tap is
         // a timed parry. Sheathed, it stays the inventory (also on I).
         // OPENMW_RAGDOLL_RMB_GUARD=1.
-        const bool rightGuard = id == SDL_BUTTON_RIGHT && rmbGuardEnabled();
-        const bool middleGuard = id == SDL_BUTTON_MIDDLE && middleParryEnabled();
+        const bool rightGuard = id == SDL_BUTTON_RIGHT && !targetBound && rmbGuardEnabled();
+        const bool middleGuard = id == SDL_BUTTON_MIDDLE && !targetBound && middleParryEnabled();
         if ((rightGuard || middleGuard) && !guiMode && !mBindingsManager->isDetectingBindingState()
             && !MWBase::Environment::get().getWindowManager()->isSettingsWindowVisible() && !input->controlsDisabled())
         {
             MWBase::World* world = MWBase::Environment::get().getWorld();
             const MWWorld::Ptr player = world->getPlayerPtr();
+            const auto drawState = !player.isEmpty() ? player.getClass().getCreatureStats(player).getDrawState()
+                                                     : MWMechanics::DrawState::Nothing;
             if (!player.isEmpty() && world->isActorPoweredRagdoll(player)
-                && player.getClass().getCreatureStats(player).getDrawState() == MWMechanics::DrawState::Weapon)
+                && (drawState == MWMechanics::DrawState::Weapon || drawState == MWMechanics::DrawState::Spell))
             {
                 // A double click shoves (SHOVE-01, user 10-29); the first
                 // click was a tap of the guard. Clicking on rapidly adds power.
@@ -627,7 +720,7 @@ namespace MWInput
             }
         }
 
-        if (id == SDL_BUTTON_MIDDLE && kickEnabled() && middleButtonMode() == 2 && !guiMode
+        if (id == SDL_BUTTON_MIDDLE && !targetBound && kickEnabled() && middleButtonMode() == 2 && !guiMode
             && !mBindingsManager->isDetectingBindingState()
             && !MWBase::Environment::get().getWindowManager()->isSettingsWindowVisible() && !input->controlsDisabled())
         {
@@ -644,14 +737,29 @@ namespace MWInput
         if (!MWBase::Environment::get().getWindowManager()->isSettingsWindowVisible() && !input->controlsDisabled())
         {
             MWBase::World* world = MWBase::Environment::get().getWorld();
-            // The physical body owns attack while it is powered: with a weapon
-            // the swing drives the blade, bare-handed the same hold drives the
-            // fist (a strike while the fists are drawn, a free hand otherwise).
-            const bool playerPhysical = world->isPlayerRagdollWeaponAttached()
-                || world->isActorPoweredRagdoll(world->getPlayerPtr());
-            // GUARD-03: the attack press lowers the guard first, so the press
-            // reaches a body that is no longer blocking.
-            if (guardToAttackEnabled() && !guiMode && !mBindingsManager->isDetectingBindingState() && playerPhysical
+            // The physical body owns attack for attached melee weapons and
+            // physical bare-handed fighting.
+            const bool playerPhysical
+                = world->isPlayerRagdollWeaponAttached() || singleButtonFists(*world);
+            // RMB + LMB while bare-handed performs a two-hand chest shove out of high guard;
+            // if RMB was already released (e.g. lingering parry tap window), lower it and counter-punch.
+            if (!guiMode && !mBindingsManager->isDetectingBindingState() && singleButtonFists(*world)
+                && mBindingsManager->isMouseButtonBound(A_Use, id) && mRmbGuardHeld)
+            {
+                if (world->shoveActorRagdoll())
+                {
+                    mRmbGuardHeld = false;
+                    mRmbGuardTapLeft = 0.0f;
+                    mRmbShoveBurst = 0.3f;
+                    MWBase::Environment::get().getLuaManager()->inputEvent(
+                        { MWBase::LuaManager::InputEvent::MouseButtonPressed, arg.button });
+                    return;
+                }
+            }
+            // GUARD-03: the attack press lowers the guard first (including
+            // bare-handed high boxing guard), so clicking LMB fires immediately.
+            const bool playerPowered = playerPhysical || world->isActorPoweredRagdoll(world->getPlayerPtr());
+            if (guardToAttackEnabled() && !guiMode && !mBindingsManager->isDetectingBindingState() && playerPowered
                 && (mBindingsManager->isMouseButtonBound(A_Use, id)
                     || mBindingsManager->isMouseButtonBound(A_PhysicalThrust, id))
                 && (mRagdollGuardHeld || mRmbGuardHeld || mRmbGuardTapLeft > 0.0f
@@ -675,6 +783,9 @@ namespace MWInput
             }
             const bool normalUse = !guiMode && !mBindingsManager->isDetectingBindingState()
                 && mBindingsManager->isMouseButtonBound(A_Use, id);
+            // Both weapons AND bare fists share the exact same tap-vs-drag splitter:
+            //   - Quick LMB tap (< 0.50 s & < 24 counts) -> QuickAttack
+            //   - Hold (>= 0.50 s) / drag (>= 24 counts) -> Aim Wheel wind-up (undragged release cancels cleanly)
             const bool tapDragUse = normalUse && !mRagdollThrustClaimed
                 && world->usesPlayerRagdollAttackAnimation()
                 && (mRagdollTapDrag.pending() || mRagdollTapDrag.dragging() || mRagdollTapDrag.press());
@@ -740,13 +851,21 @@ namespace MWInput
 
     void MouseManager::cancelRagdollUse()
     {
-        MWBase::Environment::get().getWorld()->cancelPlayerRagdollAttackInput();
+        MWBase::World* world = MWBase::Environment::get().getWorld();
+        world->cancelPlayerRagdollAttackInput();
         mRagdollAnimationUseClaimed = false;
         const auto tapDrag = mRagdollTapDrag.cancel();
+        const auto rightTapDrag = mRightFistTapDrag.cancel();
         mRagdollTapDragWeapon.reset();
-        if (tapDrag == RagdollTapDragAction::EndDrag
-            || mRagdollUseClaimed || mRagdollThrustClaimed || mRagdollSwingHeld)
-            MWBase::Environment::get().getWorld()->driveActorRagdollSwing(0.0f, 0.0f, false);
+        if (mLeftFistDragClaimed)
+            world->driveActorRagdollFist(false, 0.0f, 0.0f, false, false);
+        if (mRightFistDragClaimed || rightTapDrag == RagdollTapDragAction::EndDrag)
+            world->driveActorRagdollFist(true, 0.0f, 0.0f, false, false);
+        if ((tapDrag == RagdollTapDragAction::EndDrag && !mLeftFistDragClaimed)
+            || (mRagdollUseClaimed && !mLeftFistDragClaimed) || mRagdollThrustClaimed || mRagdollSwingHeld)
+            world->driveActorRagdollSwing(0.0f, 0.0f, false);
+        mLeftFistDragClaimed = false;
+        mRightFistDragClaimed = false;
         mRagdollUseClaimed = false;
         mRagdollThrustClaimed = false;
         mRagdollSwingHeld = false;
@@ -755,9 +874,15 @@ namespace MWInput
 
     void MouseManager::cancelInvalidRagdollTapDrag()
     {
+        auto& world = *MWBase::Environment::get().getWorld();
+        if ((mRightFistTapDrag.pending() || mRightFistTapDrag.dragging() || mRightFistDragClaimed)
+            && !dualHandFists(world))
+        {
+            cancelRagdollUse();
+            return;
+        }
         if (!mRagdollTapDrag.pending() && !mRagdollTapDrag.dragging())
             return;
-        auto& world = *MWBase::Environment::get().getWorld();
         if (!world.usesPlayerRagdollAttackAnimation() || !mRagdollTapDragWeapon
             || *mRagdollTapDragWeapon != playerWeapon(world))
             cancelRagdollUse();
@@ -775,13 +900,15 @@ namespace MWInput
 
         MWBase::InputManager* input = MWBase::Environment::get().getInputManager();
         const bool windowHasFocus = (SDL_GetWindowFlags(mWindow) & SDL_WINDOW_INPUT_FOCUS) != 0;
-        if (mWindowHadFocus && !windowHasFocus)
+        const bool focusLost = mWindowHadFocus && !windowHasFocus;
+        if (focusLost)
         {
             cancelRagdollUse();
-            if (mFistLeftHeld)
+            if (mRmbGuardHeld || mRmbGuardTapLeft > 0.0f || mFistTapParry)
             {
-                mFistLeftHeld = false;
-                MWBase::Environment::get().getWorld()->driveActorRagdollLeftFist(0.0f, 0.0f, false, true);
+                mRmbGuardHeld = false;
+                mRmbGuardTapLeft = 0.0f;
+                mFistTapParry = false;
             }
         }
         mWindowHadFocus = windowHasFocus;
@@ -798,7 +925,17 @@ namespace MWInput
             {
                 auto world = MWBase::Environment::get().getWorld();
                 world->cancelPlayerRagdollAttackInput();
-                if (world->driveActorRagdollSwing(0.0f, 0.0f, true))
+                if (dualHandFists(*world))
+                {
+                    if (world->driveActorRagdollFist(false, 0.0f, 0.0f, true, false))
+                    {
+                        mLeftFistDragClaimed = true;
+                        mRagdollUseClaimed = true;
+                    }
+                    else
+                        mRagdollTapDrag.cancel();
+                }
+                else if (world->driveActorRagdollSwing(0.0f, 0.0f, true))
                 {
                     mRagdollUseClaimed = true;
                     mRagdollSwingHeld = true;
@@ -807,9 +944,70 @@ namespace MWInput
                     mRagdollTapDrag.cancel();
             }
         }
+        if (mRightFistTapDrag.pending())
+        {
+            if (mRightFistTapDrag.advance(dt, true) == RagdollTapDragAction::BeginDrag)
+            {
+                auto world = MWBase::Environment::get().getWorld();
+                if (dualHandFists(*world) && world->driveActorRagdollFist(true, 0.0f, 0.0f, true, false))
+                    mRightFistDragClaimed = true;
+                else
+                    mRightFistTapDrag.cancel();
+            }
+        }
+        // Keep bare-hand A_PhysicalGuard (C by default) supporting timed palm-parry
+        // tap carry AND double-tap two-hand chest shove alongside both-button defense.
+        {
+            MWBase::World* world = MWBase::Environment::get().getWorld();
+            const bool bareDual = world && dualHandFists(*world);
+            mBothSincePress += dt;
+            if (mBothGuard)
+                mBothHeldTime += dt;
+            if (focusLost || !mMouseLookEnabled || input->controlsDisabled()
+                || MWBase::Environment::get().getWindowManager()->isGuiMode() || !bareDual)
+            {
+                mBothGuard = mBothRelease = mBothShoveConsumed = false;
+                if (focusLost || !mMouseLookEnabled || input->controlsDisabled()
+                    || MWBase::Environment::get().getWindowManager()->isGuiMode())
+                {
+                    mLeftDown = mRightDown = false;
+                    mLeftKickPress = mRightKickPress = false;
+                }
+            }
+            const bool guardKeyDown = mBindingsManager->actionIsActive(A_PhysicalGuard) && mMouseLookEnabled
+                && !input->controlsDisabled() && !MWBase::Environment::get().getWindowManager()->isGuiMode();
+            if (guardKeyDown && !mGuardKeyWasDown && bareDual)
+            {
+                if (mGuardKeySincePress < 0.30f && world->shoveActorRagdoll())
+                {
+                    mGuardKeySincePress = 10.0f;
+                    mGuardYielded = true;
+                    mRmbGuardTapLeft = 0.0f;
+                }
+                else
+                {
+                    mGuardKeySincePress = 0.0f;
+                    mGuardKeyHeldTime = 0.0f;
+                }
+            }
+            else if (guardKeyDown)
+            {
+                mGuardKeyHeldTime += dt;
+            }
+            else if (mGuardKeyWasDown && bareDual && palmTapSettings().mWindow > 0.0f
+                && mGuardKeyHeldTime < RagdollCore::sPalmTapHeld && !mGuardYielded)
+            {
+                mGuardTapWindow = palmTapSettings().mWindow;
+                mRmbGuardTapLeft = RagdollCore::palmTapLeft(palmTapSettings(), mGuardKeyHeldTime);
+                mFistTapParry = true;
+                mFistGuardSincePress = mGuardKeyHeldTime;
+            }
+            mGuardKeyWasDown = guardKeyDown;
+            mGuardKeySincePress += dt;
+        }
         const bool held = (!mRagdollAnimationUseClaimed || mRagdollThrustClaimed)
             && mMouseLookEnabled && !input->controlsDisabled()
-            && (mRagdollUseClaimed || mRagdollThrustClaimed
+            && ((mRagdollUseClaimed && !mLeftFistDragClaimed) || mRagdollThrustClaimed
                 || mBindingsManager->actionIsActive(A_PhysicalThrust));
         // An idle input device must not cancel a swing submitted by another
         // input source. Still release a native hold on button-up, disabled
@@ -836,25 +1034,9 @@ namespace MWInput
         mRmbShoveBurst = std::max(0.0f, mRmbShoveBurst - dt);
         if (!mMouseLookEnabled || input->controlsDisabled()
             || MWBase::Environment::get().getWindowManager()->isGuiMode())
-        {
             mRmbGuardHeld = false;
-            mFistGuard = false;
-            mFistGuardLinger = 0;
-        }
-        // FIST-06: the left fist's hold ends unthrown with the game's input
-        // (a menu; lost focus, above) or the fists themselves (a weapon drawn).
-        if (mFistLeftHeld
-            && (!mMouseLookEnabled || input->controlsDisabled()
-                || MWBase::Environment::get().getWindowManager()->isGuiMode()
-                || !steeredFists(*MWBase::Environment::get().getWorld())))
-        {
-            mFistLeftHeld = false;
-            MWBase::Environment::get().getWorld()->driveActorRagdollLeftFist(0.0f, 0.0f, false, true);
-        }
-        else if (mFistLeftHeld)
-            MWBase::Environment::get().getWorld()->driveActorRagdollLeftFist(0.0f, 0.0f, true, false);
         const bool guardInput
-            = mBindingsManager->actionIsActive(A_PhysicalGuard) || mRmbGuardHeld || mRmbGuardTapLeft > 0.0f;
+            = mBindingsManager->actionIsActive(A_PhysicalGuard) || mBothGuard || mRmbGuardHeld || mRmbGuardTapLeft > 0.0f;
         // GUARD-03: a guard an attack lowered comes back with a new press.
         if (!guardInput)
             mGuardYielded = false;
@@ -866,6 +1048,22 @@ namespace MWInput
             const bool accepted = MWBase::Environment::get().getWorld()->driveActorRagdollSwing(0.0f, 0.0f, held,
                 mRagdollThrustClaimed || mBindingsManager->actionIsActive(A_PhysicalThrust));
             mRagdollSwingHeld = held && accepted;
+        }
+        if (mLeftFistDragClaimed)
+        {
+            const bool keep = mMouseLookEnabled && !input->controlsDisabled();
+            const bool accepted = MWBase::Environment::get().getWorld()->driveActorRagdollFist(
+                false, 0.0f, 0.0f, keep, false);
+            mLeftFistDragClaimed = keep && accepted;
+            if (!mLeftFistDragClaimed)
+                mRagdollUseClaimed = false;
+        }
+        if (mRightFistDragClaimed)
+        {
+            const bool keep = mMouseLookEnabled && !input->controlsDisabled();
+            const bool accepted = MWBase::Environment::get().getWorld()->driveActorRagdollFist(
+                true, 0.0f, 0.0f, keep, false);
+            mRightFistDragClaimed = keep && accepted;
         }
 
         if (!mMouseLookEnabled)
@@ -886,7 +1084,11 @@ namespace MWInput
 
         // Only actually turn player when we're not in vanity mode
         bool playerLooking = MWBase::Environment::get().getInputManager()->getControlSwitch("playerlooking");
-        if (!MWBase::Environment::get().getWorld()->vanityRotateCamera(rot) && playerLooking)
+        if (playerLooking && MWBase::Environment::get().getWorld()->handlePlayerTargetLockLook(-rot[2], -rot[0]))
+        {
+            // Consumed by target lock (look-away or flick).
+        }
+        else if (!MWBase::Environment::get().getWorld()->vanityRotateCamera(rot) && playerLooking)
         {
             MWWorld::Player& player = MWBase::Environment::get().getWorld()->getPlayer();
             player.yaw(-rot[2]);

@@ -9,7 +9,10 @@
 #include "../mwworld/cellstore.hpp" // for Doors
 
 #include <components/esm3/loadpgrd.hpp>
+#include <ragdollcore/aithreat.hpp>
+#include <ragdollcore/crowdroom.hpp>
 #include <ragdollcore/dueltactics.hpp>
+#include <ragdollcore/spellblow.hpp>
 
 namespace ESM
 {
@@ -62,10 +65,22 @@ namespace MWMechanics
         // DUEL-AI-01 stage 1: a powered melee fighter's tactics.
         RagdollCore::DuelTacticsState mDuel;
         bool mDuelActive = false;
+        bool mDuelCornered = false; // last logged mCornered state (logged once per change)
         bool mDuelDodgeLogged = false; // the current dodge has been logged
         std::string_view mDuelNowLogged; // the immediate attack (press, back cut, stagger cut) logged
         float mDuelSinceDown = 1.0e9f; // seconds since this fighter was last down
         bool mDuelRun = false;
+        // R3 order 3 (STRIKE_OPENER): this fighter's strikes in their
+        // exchange; the duel marks a strike that answers the foe (a riposte,
+        // a press, a back or stagger cut) as a follow-up.
+        RagdollCore::StrikeExchangeState mExchange;
+        std::uint32_t mOpenerCycle = 0;
+        RagdollCore::StrikeRole mStrikeRole = RagdollCore::StrikeRole::Free;
+        bool mStrikeReply = false;
+        // STRIKE_ALLY_ARC: the nearest someone else in this fighter's strike
+        // arc this frame, and how long its strike has waited for them.
+        RagdollCore::AllyInArc mAllyArc;
+        float mAllyWait = 0.0f;
         // AI-02 item 2 (OPENMW_RAGDOLL_AI_THREAT): the target's last position,
         // differenced per frame into its own speed toward this fighter
         // (smoothed), and the guard the tactics want up (a backpedal).
@@ -73,6 +88,7 @@ namespace MWMechanics
         bool mDuelTargetLastValid = false;
         const void* mDuelTargetRef = nullptr; // whose position mDuelTargetLast is
         float mDuelWheelTime = 0.0f; // seconds the wheel has been in wind-up/cut
+        int mDuelPrevWheelStage = 0;
         float mDuelClosing = 0.0f;
         // K2_AI_ARRIVE: its own position, differenced into its speed toward the target.
         osg::Vec3f mDuelSelfLast;
@@ -81,6 +97,35 @@ namespace MWMechanics
         bool mDuelGuardWanted = false;
         // AI-02 item 1a (OPENMW_RAGDOLL_AI_AIM): seconds in its wheel's recover stage.
         float mDuelWheelRecover = 0.0f;
+        // CROWD up stairs (OPENMW_RAGDOLL_DUEL_PATH): near the target but
+        // following the path, not duelling.
+        RagdollCore::DuelPathState mDuelPath;
+        // CROWD variety (OPENMW_RAGDOLL_CROWD_VARIETY): this engagement's
+        // temper, drawn again each time a duel begins.
+        bool mCrowdTempered = false;
+        RagdollCore::CrowdTemper mCrowdTemper;
+        // MAGIC-DESIGN.md Rule 11 (OPENMW_RAGDOLL_SPELL_AI): ranged NPC caster spacing/weave.
+        RagdollCore::CasterTacticsState mCasterTactics;
+        // K2_THREAT: target velocity lead, opening snapshot and full-wind cadence.
+        osg::Vec3f mDuelTargetVel{};
+        float mDuelGap = 0.0f;
+        float mDuelThreatRank = 0.0f;
+        float mDuelThreatApex = 0.0f;
+        float mDuelWeakFactor = 0.0f;
+        bool mDuelOppRecovering = false;
+        bool mDuelOppOffBalance = false;
+        bool mDuelOppTired = false;
+        bool mDuelOppGuardBroken = false;
+        bool mDuelOppDowned = false;
+        bool mDuelLastRiposte = false;
+        int mThreatConsecutiveFull = 0;
+        // Direct-chase progress watchdog: if direct pursuit without a Detour path
+        // fails to close by >= 30 u within 2.0 s, pause direct chase for 6.0 s
+        // so vanilla no-path flight decides.
+        bool mDirectChaseActive = false;
+        float mDirectChaseBestDist = 1.0e9f;
+        float mDirectChaseStallTime = 0.0f;
+        float mDirectChaseCooldown = 0.0f;
 
         AiCombatStorage();
 
@@ -136,9 +181,10 @@ namespace MWMechanics
             MWWorld::MovementDirectionFlags supportedMovementDirections, AiCombatStorage& storage);
 
         /// Transfer desired movement (from AiCombatStorage) to Actor
-        void updateActorsMovement(const MWWorld::Ptr& actor, float duration, AiCombatStorage& storage);
-        void rotateActorOnAxis(const MWWorld::Ptr& actor, int axis, MWMechanics::Movement& actorMovementSettings,
-            AiCombatStorage& storage);
+        void updateActorsMovement(
+            const MWWorld::Ptr& actor, const MWWorld::Ptr& target, float duration, AiCombatStorage& storage);
+        void rotateActorOnAxis(const MWWorld::Ptr& actor, int axis, float duration,
+            MWMechanics::Movement& actorMovementSettings, AiCombatStorage& storage);
     };
 
 }

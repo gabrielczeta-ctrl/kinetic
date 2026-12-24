@@ -35,9 +35,13 @@
 
 #include <components/esm3/loadbody.hpp>
 #include <components/esm3/loadarmo.hpp>
+#include <components/esm3/loadench.hpp>
 #include <components/esm3/loadmgef.hpp>
 #include <components/esm3/loadrace.hpp>
 #include <components/esm3/loadskil.hpp>
+#include <components/esm3/loadspel.hpp>
+#include <components/esm3/loadstat.hpp>
+#include "../mwphysics/physicssystem.hpp"
 #include <components/misc/strings/algorithm.hpp>
 #include <components/resource/resourcesystem.hpp>
 #include <components/resource/scenemanager.hpp>
@@ -747,15 +751,109 @@ namespace MWRender
             stateset->setRenderBinToInherit();
     }
 
+    namespace
+    {
+        bool isSolidFirstPersonHandPart(ESM::PartReferenceType type)
+        {
+            switch (type)
+            {
+                case ESM::PRT_LHand:
+                case ESM::PRT_RHand:
+                case ESM::PRT_LWrist:
+                case ESM::PRT_RWrist:
+                case ESM::PRT_LForearm:
+                case ESM::PRT_RForearm:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        osg::Vec3f firstPersonHandDissolveSettings()
+        {
+            static const auto hand_tuned = RagdollCore::tuned<osg::Vec3f>([] {
+                osg::Vec3f value(4.0f, 8.0f, 0.0f);
+                if (const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_FP_HAND_DISSOLVE"))
+                {
+                    float a = 0, b = 0, c = 0;
+                    const int read = std::sscanf(text, "%f,%f,%f", &a, &b, &c);
+                    value = read >= 2 && b > a ? osg::Vec3f(a, b, read == 3 ? c : 0.0f) : osg::Vec3f();
+                }
+                return value;
+            });
+            return hand_tuned.get();
+        }
+
+        osg::Vec2f armFadeSettings()
+        {
+            static const auto tuned = RagdollCore::tuned<osg::Vec2f>([] {
+                osg::Vec2f value(9.0f, 30.0f);
+                if (const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_K2_ARM_FADE"))
+                {
+                    float a = 0, b = 0;
+                    value = std::sscanf(text, "%f,%f", &a, &b) == 2 && b > a && a >= 0.0f ? osg::Vec2f(a, b)
+                                                                                         : osg::Vec2f();
+                }
+                return value;
+            });
+            return tuned.get();
+        }
+
+        osg::Vec3f firstPersonPauldronDissolveSettings()
+        {
+            return osg::Vec3f(26.0f, 38.0f, 1.0f);
+        }
+
+        bool isFirstPersonPauldronPart(ESM::PartReferenceType type)
+        {
+            return type == ESM::PRT_LPauldron || type == ESM::PRT_RPauldron;
+        }
+
+        // The held shield (bookmark 12-04 0:30: "we need to make the shield
+        // less transparent"). It took the body's dissolve (11 u to 22 u, 41 u
+        // at the middle of the view), so a raised shield 18-30 u from the eye
+        // was mostly dithered away. Its own, tighter band: gone inside 8 u,
+        // whole past 18 u (27 u at the middle of the view).
+        // OPENMW_RAGDOLL_FP_SHIELD_DISSOLVE = "start, solid, centre share".
+        osg::Vec3f firstPersonShieldDissolveSettings()
+        {
+            static const auto shield_tuned = RagdollCore::tuned<osg::Vec3f>([] {
+                osg::Vec3f value(8.0f, 18.0f, 0.5f);
+                if (const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_FP_SHIELD_DISSOLVE"))
+                {
+                    float a = 0, b = 0, c = 0;
+                    const int read = std::sscanf(text, "%f,%f,%f", &a, &b, &c);
+                    value = read >= 2 && b > a ? osg::Vec3f(a, b, read == 3 ? c : 0.0f) : osg::Vec3f();
+                }
+                return value;
+            });
+            return shield_tuned.get();
+        }
+
+        void applyNodeNearDissolve(osg::Node* node, const osg::Vec3f& value, bool forceAttach = false)
+        {
+            if (!node)
+                return;
+            osg::StateSet* stateset = node->getOrCreateStateSet();
+            if (osg::Uniform* uniform = stateset->getUniform("nearDissolve"))
+                uniform->set(value);
+            else if (forceAttach || value != osg::Vec3f())
+            {
+                osg::ref_ptr<osg::Uniform> newUniform = new osg::Uniform("nearDissolve", value);
+                newUniform->setDataVariance(osg::Object::DYNAMIC);
+                stateset->addUniform(newUniform);
+            }
+        }
+    }
+
     void NpcAnimation::applyNearDissolve()
     {
         // KINETIC (10-09, user: "we need some way to also make the character
         // model not block the player vision ... dissolve the body"): in first
-        // person the player's own arms, hands and weapon dissolve with a
-        // screen-door dither where they come close to the eye, more so near
-        // the middle of the view. OPENMW_RAGDOLL_FP_DISSOLVE = "gone, solid,
-        // centre" (world units, units, extra share of solid toward the
-        // centre); 0 = off. Uniform defaults to off at the scene root.
+        // person the player's own shoulders, upper arms and torso dissolve
+        // with a screen-door dither where they come close to the eye, more so
+        // near the middle of the view. Hands, wrists and forearms keep only a
+        // tiny near-clip fade (4-8 u) so fists/weapons stay crisp and solid.
         static const auto settings_tuned = RagdollCore::tuned<osg::Vec3f>([] {
             osg::Vec3f value(10.0f, 22.0f, 0.8f);
             if (const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_FP_DISSOLVE"))
@@ -766,19 +864,109 @@ namespace MWRender
             }
             return value;
         });
-        static const auto& settings = settings_tuned.get();
         if (!mObjectRoot)
             return;
-        const osg::Vec3f value = mViewMode == VM_FirstPerson ? settings : osg::Vec3f();
-        osg::StateSet* stateset = mObjectRoot->getOrCreateStateSet();
-        if (osg::Uniform* uniform = stateset->getUniform("nearDissolve"))
-            uniform->set(value);
-        else if (value != osg::Vec3f())
+        const bool fp = mViewMode == VM_FirstPerson;
+        osg::Vec3f bodyValue = fp ? settings_tuned.get() : osg::Vec3f();
+        if (fp && mTumbleFade > 0.0f)
+            bodyValue += (osg::Vec3f(110.0f, 150.0f, 0.0f) - bodyValue) * mTumbleFade;
+        applyNodeNearDissolve(mObjectRoot.get(), bodyValue);
+        const osg::Vec3f handValue = fp ? firstPersonHandDissolveSettings() : osg::Vec3f();
+        // K2_ARM_FADE = "start,end" units from the wrist (user 12-16: "the
+        // cutoff for the shader in the arms/hands is too harsh please blend it
+        // more"). The forearm was solid up to the elbow and the upper arm mostly
+        // gone, a hard edge between two meshes. Now the whole arm goes over from
+        // the hand's fade to the body's along its length. 0 = the old edge.
+        const osg::Vec2f armFade = armFadeSettings();
+        mArmFadeOn = fp && armFade.y() > 0.0f;
+        for (const ESM::PartReferenceType type : { ESM::PRT_LHand, ESM::PRT_RHand, ESM::PRT_LWrist, ESM::PRT_RWrist,
+                 ESM::PRT_LForearm, ESM::PRT_RForearm, ESM::PRT_LUpperarm, ESM::PRT_RUpperarm })
         {
-            osg::ref_ptr<osg::Uniform> uniform = new osg::Uniform("nearDissolve", value);
-            uniform->setDataVariance(osg::Object::DYNAMIC);
-            stateset->addUniform(uniform);
+            if (!mObjectParts[type])
+                continue;
+            const bool upper = type == ESM::PRT_LUpperarm || type == ESM::PRT_RUpperarm;
+            const bool left = type == ESM::PRT_LHand || type == ESM::PRT_LWrist || type == ESM::PRT_LForearm
+                || type == ESM::PRT_LUpperarm;
+            osg::Node* node = mObjectParts[type]->getNode();
+            applyNodeNearDissolve(node, mArmFadeOn || upper ? bodyValue : handValue, fp);
+            auto& joints = mArmFadeJoints[left ? 0 : 1];
+            for (int joint = 0; joint < 3 && !joints[joint]; ++joint)
+            {
+                const char* const names[3] = { "armFadeWrist", "armFadeElbow", "armFadeShoulder" };
+                joints[joint] = new osg::Uniform(names[joint], osg::Vec3f());
+                joints[joint]->setDataVariance(osg::Object::DYNAMIC);
+            }
+            osg::StateSet* stateset = node->getOrCreateStateSet();
+            const osg::Vec4f fade = mArmFadeOn
+                ? osg::Vec4f(armFade.x(), armFade.y(), handValue.x(), std::max(handValue.y(), handValue.x() + 0.01f))
+                : osg::Vec4f();
+            if (osg::Uniform* uniform = stateset->getUniform("armFade"))
+                uniform->set(fade);
+            else if (mArmFadeOn)
+            {
+                osg::ref_ptr<osg::Uniform> uniformFade = new osg::Uniform("armFade", fade);
+                uniformFade->setDataVariance(osg::Object::DYNAMIC);
+                stateset->addUniform(uniformFade);
+                for (const auto& joint : joints)
+                    stateset->addUniform(joint);
+            }
         }
+        // Spiky pauldrons (e.g., Bonemold, Orcish) extend right past the body dissolve
+        // radius (22 u) and intrude across the lower 1st-person viewport during
+        // swings and blocks; give them a wider 1st-person near-dissolve radius.
+        const osg::Vec3f pauldronValue = fp ? firstPersonPauldronDissolveSettings() : osg::Vec3f();
+        for (const ESM::PartReferenceType type : { ESM::PRT_LPauldron, ESM::PRT_RPauldron })
+        {
+            if (mObjectParts[type])
+                applyNodeNearDissolve(mObjectParts[type]->getNode(), pauldronValue, fp);
+        }
+        if (mObjectParts[ESM::PRT_Shield])
+        {
+            const osg::Vec3f baseShield = firstPersonShieldDissolveSettings();
+            const float s = std::clamp(mShieldThreatBlend, 0.0f, 1.0f);
+            const osg::Vec3f solidShield(3.2f, 6.8f, 0.04f);
+            const osg::Vec3f dynamicShield = baseShield * (1.0f - s) + solidShield * s;
+            applyNodeNearDissolve(mObjectParts[ESM::PRT_Shield]->getNode(), fp ? dynamicShield : osg::Vec3f(), fp);
+        }
+    }
+
+    void NpcAnimation::updateArmFade(const osg::Matrixf& view)
+    {
+        if (!mArmFadeOn)
+            return;
+        const char* const names[2][3] = { { "bip01 l hand", "bip01 l forearm", "bip01 l upperarm" },
+            { "bip01 r hand", "bip01 r forearm", "bip01 r upperarm" } };
+        for (int side = 0; side < 2; ++side)
+            for (int joint = 0; joint < 3; ++joint)
+            {
+                const osg::Node* bone = mArmFadeJoints[side][joint] ? getNode(names[side][joint]) : nullptr;
+                if (!bone)
+                    continue;
+                const osg::NodePathList paths = bone->getParentalNodePaths();
+                if (!paths.empty())
+                    mArmFadeJoints[side][joint]->set(
+                        osg::Vec3f(osg::computeLocalToWorld(paths[0]).getTrans() * osg::Matrixd(view)));
+            }
+    }
+
+    void NpcAnimation::updateTumbleFade(const osg::Matrixf& view, bool stable)
+    {
+        float fade = 0.0f;
+        if (const osg::Node* pelvis = stable ? getNode("bip01 pelvis") : nullptr)
+        {
+            const osg::NodePathList paths = pelvis->getParentalNodePaths();
+            if (!paths.empty())
+            {
+                // Standing the hips are ~45 u under the eye, crouched ~35.
+                const double below
+                    = osg::Matrixd::inverse(osg::Matrixd(view)).getTrans().z() - osg::computeLocalToWorld(paths[0]).getTrans().z();
+                fade = std::clamp(static_cast<float>((30.0 - below) / 10.0), 0.0f, 1.0f);
+            }
+        }
+        if (std::abs(fade - mTumbleFade) < 0.02f && (fade > 0.0f) == (mTumbleFade > 0.0f))
+            return;
+        mTumbleFade = fade;
+        applyNearDissolve();
     }
 
     void NpcAnimation::rebuild()
@@ -1077,6 +1265,8 @@ namespace MWRender
             }
         // K2_WOUND_HEAL: wounds heal with health, armour marks with repair.
         healWounds();
+        // School/effect-colored glowing hands when spell stance or live-palm touch is active.
+        updateSpellHandGlow(timepassed);
         // FX4: fresh wounds' blood keeps running downhill.
         if (mWoundFx)
             mWoundFx->update();
@@ -1270,6 +1460,15 @@ namespace MWRender
         }
 
         osg::Node* node = mObjectParts[type]->getNode();
+        if (mViewMode == VM_FirstPerson)
+        {
+            if (isSolidFirstPersonHandPart(type))
+                applyNodeNearDissolve(node, firstPersonHandDissolveSettings(), true);
+            else if (isFirstPersonPauldronPart(type))
+                applyNodeNearDissolve(node, firstPersonPauldronDissolveSettings(), true);
+            else if (type == ESM::PRT_Shield)
+                applyNodeNearDissolve(node, firstPersonShieldDissolveSettings(), true);
+        }
         if (node->getNumChildrenRequiringUpdateTraversal() > 0)
         {
             std::shared_ptr<SceneUtil::ControllerSource> src;
@@ -1325,6 +1524,12 @@ namespace MWRender
         // bones used by the camera and physics. Equipment changes take this path too.
         if (mViewMode == VM_FirstPerson && (type == ESM::PRT_Head || type == ESM::PRT_Hair || type == ESM::PRT_Neck))
             node->setNodeMask(0);
+
+        if (WoundFxSet::enabled())
+        {
+            Resource::SceneManager* sceneMgr = mResourceSystem->getSceneManager();
+            WoundFxSet::prewarm(node, sceneMgr->getShaderManager(), sceneMgr->getIncrementalCompileOperation());
+        }
 
         return true;
     }
@@ -1692,8 +1897,8 @@ namespace MWRender
                 }
                 else if (stroke == WoundFxSet::Kind_Bruise)
                 {
-                    halfWidth = 1.0f + 1.0f * strength;
-                    length = 0.6f * halfWidth;
+                    halfWidth = 1.35f + 1.35f * strength;
+                    length = 0.75f * halfWidth;
                 }
                 if (fxLength > 0)
                     length = fxLength;
@@ -1705,6 +1910,18 @@ namespace MWRender
                 {
                     length *= WoundFxSet::armourMarkScale();
                     halfWidth *= WoundFxSet::armourMarkScale();
+                }
+                // What wells from under the mark keeps the blow's own size.
+                const float bleedLength = length;
+                const float bleedHalfWidth = halfWidth;
+                // A helmet is small and takes blow after blow: its dents are
+                // smaller, and shallower for their size.
+                float markStrength = strength;
+                if (drawnKind == WoundFxSet::Kind_Scratch && stroke == WoundFxSet::Kind_Bruise && region == "head")
+                {
+                    length *= WoundFxSet::helmetDentScale();
+                    halfWidth *= WoundFxSet::helmetDentScale();
+                    markStrength *= 0.5f;
                 }
                 WoundFxSet& fx = woundFx();
                 Shader::ShaderManager& shaderManager = mResourceSystem->getSceneManager()->getShaderManager();
@@ -1729,7 +1946,7 @@ namespace MWRender
                     return parent;
                 };
                 if (fx.addWound(*query.mDrawable, query.mParent.get(), *query.mPosed, query.mMatrix, query.mHit, n,
-                        u, drawnKind, length, halfWidth, strength, seed, shaderManager, stroke, softArmour,
+                        u, drawnKind, length, halfWidth, markStrength, seed, shaderManager, stroke, softArmour,
                         runFrame(query.mDrawable.get(), query.mParent.get())))
                 {
                     // The same wound on the region's other drawables of its
@@ -1760,7 +1977,7 @@ namespace MWRender
                         other.mPosed->accept(spill);
                         if (spill.mFound)
                             fx.addWound(*other.mDrawable, other.mParent.get(), *other.mPosed, other.mMatrix,
-                                spill.mPoint, n, u, drawnKind, length, halfWidth, strength, seed, shaderManager,
+                                spill.mPoint, n, u, drawnKind, length, halfWidth, markStrength, seed, shaderManager,
                                 stroke, softArmour, runFrame(other.mDrawable.get(), other.mParent.get()));
                     }
                     // A hard blow on armour bleeds out from under it
@@ -1775,12 +1992,12 @@ namespace MWRender
                         if (down.length2() < 0.05f)
                             down = v;
                         down.normalize();
-                        const osg::Vec3f welling = center + down * (0.35f * length + 1.0f);
+                        const osg::Vec3f welling = center + down * (0.35f * bleedLength + 1.0f);
                         const float ooze = 0.6f + 0.4f * std::clamp(
                             (strength - WoundFxSet::armourBleedSeverity()) / 0.4f, 0.0f, 1.0f);
                         fx.addWound(*query.mDrawable, query.mParent.get(), *query.mPosed, query.mMatrix,
                             welling * osg::Matrix::inverse(query.mMatrix), n, down, WoundFxSet::Kind_Stain,
-                            0.5f * length, 0.9f * halfWidth * ooze, strength, WoundFxSet::bleedSeed(seed),
+                            0.5f * bleedLength, 0.9f * bleedHalfWidth * ooze, strength, WoundFxSet::bleedSeed(seed),
                             shaderManager,
                             WoundFxSet::Kind_Bruise, false, runFrame(query.mDrawable.get(), query.mParent.get()));
                     }
@@ -1931,10 +2148,8 @@ namespace MWRender
 
     void NpcAnimation::healWounds()
     {
-        static const auto settings_tuned = RagdollCore::tuned<RagdollCore::WoundHealSettings>([] {
-            return RagdollCore::parseWoundHealSettings(RagdollCore::tuningText("OPENMW_RAGDOLL_K2_WOUND_HEAL"));
-        });
-        static const auto& settings = settings_tuned.get();
+        // K2_WOUND_HEAL, settled (was a switch).
+        static const RagdollCore::WoundHealSettings settings = RagdollCore::parseWoundHealSettings("1,1");
         int body = 0;
         int armour = 0;
         for (const WoundSeed& seed : mWoundSeeds)
@@ -2006,6 +2221,163 @@ namespace MWRender
         const osg::StateAttribute::GLModeValue mode = osg::StateAttribute::ON | osg::StateAttribute::OVERRIDE;
         stateset->addUniform(new osg::Uniform("anatomicalDamageTint", tint), mode);
         node->setStateSet(stateset);
+    }
+
+    void NpcAnimation::applySpellHandTint(osg::Node* node, const osg::Vec4f& tint)
+    {
+        // Always a fresh state set, as applyPartDamageTint: the one on the
+        // node may be in use by the draw traversal of the previous frame.
+        osg::ref_ptr<osg::StateSet> stateset = node->getStateSet()
+            ? new osg::StateSet(*node->getStateSet(), osg::CopyOp::SHALLOW_COPY)
+            : new osg::StateSet;
+        if (tint.a() > 0.0f)
+            stateset->addUniform(
+                new osg::Uniform("spellHandTint", tint), osg::StateAttribute::ON | osg::StateAttribute::OVERRIDE);
+        else
+            stateset->removeUniform("spellHandTint");
+        node->setStateSet(stateset);
+    }
+
+    void NpcAnimation::clearSpellHandGlow()
+    {
+        for (auto& tinted : mSpellHandTinted)
+        {
+            osg::ref_ptr<osg::Node> node;
+            if (tinted.lock(node))
+                applySpellHandTint(node, osg::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
+            tinted = nullptr;
+        }
+        if (!mSpellHandVfxKey.empty())
+        {
+            removeEffect("kinetic_spell_hand_l");
+            removeEffect("kinetic_spell_hand_r");
+            mSpellHandVfxKey.clear();
+        }
+        mSpellHandLastColor.set(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    void NpcAnimation::updateSpellHandGlow(float timepassed)
+    {
+        static constexpr std::array<ESM::PartReferenceType, 4> kHandParts{
+            ESM::PRT_LHand, ESM::PRT_RHand, ESM::PRT_LWrist, ESM::PRT_RWrist
+        };
+        // Only a live touch palm lights the hands (user 12-01): a readied
+        // spell shows nothing of its own, and casting keeps Morrowind's own
+        // hand effect. Nothing below runs for anyone else.
+        if (mPtr.isEmpty() || !mPtr.getClass().isActor() || !MWPhysics::PhysicsSystem::hasLivePalmTouch(mPtr)
+            || mPtr.getClass().getCreatureStats(mPtr).isDead())
+        {
+            clearSpellHandGlow();
+            return;
+        }
+        const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+
+        // Pick vivid color from the selected spell/enchantment's primary effect,
+        // falling back to a clear per-school palette when an effect is uncolored.
+        const MWWorld::ESMStore& store = *MWBase::Environment::get().getESMStore();
+        const ESM::MagicEffect* primaryEffect = nullptr;
+        if (const ESM::RefId spellId = stats.getSpells().getSelectedSpell(); !spellId.empty())
+        {
+            if (const ESM::Spell* spell = store.get<ESM::Spell>().search(spellId);
+                spell && !spell->mEffects.mList.empty())
+                primaryEffect = store.get<ESM::MagicEffect>().search(spell->mEffects.mList.front().mData.mEffectID);
+        }
+        if (!primaryEffect && mPtr.getClass().hasInventoryStore(mPtr))
+        {
+            const auto& inv = mPtr.getClass().getInventoryStore(mPtr);
+            const auto selected = inv.getSelectedEnchantItem();
+            if (selected != inv.end())
+            {
+                const ESM::RefId enchId = selected->getClass().getEnchantment(*selected);
+                if (!enchId.empty())
+                    if (const ESM::Enchantment* ench = store.get<ESM::Enchantment>().search(enchId);
+                        ench && !ench->mEffects.mList.empty())
+                        primaryEffect
+                            = store.get<ESM::MagicEffect>().search(ench->mEffects.mList.front().mData.mEffectID);
+            }
+        }
+
+        osg::Vec4f baseColor(0.48f, 0.62f, 1.00f, 1.0f);
+        if (primaryEffect)
+        {
+            const osg::Vec4f effColor = primaryEffect->getColor();
+            const float peak = std::max({ effColor.r(), effColor.g(), effColor.b() });
+            if (peak >= 0.25f)
+                baseColor = osg::Vec4f(effColor.r(), effColor.g(), effColor.b(), 1.0f);
+            else
+            {
+                const ESM::RefId& school = primaryEffect->mData.mSchool;
+                if (school == ESM::Skill::Destruction)
+                    baseColor.set(1.00f, 0.32f, 0.10f, 1.0f);
+                else if (school == ESM::Skill::Restoration)
+                    baseColor.set(1.00f, 0.92f, 0.45f, 1.0f);
+                else if (school == ESM::Skill::Alteration)
+                    baseColor.set(0.25f, 0.92f, 0.55f, 1.0f);
+                else if (school == ESM::Skill::Illusion)
+                    baseColor.set(0.88f, 0.35f, 1.00f, 1.0f);
+                else if (school == ESM::Skill::Mysticism)
+                    baseColor.set(0.62f, 0.30f, 1.00f, 1.0f);
+                else if (school == ESM::Skill::Conjuration)
+                    baseColor.set(0.38f, 0.48f, 1.00f, 1.0f);
+            }
+        }
+
+        // The tint: the colour at full strength (its brightest channel at 1,
+        // so a dark effect colour still glows), blended over the hand's own
+        // surface by a fast pulse. objects.frag does the blend.
+        const float peak = std::max({ baseColor.r(), baseColor.g(), baseColor.b(), 0.01f });
+        mSpellHandPulsePhase += timepassed * 14.0f;
+        mSpellHandUpdateAccum += timepassed;
+        const float pulse = 0.5f + 0.5f * std::sin(mSpellHandPulsePhase);
+        const osg::Vec4f tint(baseColor.r() / peak, baseColor.g() / peak, baseColor.b() / peak, 0.72f + 0.2f * pulse);
+        const bool tintTick = mSpellHandUpdateAccum >= 0.05f || mSpellHandLastColor.a() <= 0.0f;
+        if (tintTick)
+        {
+            mSpellHandUpdateAccum = 0.0f;
+            mSpellHandLastColor = tint;
+        }
+
+        // The spell's looping particle aura ("VFX_Hands") on both hand bones,
+        // the larger on the right, in 1st and 3rd person.
+        const std::string particleTex = primaryEffect ? primaryEffect->mParticle.getOriginal() : std::string{};
+        const std::string wantVfxKey = particleTex + (mViewMode == VM_FirstPerson ? ":fp" : ":tp");
+        if (wantVfxKey != mSpellHandVfxKey)
+        {
+            removeEffect("kinetic_spell_hand_l");
+            removeEffect("kinetic_spell_hand_r");
+            mSpellHandVfxKey.clear();
+            if (const ESM::Static* castStatic
+                = store.get<ESM::Static>().search(ESM::RefId::stringRefId("VFX_Hands"));
+                castStatic && !castStatic->mModel.empty())
+            {
+                const VFS::Path::Normalized castModel
+                    = Misc::ResourceHelpers::correctMeshPath(castStatic->mModel.getNormalized());
+                const float rScale = mViewMode == VM_FirstPerson ? 1.05f : 1.25f;
+                const float lScale = (mViewMode == VM_FirstPerson ? 0.52f : 0.72f) * 0.85f;
+                if (getNode("Bip01 L Hand"))
+                    addEffect(castModel.value(), "kinetic_spell_hand_l", true, "Bip01 L Hand", particleTex, false,
+                        false, osg::Matrix::scale(lScale, lScale, lScale));
+                if (getNode("Bip01 R Hand"))
+                    addEffect(castModel.value(), "kinetic_spell_hand_r", true, "Bip01 R Hand", particleTex, false,
+                        false, osg::Matrix::scale(rScale, rScale, rScale));
+                mSpellHandVfxKey = wantVfxKey;
+            }
+        }
+
+        for (std::size_t i = 0; i < kHandParts.size(); ++i)
+        {
+            const ESM::PartReferenceType part = kHandParts[i];
+            osg::Node* node = mObjectParts[part] ? mObjectParts[part]->getNode() : nullptr;
+            osg::ref_ptr<osg::Node> tinted;
+            const bool sameNode = mSpellHandTinted[i].lock(tinted) && tinted.get() == node;
+            // The part was replaced (an equipment change): the old node goes
+            // with its tint, the new one is tinted at once.
+            if (!sameNode && tinted)
+                applySpellHandTint(tinted, osg::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
+            mSpellHandTinted[i] = node;
+            if (node && (tintTick || !sameNode))
+                applySpellHandTint(node, mSpellHandLastColor);
+        }
     }
 
     void NpcAnimation::setAnatomicalDamageTint(std::string_view region, float intensity)
@@ -2340,6 +2712,23 @@ namespace MWRender
         if (part == nullptr)
             return nullptr;
         return part->getNode();
+    }
+
+    void NpcAnimation::updateShieldThreatOpacity(float proximity, float dt)
+    {
+        const float target = std::clamp(proximity, 0.0f, 1.0f);
+        const float rate = target > mShieldThreatBlend ? (dt / 0.06f) : (dt / 0.26f);
+        const float next = mShieldThreatBlend + std::clamp(target - mShieldThreatBlend, -rate, rate);
+        if (std::abs(next - mShieldThreatBlend) < 1e-4f)
+            return;
+        mShieldThreatBlend = next;
+        if (mViewMode == VM_FirstPerson && mObjectParts[ESM::PRT_Shield])
+        {
+            const osg::Vec3f baseShield = firstPersonShieldDissolveSettings();
+            const osg::Vec3f solidShield(3.2f, 6.8f, 0.04f);
+            const osg::Vec3f dynamicShield = baseShield * (1.0f - mShieldThreatBlend) + solidShield * mShieldThreatBlend;
+            applyNodeNearDissolve(mObjectParts[ESM::PRT_Shield]->getNode(), dynamicShield, true);
+        }
     }
 
     Resource::ResourceSystem* NpcAnimation::getResourceSystem()

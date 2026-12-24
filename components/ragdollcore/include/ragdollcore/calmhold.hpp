@@ -24,12 +24,16 @@ namespace RagdollCore
         // while held = something pushes the body: bothered.
         float mBump = 14.0f;
         float mBumpFor = 0.15f; // seconds it must stay that far (a walker's start or turn is shorter)
+        // Maximum animation share when fully held (1 = pure vanilla for calm NPCs;
+        // < 1 keeps subtle live physical grounding for unbothered player walking).
+        float mMaxDraw = 1.0f;
     };
-    CalmHoldSettings calmHoldSettings(); // OPENMW_RAGDOLL_K2_CALM
+    CalmHoldSettings calmHoldSettings(); // K2_CALM (settled, NPCs)
+    CalmHoldSettings playerWalkCalmHoldSettings(); // Unbothered player walking
 
     struct CalmHoldInput
     {
-        bool mAllowed = false; // an NPC's powered body (never the player's)
+        bool mAllowed = false; // a powered body eligible for calm hold
         bool mBothered = false; // fighting, armed, hit, staggering, falling, getting up, in the air
         bool mUpright = true; // standing on a held root
         float mOffTarget = 0.0f; // the pelvis off the animation's, horizontal u

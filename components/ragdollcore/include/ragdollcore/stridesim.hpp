@@ -84,6 +84,13 @@ namespace RagdollCore
             float mMovingStrength = 0.3f;
             float mMoveVertical = 180.0f;
             float mGroundFriction = 0.8f;
+            // The asked velocity reaches a new request at this rate (u/s^2),
+            // as the game's capsule does (K2_NPC_START 350, the player's
+            // capsule_acceleration 1400); 0 = at once, as before (R3 11-25).
+            float mCapsuleAcceleration = 0.0f;
+            // The game's root catch-up (rootstrength.hpp mCatchUp) on the
+            // moving share; share 0 = off, as before (R3 11-25).
+            std::array<float, 3> mCatchUp{ 0.0f, 0.0f, 0.0f };
             // The game's Jolt settings (configureScenarioPhysics: tolerances in
             // world units, manifold reduction off). Off: Jolt's metre
             // tolerances read as units, as every run before 11-03 08:30.
@@ -216,6 +223,11 @@ namespace RagdollCore
             // from the actor's Agility and Acrobatics) and Stride's reach on it;
             // off at frequency 0, as before 11-06.
             StrideSwingSettings mStrideSwing;
+            // The game's production PGC swing spring (stepStrideSwingSpring, Hz)
+            // and planted-foot hold (stepHoldFoot); off by default.
+            float mGameSwingSpringFrequency = 0.0f;
+            std::optional<SwingSpringSettings> mGameSwingSpringOverride;
+            bool mGameStepHold = false;
             // Footfall's per-step trace lines (RAGDOLL_FOOTFALL*), as in the game log.
             std::function<void(const std::string&)> mTrace;
         };
@@ -229,7 +241,12 @@ namespace RagdollCore
         const std::string& error() const { return mError; }
 
         // Walking: the capsule's velocity (world, horizontal) from now on.
-        void setRequestVelocity(JPH::Vec3Arg velocity) { mRequest = velocity; }
+        void setRequestVelocity(JPH::Vec3Arg velocity)
+        {
+            mRequestGoal = velocity;
+            if (!(mSettings.mCapsuleAcceleration > 0.0f))
+                mRequest = velocity;
+        }
         // Where the capsule faces (radians, Morrowind's yaw: forward =
         // (sin, cos)); unset faces the travel. Strafes and backpedals set it.
         void setFacing(std::optional<float> yaw) { mFacing = yaw; }
@@ -305,6 +322,7 @@ namespace RagdollCore
         RagdollPose mPhysicsPose;
         RagdollPose mDrivePose;
         FootfallOutput mFootfallOutput;
+        bool mFastSprintLimitsModified = false;
         std::array<FootfallLeg, 2> mLegs;
         std::vector<std::size_t> mSpine;
         std::vector<std::pair<std::size_t, bool>> mChestCarried;
@@ -317,6 +335,7 @@ namespace RagdollCore
         RunBobState mRunBob;
         JPH::RVec3 mCapsule = JPH::RVec3::sZero();
         JPH::Vec3 mRequest = JPH::Vec3::sZero();
+        JPH::Vec3 mRequestGoal = JPH::Vec3::sZero();
         std::optional<float> mFacing;
         std::optional<RagdollPose> mLimpTarget;
         float mLimpStiffness = 1.0f;
@@ -346,6 +365,8 @@ namespace RagdollCore
         JPH::Vec3 mCapsuleVelocity = JPH::Vec3::sZero();
         std::optional<JPH::RVec3> mMotionTarget;
         std::array<bool, 2> mSwingAimed{ false, false };
+        std::array<JPH::Vec3, 2> mGameSwingGoalVelocity{ JPH::Vec3::sZero(), JPH::Vec3::sZero() };
+        std::array<std::optional<JPH::RVec3>, 2> mGameStepHoldPlant;
         // mTransfer: the foot lifting next, and how long its weight has been moving off.
         std::optional<std::size_t> mNextSwing;
         float mTransferElapsed = 0.0f;

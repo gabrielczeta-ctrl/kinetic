@@ -53,12 +53,16 @@ namespace MWWorld
     {
         constexpr std::uint32_t sMagic = 0x31544e4b; // "KNT1"
         // Bumped whenever a packet's layout changes: both games must match.
-        constexpr std::uint16_t sProtocol = 1;
+        constexpr std::uint16_t sProtocol = 2;
         // Silence before the opponent counts as gone, s.
         constexpr double sTimeout = 6.0;
         constexpr double sHelloInterval = 0.5;
         constexpr double sPingInterval = 1.0;
         constexpr double sResendInterval = 0.15;
+        constexpr double sRelayRegisterInterval = 0.5;
+        constexpr double sRelayKeepaliveInterval = 2.0;
+        constexpr double sPunchInterval = 0.2;
+        constexpr double sDirectFallbackTimeout = 2.5;
         constexpr std::size_t sMaxPoses = 32;
         constexpr std::size_t sMaxBodies = 64;
 
@@ -72,6 +76,11 @@ namespace MWWorld
             Ping = 6,
             Pong = 7,
             Bye = 8,
+            RelayRegister = 9,
+            RelayPaired = 10,
+            RelayForward = 11,
+            PunchProbe = 12,
+            PunchAck = 13,
         };
 
         enum ReliableType : std::uint8_t
@@ -79,6 +88,9 @@ namespace MWWorld
             HitMessage = 1,
             BlowMessage = 2,
             TextMessage = 3,
+            ClashMessage = 4,
+            WoundMessage = 5,
+            ProjectileMessage = 6,
         };
 
         struct Writer
@@ -164,6 +176,10 @@ namespace MWWorld
         SocketHandle mHandle = sInvalidSocket;
         sockaddr_in mPeer{};
         bool mHasPeer = false;
+        sockaddr_in mRelay{};
+        bool mHasRelay = false;
+        sockaddr_in mDirectPeer{};
+        bool mHasDirectPeer = false;
         ~Socket()
         {
             if (mHandle != sInvalidSocket)
@@ -208,6 +224,36 @@ namespace MWWorld
         if (value == nullptr || *value == '\0')
             return false;
         std::string text(value);
+        // Relay format: "relay:HOST:PORT:ROOM_TOKEN:host|join"
+        if (text.rfind("relay:", 0) == 0)
+        {
+            std::vector<std::string> parts;
+            std::size_t start = 6;
+            while (start <= text.size())
+            {
+                const std::size_t sep = text.find(':', start);
+                if (sep == std::string::npos)
+                {
+                    parts.push_back(text.substr(start));
+                    break;
+                }
+                parts.push_back(text.substr(start, sep - start));
+                start = sep + 1;
+            }
+            if (parts.size() >= 4)
+            {
+                const std::string& relayHost = parts[0];
+                const int parsedPort = std::atoi(parts[1].c_str());
+                const std::uint16_t relayPort
+                    = (parsedPort > 0 && parsedPort < 65536) ? static_cast<std::uint16_t>(parsedPort) : sDefaultPort;
+                const std::string& token = parts[2];
+                const bool asHost = parts[3] == "host" || parts[3] == "1";
+                return joinRelay(relayHost, relayPort, token, asHost);
+            }
+            mError = "invalid OPENMW_KINETIC_DUEL relay spec (expected relay:HOST:PORT:TOKEN:host|join)";
+            Log(Debug::Error) << "KINETIC_NET " << mError;
+            return false;
+        }
         std::uint16_t port = sDefaultPort;
         if (const auto colon = text.rfind(':'); colon != std::string::npos)
         {
@@ -267,6 +313,10 @@ namespace MWWorld
             return false;
         }
         mHost = true;
+        mRelayMode = false;
+        mRelayPaired = false;
+        mDirectPunched = false;
+        mRelayToken.clear();
         mPort = port;
         mEndpoint = "port " + std::to_string(port);
         mState = State::Waiting;
@@ -301,6 +351,10 @@ namespace MWWorld
         mSocket->mPeer = peer;
         mSocket->mHasPeer = true;
         mHost = false;
+        mRelayMode = false;
+        mRelayPaired = false;
+        mDirectPunched = false;
+        mRelayToken.clear();
         mPort = port;
         mEndpoint = address + ":" + std::to_string(port);
         mState = State::Connecting;
@@ -310,13 +364,67 @@ namespace MWWorld
         return true;
     }
 
+    bool KineticNet::joinRelay(
+        const std::string& relayHost, std::uint16_t relayPort, const std::string& roomToken, bool asHost)
+    {
+        std::scoped_lock lock(mMutex);
+        mSocket.reset();
+        mState = State::Off;
+        if (roomToken.empty() || roomToken.size() > 64)
+        {
+            mError = "invalid relay room token";
+            Log(Debug::Error) << "KINETIC_NET relay failed: " << mError;
+            return false;
+        }
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* found = nullptr;
+        if (getaddrinfo(relayHost.c_str(), nullptr, &hints, &found) != 0 || found == nullptr)
+        {
+            mError = "could not resolve relay " + relayHost;
+            Log(Debug::Error) << "KINETIC_NET relay failed: " << mError;
+            return false;
+        }
+        sockaddr_in relayAddr = *reinterpret_cast<sockaddr_in*>(found->ai_addr);
+        freeaddrinfo(found);
+        relayAddr.sin_port = htons(relayPort);
+        if (!openSocket(0, false))
+        {
+            Log(Debug::Error) << "KINETIC_NET relay failed: " << mError;
+            return false;
+        }
+        mSocket->mRelay = relayAddr;
+        mSocket->mHasRelay = true;
+        mHost = asHost;
+        mRelayMode = true;
+        mRelayPaired = false;
+        mDirectPunched = false;
+        mRelayToken = roomToken;
+        mLastRelayRegister = -1;
+        mLastPunchProbe = -1;
+        mLastDirectHeard = 0;
+        mPunchAttempts = 0;
+        mPort = relayPort;
+        mEndpoint = "relay " + relayHost + ":" + std::to_string(relayPort);
+        mState = asHost ? State::Waiting : State::Connecting;
+        mLastHello = -1;
+        resetLink();
+        Log(Debug::Info) << "KINETIC_NET connecting via relay " << relayHost << ":" << relayPort
+                         << " room=" << roomToken << " role=" << (asHost ? "host" : "join") << " as " << mLocalName;
+        return true;
+    }
+
     void KineticNet::close()
     {
         std::scoped_lock lock(mMutex);
-        if (mSocket && mSocket->mHasPeer && mState == State::Connected)
+        if (mSocket && (mSocket->mHasPeer || mRelayMode) && mState == State::Connected)
             sendRaw(header(Bye).mData);
         mSocket.reset();
         mState = State::Off;
+        mRelayMode = false;
+        mRelayPaired = false;
+        mDirectPunched = false;
     }
 
     void KineticNet::resetLink()
@@ -328,6 +436,9 @@ namespace MWWorld
         mPoses.clear();
         mHits.clear();
         mBlows.clear();
+        mClashes.clear();
+        mWounds.clear();
+        mProjectiles.clear();
         mMessages.clear();
         mPing = -1;
         mLastPing = -1;
@@ -339,15 +450,41 @@ namespace MWWorld
         mState = State::Connected;
         mLastHeard = time;
         ++mSession;
-        Log(Debug::Info) << "KINETIC_NET connected to " << mRemoteName << " (session " << mSession << ")";
+        Log(Debug::Info) << "KINETIC_NET connected to " << mRemoteName << " (session " << mSession
+                         << ", mode=" << (mRelayMode ? (mDirectPunched ? "punched" : "relay") : "direct") << ")";
+    }
+
+    void KineticNet::sendDirectTo(const void* addr, const std::vector<std::uint8_t>& packet)
+    {
+        if (!mSocket || addr == nullptr)
+            return;
+        ::sendto(mSocket->mHandle, reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0,
+            static_cast<const sockaddr*>(addr), sizeof(sockaddr_in));
     }
 
     void KineticNet::sendRaw(const std::vector<std::uint8_t>& packet)
     {
-        if (!mSocket || !mSocket->mHasPeer)
+        if (!mSocket)
             return;
-        ::sendto(mSocket->mHandle, reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0,
-            reinterpret_cast<const sockaddr*>(&mSocket->mPeer), sizeof(mSocket->mPeer));
+        if (mRelayMode)
+        {
+            if (mDirectPunched && mSocket->mHasDirectPeer)
+            {
+                sendDirectTo(&mSocket->mDirectPeer, packet);
+                return;
+            }
+            if (!mSocket->mHasRelay)
+                return;
+            Writer wrapped = header(RelayForward);
+            wrapped.putString(mRelayToken);
+            wrapped.put(static_cast<std::uint8_t>(mHost ? 1 : 0));
+            wrapped.mData.insert(wrapped.mData.end(), packet.begin(), packet.end());
+            sendDirectTo(&mSocket->mRelay, wrapped.mData);
+            return;
+        }
+        if (!mSocket->mHasPeer)
+            return;
+        sendDirectTo(&mSocket->mPeer, packet);
     }
 
     void KineticNet::sendReliable(std::uint8_t type, std::vector<std::uint8_t> payload)
@@ -372,6 +509,7 @@ namespace MWWorld
             return;
         const double time = now();
         std::array<std::uint8_t, 2048> buffer;
+        int consecutiveErrors = 0;
         for (int packets = 0; packets < 512; ++packets)
         {
             sockaddr_in from{};
@@ -384,13 +522,41 @@ namespace MWWorld
                 static_cast<int>(buffer.size()), 0, reinterpret_cast<sockaddr*>(&from), &fromSize);
             if (received < 0)
             {
-                if (!wouldBlock(lastSocketError()))
+                if (!wouldBlock(lastSocketError()) && ++consecutiveErrors < 4)
                     continue;
                 break;
             }
+            consecutiveErrors = 0;
             receive(buffer.data(), static_cast<std::size_t>(received), &from, time);
             if (!mSocket)
                 return;
+        }
+
+        if (mRelayMode && mSocket->mHasRelay)
+        {
+            const double regInterval = mRelayPaired ? sRelayKeepaliveInterval : sRelayRegisterInterval;
+            if (mLastRelayRegister < 0 || time - mLastRelayRegister >= regInterval)
+            {
+                Writer reg = header(RelayRegister);
+                reg.putString(mRelayToken);
+                reg.put(static_cast<std::uint8_t>(mHost ? 1 : 0));
+                sendDirectTo(&mSocket->mRelay, reg.mData);
+                mLastRelayRegister = time;
+            }
+            if (mRelayPaired && mSocket->mHasDirectPeer && !mDirectPunched && mPunchAttempts < 12
+                && (mLastPunchProbe < 0 || time - mLastPunchProbe >= sPunchInterval))
+            {
+                Writer probe = header(PunchProbe);
+                probe.putString(mRelayToken);
+                sendDirectTo(&mSocket->mDirectPeer, probe.mData);
+                mLastPunchProbe = time;
+                ++mPunchAttempts;
+            }
+            if (mDirectPunched && time - mLastDirectHeard > sDirectFallbackTimeout)
+            {
+                mDirectPunched = false;
+                Log(Debug::Info) << "KINETIC_NET direct path quiet, falling back to relay";
+            }
         }
 
         if (mState == State::Connected && time - mLastHeard > sTimeout)
@@ -398,7 +564,8 @@ namespace MWWorld
             mState = State::Lost;
             Log(Debug::Warning) << "KINETIC_NET lost " << mRemoteName << " (silent for " << sTimeout << " s)";
         }
-        if (!mHost && (mState == State::Connecting || mState == State::Lost) && time - mLastHello >= sHelloInterval)
+        if (!mHost && (!mRelayMode || mRelayPaired) && (mState == State::Connecting || mState == State::Lost)
+            && time - mLastHello >= sHelloInterval)
         {
             Writer writer = header(Hello);
             writer.put(sProtocol);
@@ -431,12 +598,83 @@ namespace MWWorld
         if (reader.get<std::uint32_t>() != sMagic || !reader.mOk)
             return;
         const auto kind = reader.get<std::uint8_t>();
-        const bool fromPeer = mSocket->mHasPeer && from.sin_addr.s_addr == mSocket->mPeer.sin_addr.s_addr
-            && from.sin_port == mSocket->mPeer.sin_port;
+        const auto sameAddr = [](const sockaddr_in& a, const sockaddr_in& b) {
+            return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
+        };
+        const bool fromRelay = mRelayMode && mSocket->mHasRelay && sameAddr(from, mSocket->mRelay);
+        const bool fromDirect = mRelayMode && mSocket->mHasDirectPeer && sameAddr(from, mSocket->mDirectPeer);
+
+        if (kind == RelayPaired && fromRelay)
+        {
+            const auto ipNet = reader.get<std::uint32_t>();
+            const auto portNet = reader.get<std::uint16_t>();
+            if (!reader.mOk)
+                return;
+            sockaddr_in direct{};
+            direct.sin_family = AF_INET;
+            direct.sin_addr.s_addr = ipNet;
+            direct.sin_port = portNet;
+            const bool peerChanged = !mRelayPaired || !mSocket->mHasDirectPeer || !sameAddr(direct, mSocket->mDirectPeer);
+            mSocket->mDirectPeer = direct;
+            mSocket->mHasDirectPeer = true;
+            mRelayPaired = true;
+            if (peerChanged)
+            {
+                mPunchAttempts = 0;
+                mLastPunchProbe = -1;
+                if (!mHost)
+                    mLastHello = -1;
+                Log(Debug::Info) << "KINETIC_NET relay paired peer; attempting NAT punch";
+            }
+            return;
+        }
+        if (kind == PunchProbe && mRelayMode)
+        {
+            const std::string token = reader.getString();
+            if (!reader.mOk || token != mRelayToken)
+                return;
+            mSocket->mDirectPeer = from;
+            mSocket->mHasDirectPeer = true;
+            mLastDirectHeard = time;
+            Writer ack = header(PunchAck);
+            ack.putString(mRelayToken);
+            sendDirectTo(&from, ack.mData);
+            return;
+        }
+        if (kind == PunchAck && mRelayMode)
+        {
+            const std::string token = reader.getString();
+            if (!reader.mOk || token != mRelayToken)
+                return;
+            mSocket->mDirectPeer = from;
+            mSocket->mHasDirectPeer = true;
+            mLastDirectHeard = time;
+            if (!mDirectPunched)
+            {
+                mDirectPunched = true;
+                Log(Debug::Info) << "KINETIC_NET NAT punch succeeded -> direct P2P";
+            }
+            return;
+        }
+
+        if (fromDirect)
+        {
+            mLastDirectHeard = time;
+            if (!mDirectPunched)
+            {
+                mDirectPunched = true;
+                Log(Debug::Info) << "KINETIC_NET direct peer traffic received -> direct P2P";
+            }
+        }
+
+        const bool fromPeer = mRelayMode ? (fromRelay || fromDirect)
+                                         : (mSocket->mHasPeer && sameAddr(from, mSocket->mPeer));
 
         if (kind == Hello)
         {
             if (!mHost)
+                return;
+            if (mRelayMode && !fromPeer)
                 return;
             const auto protocol = reader.get<std::uint16_t>();
             const std::string name = reader.getString();
@@ -454,8 +692,11 @@ namespace MWWorld
             if (mState == State::Connected && !fromPeer)
                 return;
             const bool fresh = mState != State::Connected;
-            mSocket->mPeer = from;
-            mSocket->mHasPeer = true;
+            if (!mRelayMode)
+            {
+                mSocket->mPeer = from;
+                mSocket->mHasPeer = true;
+            }
             mRemoteName = name;
             Writer writer = header(Welcome);
             writer.put(sProtocol);
@@ -522,7 +763,8 @@ namespace MWWorld
                 Writer ack = header(Ack);
                 ack.put(id);
                 sendRaw(ack.mData);
-                if (id < mNextExpected || mOutOfOrder.contains(id))
+                if (id < mNextExpected || (id - mNextExpected) > 256 || mOutOfOrder.contains(id)
+                    || mOutOfOrder.size() >= 128)
                     return;
                 mOutOfOrder.emplace(id, std::vector<std::uint8_t>(data + reader.mOffset, data + size));
                 for (auto next = mOutOfOrder.find(mNextExpected); next != mOutOfOrder.end();
@@ -616,6 +858,53 @@ namespace MWWorld
                     mMessages.push_back(std::move(text));
                 return;
             }
+            case ClashMessage:
+            {
+                NetClash clash;
+                reader.getArray(clash.mPoint);
+                reader.getArray(clash.mImpulse);
+                clash.mHardness = reader.get<float>();
+                clash.mFreeze = reader.get<float>();
+                clash.mLockout = reader.get<float>();
+                reader.getArray(clash.mParryKnockDir);
+                clash.mParryKnockUnits = reader.get<float>();
+                clash.mStrainRatio = reader.get<float>();
+                const auto flags = reader.get<std::uint8_t>();
+                clash.mGuardBroken = (flags & 1) != 0;
+                clash.mBladeOnBlade = (flags & 2) != 0;
+                if (reader.mOk)
+                    mClashes.push_back(clash);
+                return;
+            }
+            case WoundMessage:
+            {
+                NetWound wound;
+                wound.mRegion = reader.get<std::uint8_t>();
+                wound.mWoundKind = reader.get<std::uint8_t>();
+                reader.getArray(wound.mPoint);
+                reader.getArray(wound.mNormal);
+                reader.getArray(wound.mTangent);
+                wound.mSeverity = reader.get<float>();
+                wound.mBloodAmount = reader.get<float>();
+                if (reader.mOk)
+                    mWounds.push_back(wound);
+                return;
+            }
+            case ProjectileMessage:
+            {
+                NetProjectile proj;
+                proj.mIsMagic = reader.get<std::uint8_t>() != 0;
+                proj.mRecordId = reader.getString();
+                proj.mBowId = reader.getString();
+                reader.getArray(proj.mPosition);
+                reader.getArray(proj.mOrientation);
+                proj.mSpeed = reader.get<float>();
+                proj.mStrength = reader.get<float>();
+                proj.mWindUp = reader.get<float>();
+                if (reader.mOk)
+                    mProjectiles.push_back(std::move(proj));
+                return;
+            }
             default:
                 return;
         }
@@ -681,6 +970,51 @@ namespace MWWorld
         sendReliable(TextMessage, std::move(writer.mData));
     }
 
+    void KineticNet::sendClash(const NetClash& clash)
+    {
+        std::scoped_lock lock(mMutex);
+        Writer writer;
+        writer.putArray(clash.mPoint);
+        writer.putArray(clash.mImpulse);
+        writer.put(clash.mHardness);
+        writer.put(clash.mFreeze);
+        writer.put(clash.mLockout);
+        writer.putArray(clash.mParryKnockDir);
+        writer.put(clash.mParryKnockUnits);
+        writer.put(clash.mStrainRatio);
+        writer.put(static_cast<std::uint8_t>((clash.mGuardBroken ? 1 : 0) | (clash.mBladeOnBlade ? 2 : 0)));
+        sendReliable(ClashMessage, std::move(writer.mData));
+    }
+
+    void KineticNet::sendWound(const NetWound& wound)
+    {
+        std::scoped_lock lock(mMutex);
+        Writer writer;
+        writer.put(wound.mRegion);
+        writer.put(wound.mWoundKind);
+        writer.putArray(wound.mPoint);
+        writer.putArray(wound.mNormal);
+        writer.putArray(wound.mTangent);
+        writer.put(wound.mSeverity);
+        writer.put(wound.mBloodAmount);
+        sendReliable(WoundMessage, std::move(writer.mData));
+    }
+
+    void KineticNet::sendProjectile(const NetProjectile& projectile)
+    {
+        std::scoped_lock lock(mMutex);
+        Writer writer;
+        writer.put(static_cast<std::uint8_t>(projectile.mIsMagic ? 1 : 0));
+        writer.putString(projectile.mRecordId);
+        writer.putString(projectile.mBowId);
+        writer.putArray(projectile.mPosition);
+        writer.putArray(projectile.mOrientation);
+        writer.put(projectile.mSpeed);
+        writer.put(projectile.mStrength);
+        writer.put(projectile.mWindUp);
+        sendReliable(ProjectileMessage, std::move(writer.mData));
+    }
+
     std::vector<NetPose> KineticNet::takePoses()
     {
         std::scoped_lock lock(mMutex);
@@ -701,10 +1035,36 @@ namespace MWWorld
         return std::exchange(mBlows, {});
     }
 
+    std::vector<NetClash> KineticNet::takeClashes()
+    {
+        std::scoped_lock lock(mMutex);
+        return std::exchange(mClashes, {});
+    }
+
+    std::vector<NetWound> KineticNet::takeWounds()
+    {
+        std::scoped_lock lock(mMutex);
+        return std::exchange(mWounds, {});
+    }
+
+    std::vector<NetProjectile> KineticNet::takeProjectiles()
+    {
+        std::scoped_lock lock(mMutex);
+        return std::exchange(mProjectiles, {});
+    }
+
     std::vector<std::string> KineticNet::takeMessages()
     {
         std::scoped_lock lock(mMutex);
         return std::exchange(mMessages, {});
+    }
+
+    const char* KineticNet::transportMode() const
+    {
+        std::scoped_lock lock(mMutex);
+        if (!mRelayMode)
+            return "direct";
+        return mDirectPunched ? "punched" : "relay";
     }
 
     KineticNet::State KineticNet::state() const

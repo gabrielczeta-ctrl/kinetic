@@ -11,10 +11,14 @@
 #include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
 
+#include "../mwworld/cellstore.hpp"
 #include "../mwworld/class.hpp"
 #include "../mwworld/ptr.hpp"
 #include "../mwworld/refdata.hpp"
 
+#include <components/esm3/loadcell.hpp>
+
+#include "../mwmechanics/creaturestats.hpp"
 #include "../mwmechanics/movement.hpp"
 
 #include "../mwphysics/raycasting.hpp"
@@ -103,7 +107,11 @@ namespace MWRender
         osg::Matrix worldMat = osg::computeLocalToWorld(nodepaths[0]);
         osg::Vec3d res = worldMat.getTrans();
         if (mMode != Mode::FirstPerson)
-            res.z() += mHeight * mHeightScale;
+        {
+            const bool swimming = !mTrackingPtr.isEmpty()
+                && MWBase::Environment::get().getWorld()->isSwimming(MWWorld::ConstPtr(mTrackingPtr));
+            res.z() += mHeight * mHeightScale * (swimming ? 0.55f : 1.0f);
+        }
         return res;
     }
 
@@ -130,11 +138,20 @@ namespace MWRender
             // recalculate the position here. Note that it becomes different from mPosition that
             // is used in other parts of the code.
             // TODO: detach camera from OSG animation and get rid of this hack.
-            osg::Vec3d recalculatedTrackedPosition = calculateTrackedPosition();
-            pos = calculateFirstPersonPosition(recalculatedTrackedPosition);
+            // The stable view does not ride the neck: mPosition stands.
+            if (!mStableMode)
+            {
+                osg::Vec3d recalculatedTrackedPosition = calculateTrackedPosition();
+                pos = calculateFirstPersonPosition(recalculatedTrackedPosition);
+            }
         }
         cam->setViewMatrixAsLookAt(pos, pos + forward, up);
         mViewMatrix = cam->getViewMatrix();
+        if (mAnimation && mMode == Mode::FirstPerson)
+        {
+            mAnimation->updateArmFade(mViewMatrix);
+            mAnimation->updateTumbleFade(mViewMatrix, mStableMode.has_value());
+        }
         mProjectionMatrix = cam->getProjectionMatrix();
     }
 
@@ -152,6 +169,7 @@ namespace MWRender
 
         if (!paused)
         {
+            mLastUpdateDuration = std::clamp(duration, 0.001f, 0.1f);
             updateFocalPointOffset(duration);
             mKick *= std::exp(-14.0f * duration);
             mRollKick *= std::exp(-10.0f * duration);
@@ -181,6 +199,17 @@ namespace MWRender
             return down_tuned.get();
         }
 
+        // The player's choice (settings page, installer): a view that does not
+        // shake with the body. OPENMW_RAGDOLL_K2_STABLE_CAMERA, default off.
+        bool stableCamera()
+        {
+            static const auto tuned = RagdollCore::tuned<bool>([] {
+                const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_K2_STABLE_CAMERA");
+                return text && std::atoi(text) != 0;
+            });
+            return tuned.get();
+        }
+
         bool poweredFirstPerson(const MWWorld::Ptr& tracked)
         {
             return !tracked.isEmpty()
@@ -204,8 +233,8 @@ namespace MWRender
             // OPENMW_RAGDOLL_FP_DOWN_FORWARD units at the lowest pitch
             // (default 8; 0 = off; 14 drops the chest out of view).
             static const auto downForward_tuned = RagdollCore::tuned<float>(
-                [] { return poweredFirstPersonSetting("OPENMW_RAGDOLL_FP_DOWN_FORWARD", 8.0f); });
-            const float down = std::clamp(-mPitch / poweredPitchDown(), 0.0f, 1.0f);
+                [] { return poweredFirstPersonSetting("OPENMW_RAGDOLL_FP_DOWN_FORWARD", 9.5f); });
+            const float down = std::clamp(-mPitch / poweredPitchDown(), 0.0f, 1.20f);
             firstPersonOffset.y() += downForward_tuned.get() * down;
         }
         osg::Vec2f horizontalOffset = Misc::rotateVec2f(firstPersonOffset, mYaw);
@@ -215,14 +244,116 @@ namespace MWRender
         return res;
     }
 
+    osg::Vec3d Camera::stabilise(const osg::Vec3d& tracked)
+    {
+        // The view rides the capsule, which moves smoothly, instead of the
+        // physical head: strides, blows and swings no longer shake it. The
+        // head's offset is followed slowly, and quickly once it is far off (a
+        // crouch, a fall), so the view still goes where the body goes.
+        const auto& position = mTrackingPtr.getRefData().getPosition();
+        const double heading = -static_cast<double>(position.rot[2]);
+        const double c = std::cos(heading), s = std::sin(heading);
+        osg::Vec3d base(position.pos[0], position.pos[1], position.pos[2]);
+        const double dt = static_cast<double>(mLastUpdateDuration);
+        const osg::Vec3d world = tracked - base;
+        const osg::Vec3d local(world.x() * c + world.y() * s, -world.x() * s + world.y() * c, world.z());
+        if (mStableMode != mMode || std::abs(base.z() - mStableBaseZ) > 96.0)
+        {
+            mStableMode = mMode;
+            mStableOffset = local;
+            mStableBaseZ = base.z();
+        }
+        const osg::Vec3d off = local - mStableOffset;
+        const double rate = 2.5 + 10.0 * std::clamp((off.length() - 8.0) / 24.0, 0.0, 1.0);
+        mStableOffset += off * (1.0 - std::exp(-rate * dt));
+        // Third person has room for a small lag on stairs, but never while airborne/jumping
+        // (high-Acrobatics/Speed leaps would trail vz / 14 = 60-150 u behind and snap at 96 u).
+        const bool onGround = MWBase::Environment::get().getWorld()->isOnGround(mTrackingPtr);
+        mStableBaseZ = (mMode == Mode::FirstPerson || !onGround)
+            ? base.z()
+            : mStableBaseZ + (base.z() - mStableBaseZ) * (1.0 - std::exp(-14.0 * dt));
+        return osg::Vec3d(base.x() + mStableOffset.x() * c - mStableOffset.y() * s,
+            base.y() + mStableOffset.x() * s + mStableOffset.y() * c, mStableBaseZ + mStableOffset.z());
+    }
+
     void Camera::updatePosition()
     {
-        mTrackedPosition = calculateTrackedPosition();
+        MWBase::World* world = MWBase::Environment::get().getWorld();
+        const bool isSwimming = !mTrackingPtr.isEmpty() && world->isSwimming(MWWorld::ConstPtr(mTrackingPtr));
+        const osg::Vec3d rawTracked = calculateTrackedPosition();
+        if (stableCamera() && mMode != Mode::Static && !mTrackingPtr.isEmpty())
+        {
+            mHasSmoothedRagdollOffset = false;
+            mTrackedPosition = stabilise(rawTracked);
+        }
+        else if (mStableMode.reset(); mMode != Mode::FirstPerson && mMode != Mode::Static && !mTrackingPtr.isEmpty())
+        {
+            // Smooth ONLY the ragdoll offset relative to the actor's drawn position,
+            // never raw world coordinates: removes 60 Hz Jolt micro-vibration while
+            // guaranteeing zero velocity-dependent camera lag during high-Speed or
+            // high-Acrobatics/Jump-spell launches (even at 2000+ u/s).
+            osg::Vec3d actorBase;
+            bool hasActorBase = false;
+            if (mTrackingNode)
+            {
+                const osg::NodePathList nodepaths = mTrackingNode->getParentalNodePaths();
+                if (!nodepaths.empty())
+                {
+                    actorBase = osg::computeLocalToWorld(nodepaths[0]).getTrans();
+                    hasActorBase = true;
+                }
+            }
+            if (!hasActorBase)
+            {
+                const auto& pos = mTrackingPtr.getRefData().getPosition().pos;
+                actorBase = osg::Vec3d(pos[0], pos[1], pos[2]);
+            }
+            const osg::Vec3d rawOffset = rawTracked - actorBase;
+            const double jumpSq = (rawOffset - mSmoothedRagdollOffset).length2();
+            if (!mHasSmoothedRagdollOffset || jumpSq > 300.0 * 300.0)
+            {
+                mSmoothedRagdollOffset = rawOffset;
+                mHasSmoothedRagdollOffset = true;
+            }
+            else
+            {
+                const double dt = static_cast<double>(mLastUpdateDuration);
+                const bool airborne = !isSwimming && !world->isOnGround(mTrackingPtr);
+                const double rateXY = (isSwimming || airborne) ? 36.0 : 24.0;
+                const double rateZ = (isSwimming || airborne) ? 32.0 : 18.0;
+                const double alphaXY = 1.0 - std::exp(-rateXY * dt);
+                const double alphaZ = 1.0 - std::exp(-rateZ * dt);
+                mSmoothedRagdollOffset.x() += (rawOffset.x() - mSmoothedRagdollOffset.x()) * alphaXY;
+                mSmoothedRagdollOffset.y() += (rawOffset.y() - mSmoothedRagdollOffset.y()) * alphaXY;
+                mSmoothedRagdollOffset.z() += (rawOffset.z() - mSmoothedRagdollOffset.z()) * alphaZ;
+            }
+            mTrackedPosition = actorBase + mSmoothedRagdollOffset;
+        }
+        else
+        {
+            mHasSmoothedRagdollOffset = false;
+            mTrackedPosition = rawTracked;
+        }
         if (mMode == Mode::Static)
             return;
+        const bool isExterior
+            = !mTrackingPtr.isEmpty() && mTrackingPtr.isInCell() && mTrackingPtr.getCell()->isExterior();
+        const ESM::RefId worldspace
+            = isExterior ? mTrackingPtr.getCell()->getCell()->getWorldSpace() : ESM::RefId();
+        const auto terrainClampZ = [&](const osg::Vec3d& pos, double clearance) -> double {
+            if (!isExterior)
+                return pos.z();
+            const float tz
+                = world->getTerrainHeightAt(osg::Vec3f(static_cast<float>(pos.x()), static_cast<float>(pos.y()), 0.f),
+                    worldspace);
+            return std::isfinite(tz) ? std::max(pos.z(), static_cast<double>(tz) + clearance) : pos.z();
+        };
+
         if (mMode == Mode::FirstPerson)
         {
             mPosition = calculateFirstPersonPosition(mTrackedPosition);
+            // Prevent 1st-person ground/slope faceplants from clipping beneath exterior terrain.
+            mPosition.z() = terrainClampZ(mPosition, 8.0);
             mCameraDistance = 0;
             return;
         }
@@ -230,7 +361,10 @@ namespace MWRender
         constexpr float cameraObstacleLimit = 5.0f;
         constexpr float focalObstacleLimit = 10.f;
 
-        const auto* rayCasting = MWBase::Environment::get().getWorld()->getRayCasting();
+        const auto* rayCasting = world->getRayCasting();
+        const double actorBaseZ = !mTrackingPtr.isEmpty()
+            ? static_cast<double>(mTrackingPtr.getRefData().getPosition().pos[2])
+            : mTrackedPosition.z();
 
         // Adjust focal point to prevent clipping.
         osg::Vec3d focalOffset = getFocalPointOffset();
@@ -250,6 +384,31 @@ namespace MWRender
             }
         }
 
+        // Prevent the 3rd-person focal point from dipping beneath exterior terrain or
+        // static floors (courtyards, bridges, town plazas) during ragdoll tumbles/get-ups.
+        // Skip overhead static-floor lifting while swimming underwater so piers,
+        // docks, or sloped shorelines never trap the camera on the water surface.
+        focal.z() = terrainClampZ(focal, isSwimming ? 10.0 : 18.0);
+        if (!isSwimming)
+        {
+            // Start the floor probe from at least the actor capsule's upper body so even
+            // if the ragdoll pelvis dipped under a static courtyard floor (e.g. Fort
+            // Pelagiad), the ray still originates above the floor surface.
+            const double safeTopZ = std::min(std::max(focal.z() + 64.0, actorBaseZ + 72.0), focal.z() + 260.0);
+            const osg::Vec3f probeTop(
+                static_cast<float>(focal.x()), static_cast<float>(focal.y()), static_cast<float>(safeTopZ));
+            const osg::Vec3f probeBot(static_cast<float>(focal.x()), static_cast<float>(focal.y()),
+                static_cast<float>(focal.z()) - 24.0f);
+            const MWPhysics::RayCastingResult floorHit = rayCasting->castRay(
+                probeTop, probeBot, std::vector<MWWorld::ConstPtr>{ mTrackingPtr }, {}, mCollisionType);
+            if (floorHit.mHit && floorHit.mHitNormal.z() > 0.35f)
+            {
+                const double minFocalZ = static_cast<double>(floorHit.mHitPos.z()) + 16.0;
+                if (focal.z() < minFocalZ)
+                    focal.z() = minFocalZ;
+            }
+        }
+
         // Adjust camera distance.
         mCameraDistance = mPreferredCameraDistance;
         osg::Quat orient
@@ -263,12 +422,79 @@ namespace MWRender
             offset = orient * osg::Vec3d(0.f, -mCameraDistance, 0.f);
         }
 
-        mPosition = focal + offset;
+        // When walls compress the 3rd-person arm very close to the actor (< 36 u),
+        // lift slightly above the helmet/shoulder so the camera doesn't clip inside the torso.
+        osg::Vec3d finalPos = focal + offset;
+        if (mCameraDistance < 36.f && mPreferredCameraDistance > 40.f)
+            finalPos.z() += static_cast<double>(36.f - mCameraDistance) * 0.45;
+
+        // Final underground / terrain + static floor clamp so the camera can NEVER drop
+        // beneath exterior terrain, town foundations, or fort courtyard floors.
+        finalPos.z() = terrainClampZ(finalPos, isSwimming ? 10.0 : 14.0);
+        if (!isSwimming)
+        {
+            // Keep the downward probe ceiling-safe by checking whether a lifted probe
+            // origin above finalPos is unobstructed from focal.
+            double camTopZ = std::max(finalPos.z(), focal.z()) + 72.0;
+            const osg::Vec3f focalF(static_cast<float>(focal.x()), static_cast<float>(focal.y()),
+                static_cast<float>(focal.z()));
+            const osg::Vec3f liftTarget(static_cast<float>(finalPos.x()), static_cast<float>(finalPos.y()),
+                static_cast<float>(camTopZ));
+            const MWPhysics::RayCastingResult ceilCheck = rayCasting->castRay(
+                focalF, liftTarget, std::vector<MWWorld::ConstPtr>{ mTrackingPtr }, {}, mCollisionType);
+            if (ceilCheck.mHit)
+                camTopZ = std::max(finalPos.z() + 8.0, static_cast<double>(ceilCheck.mHitPos.z()) - 6.0);
+
+            const osg::Vec3f camTop(
+                static_cast<float>(finalPos.x()), static_cast<float>(finalPos.y()), static_cast<float>(camTopZ));
+            const osg::Vec3f camBot(static_cast<float>(finalPos.x()), static_cast<float>(finalPos.y()),
+                static_cast<float>(finalPos.z()) - 20.0f);
+            const MWPhysics::RayCastingResult groundHit = rayCasting->castRay(
+                camTop, camBot, std::vector<MWWorld::ConstPtr>{ mTrackingPtr }, {}, mCollisionType);
+            if (groundHit.mHit && groundHit.mHitNormal.z() > 0.35f)
+            {
+                const double minCamZ = static_cast<double>(groundHit.mHitPos.z()) + 12.0;
+                if (finalPos.z() < minCamZ && (isExterior || focal.z() >= static_cast<double>(groundHit.mHitPos.z()) - 12.0))
+                    finalPos.z() = minCamZ;
+            }
+        }
+        // Re-assert exterior terrain floor after any static-floor adjustment.
+        finalPos.z() = terrainClampZ(finalPos, isSwimming ? 10.0 : 14.0);
+
+        mPosition = finalPos;
     }
 
     osg::Quat Camera::getOrient() const
     {
-        return osg::Quat(mRoll + mExtraRoll + mRollKick, osg::Vec3d(0, 1, 0)) * osg::Quat(mPitch + mExtraPitch + mKick, osg::Vec3d(1, 0, 0))
+        double rollPovPitch = 0.0;
+        double rollPovRoll = 0.0;
+        static const auto rollCameraPov_tuned = RagdollCore::tuned<bool>([] {
+            const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_ROLL_CAMERA_POV");
+            return !text || std::atoi(text) != 0;
+        });
+        const bool stable = stableCamera() && mMode != Mode::Static;
+        if (rollCameraPov_tuned.get() && !stable && mMode != Mode::Static)
+        {
+            const auto pov = RagdollCore::getRollCameraPov();
+            if (pov.mActive)
+            {
+                if (mMode == Mode::FirstPerson)
+                {
+                    rollPovPitch = static_cast<double>(pov.mPitch);
+                    rollPovRoll = static_cast<double>(pov.mRoll);
+                }
+                else
+                {
+                    // In 3rd-person, apply a dynamic shoulder-wheel bank and subtle
+                    // forward pitch tilt so the character stays cleanly framed.
+                    rollPovPitch = -0.18 * std::sin(static_cast<double>(-pov.mPitch));
+                    rollPovRoll = static_cast<double>(pov.mRoll) * 0.75;
+                }
+            }
+        }
+        const float kick = stable ? 0.0f : mKick, rollKick = stable ? 0.0f : mRollKick;
+        return osg::Quat(mRoll + mExtraRoll + rollKick + rollPovRoll, osg::Vec3d(0, 1, 0))
+            * osg::Quat(mPitch + mExtraPitch + kick + rollPovPitch, osg::Vec3d(1, 0, 0))
             * osg::Quat(mYaw + mExtraYaw, osg::Vec3d(0, 0, 1));
     }
 
@@ -387,7 +613,10 @@ namespace MWRender
         // short of looking straight down into its own neck.
         if (mMode == Mode::FirstPerson && poweredFirstPerson(mTrackingPtr))
         {
-            lowest = -poweredPitchDown();
+            const bool sneaking = !mTrackingPtr.isEmpty() && mTrackingPtr.getClass().isActor()
+                && mTrackingPtr.getClass().getCreatureStats(mTrackingPtr).getStance(
+                    MWMechanics::CreatureStats::Stance_Sneak);
+            lowest = -std::max(poweredPitchDown(), sneaking ? osg::DegreesToRadians(76.0f) : 0.0f);
         }
         if (!mLockPitch || force)
             mPitch = std::clamp(angle, lowest, limit);

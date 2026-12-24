@@ -111,6 +111,7 @@ target_link_libraries(components-tests
     GTest::GTest
     GMock::GMock
     components
+    ragdollcore_sim
 )
 
 add_test(NAME components-tests COMMAND components-tests --gtest_brief=1)

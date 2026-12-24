@@ -16,11 +16,16 @@
 
 namespace DetourNavigator
 {
-    static inline osg::Matrixd getSubShapeTransform(JPH::CompoundShape::SubShape subShape)
+    static inline osg::Matrixd getSubShapeTransform(
+        const JPH::CompoundShape& parent, const JPH::CompoundShape::SubShape& subShape)
     {
-        auto subRot = subShape.GetRotation();
-        auto comPos = subShape.GetPositionCOM();
-        auto subPos = comPos - subRot * subShape.mShape->GetCenterOfMass();
+        // Jolt stores each sub-shape's COM position relative to the compound's
+        // own GetCenterOfMass() (see CompoundShape::SubShape::SetTransform).
+        // Add parent.GetCenterOfMass() back so the returned matrix is relative
+        // to the compound's shape origin, matching RecastMeshBuilder::transform.
+        const JPH::Quat subRot = subShape.GetRotation();
+        const JPH::Vec3 subPos
+            = parent.GetCenterOfMass() + subShape.GetPositionCOM() - subRot * subShape.mShape->GetCenterOfMass();
         osg::Matrixd trans;
         trans.makeRotate(osg::Quat(subRot.GetX(), subRot.GetY(), subRot.GetZ(), subRot.GetW()));
         trans.setTrans(osg::Vec3f(subPos.GetX(), subPos.GetY(), subPos.GetZ()));

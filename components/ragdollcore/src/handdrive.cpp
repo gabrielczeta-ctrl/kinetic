@@ -62,11 +62,22 @@ namespace RagdollCore
         const float omega = tau * std::max(0.0f, gains.mFrequency);
         const JPH::Vec3 error(goal.mGrip - chain.mGrip);
         const JPH::Vec3 velocityError = goal.mGripVelocity - chain.mGripVelocity;
-        // Stable PD: the spring's pull taken at the end of the step.
+        // Stable PD: clamp the spring's position pull to mMaxAcceleration BEFORE
+        // adding velocity damping so a large clash displacement or strain cap
+        // never eats the braking term and rings at 15 Hz.
         const float kp = omega * omega, kd = 2.0f * gains.mDamping * omega, dt = std::max(0.0f, gains.mDt);
-        JPH::Vec3 acceleration = (error * kp + velocityError * (kd + kp * dt)) / (1.0f + kd * dt + kp * dt * dt);
-        if (const float a = acceleration.Length(); a > gains.mMaxAcceleration && a > 0.0f)
-            acceleration *= gains.mMaxAcceleration / a;
+        const float denom = 1.0f + kd * dt + kp * dt * dt;
+        JPH::Vec3 pull = (error * kp) / denom;
+        if (const float p = pull.Length(); p > gains.mMaxAcceleration && p > 0.0f)
+            pull *= gains.mMaxAcceleration / p;
+        const JPH::Vec3 damp = (velocityError * (kd + kp * dt)) / denom;
+        JPH::Vec3 acceleration = pull + damp;
+        if (gains.mClampTotalLinear)
+        {
+            const float maxTotalAccel = 2.0f * gains.mMaxAcceleration;
+            if (const float a = acceleration.Length(); maxTotalAccel > 0.0f && a > maxTotalAccel)
+                acceleration *= maxTotalAccel / a;
+        }
         out.mForce = acceleration * out.mEffectiveMass;
 
         // The hand's rotation: a PD on the rotation error, about the wrist.
@@ -132,11 +143,18 @@ namespace RagdollCore
                     + std::max(0.0f, chain.mTurnInertia);
             }
             const float rkp = rotOmega * rotOmega, rkd = 2.0f * gains.mRotationDamping * rotOmega;
-            JPH::Vec3 angular = (rotationError * rkp
-                                    + (goal.mAngularVelocity - chain.mHandAngularVelocity) * (rkd + rkp * dt))
-                / (1.0f + rkd * dt + rkp * dt * dt);
-            if (const float a = angular.Length(); a > gains.mMaxAngularAcceleration && a > 0.0f)
-                angular *= gains.mMaxAngularAcceleration / a;
+            const float rDenom = 1.0f + rkd * dt + rkp * dt * dt;
+            JPH::Vec3 rotPull = (rotationError * rkp) / rDenom;
+            if (const float a = rotPull.Length(); a > gains.mMaxAngularAcceleration && a > 0.0f)
+                rotPull *= gains.mMaxAngularAcceleration / a;
+            const JPH::Vec3 rotDamp = ((goal.mAngularVelocity - chain.mHandAngularVelocity) * (rkd + rkp * dt)) / rDenom;
+            JPH::Vec3 angular = rotPull + rotDamp;
+            if (gains.mClampTotalAngular)
+            {
+                const float maxTotalAlpha = 2.0f * gains.mMaxAngularAcceleration;
+                if (const float a = angular.Length(); maxTotalAlpha > 0.0f && a > maxTotalAlpha)
+                    angular *= maxTotalAlpha / a;
+            }
             rotationTorque = angular * inertia;
         }
 

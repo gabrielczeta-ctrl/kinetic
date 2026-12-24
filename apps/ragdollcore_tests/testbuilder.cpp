@@ -22,6 +22,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <vector>
 #include <limits>
 #include <cmath>
 #include <sstream>
@@ -287,9 +290,9 @@ namespace
         EXPECT_EQ(result.mSettings->mParts[0].mObjectLayer, 7);
         EXPECT_EQ(result.mSettings->mParts[1].mObjectLayer, 7);
         EXPECT_FLOAT_EQ(result.mSettings->mParts[0].mMaxLinearVelocity,
-            RagdollCore::UnitModel::fromMeters(500.0f));
+            RagdollCore::UnitModel::fromMeters(45.0f));
         EXPECT_FLOAT_EQ(result.mSettings->mParts[1].mMaxLinearVelocity,
-            RagdollCore::UnitModel::fromMeters(500.0f));
+            RagdollCore::UnitModel::fromMeters(45.0f));
         EXPECT_EQ(result.mSettings->mParts[0].mToParent, nullptr);
         EXPECT_NE(result.mSettings->mParts[1].mToParent, nullptr);
     }
@@ -527,5 +530,84 @@ namespace
         EXPECT_LT(boxMass.mInertia(2, 2), 0.5f * cross);
         EXPECT_NEAR(flooredMass.mInertia(2, 2), 0.5f * cross, 1e-3f * cross);
         EXPECT_FLOAT_EQ(flooredMass.mInertia(0, 0), boxMass.mInertia(0, 0));
+    }
+
+    // Triangles over a box's faces.
+    void addPlate(std::vector<JPH::Vec3>& triangles, JPH::Vec3Arg low, JPH::Vec3Arg high)
+    {
+        const auto corner = [&](int bits) {
+            return JPH::Vec3((bits & 1) ? high.GetX() : low.GetX(), (bits & 2) ? high.GetY() : low.GetY(),
+                (bits & 4) ? high.GetZ() : low.GetZ());
+        };
+        for (const auto& face : { std::array{ 0, 1, 3, 2 }, std::array{ 4, 5, 7, 6 }, std::array{ 0, 1, 5, 4 },
+                 std::array{ 2, 3, 7, 6 }, std::array{ 0, 2, 6, 4 }, std::array{ 1, 3, 7, 5 } })
+            for (const int i : { 0, 1, 2, 0, 2, 3 })
+                triangles.push_back(corner(face[i]));
+    }
+
+    // A shield is hit where its mesh is: a cross (upright 4 wide, bar 20 wide)
+    // leaves its four corners empty, where a box and one hull are solid.
+    TEST(RagdollCoreBuilderTest, slicedShieldLeavesItsCornersOpen)
+    {
+        std::vector<JPH::Vec3> triangles;
+        addPlate(triangles, JPH::Vec3(-2, -16, -1), JPH::Vec3(2, 16, 1));
+        addPlate(triangles, JPH::Vec3(-10, -2, -1), JPH::Vec3(10, 2, 1));
+
+        auto profile = RagdollCoreTest::makeProfile();
+        auto& shape = profile.mBodies[0].mShape;
+        const auto build = [&] {
+            return RagdollCore::buildRagdollSettings(RagdollCoreTest::makeSkeleton(), profile, {});
+        };
+        const auto struck = [](const JPH::Shape* target, float x, float y) {
+            JPH::RayCastResult hit;
+            return target->CastRay(
+                JPH::RayCast{ JPH::Vec3(x, y, 10) - target->GetCenterOfMass(), JPH::Vec3(0, 0, -20) }, {}, hit);
+        };
+
+        shape.mType = RagdollCore::ShapeType::Box;
+        shape.mHalfExtents = JPH::Vec3(10, 16, 1);
+        const auto box = build();
+        ASSERT_TRUE(box.isValid());
+        EXPECT_TRUE(struck(box.mSettings->mParts[0].GetShape(), 8, 13));
+
+        shape.mType = RagdollCore::ShapeType::ConvexPieces;
+        shape.mPieces = RagdollCore::sliceTriangles(triangles, 1, 8);
+        shape.mBoundsInertia = true;
+        EXPECT_EQ(shape.mPieces.size(), 8u);
+        const auto cross = build();
+        ASSERT_TRUE(cross.isValid());
+        const auto& part = cross.mSettings->mParts[0];
+        for (const float side : { -1.0f, 1.0f })
+        {
+            EXPECT_TRUE(struck(part.GetShape(), 0, side * 15));
+            EXPECT_TRUE(struck(part.GetShape(), side * 9, 0));
+            for (const float x : { -8.0f, 8.0f })
+                EXPECT_FALSE(struck(part.GetShape(), x, side * 13));
+        }
+        // The arm carries what it carried with the box.
+        const auto was = box.mSettings->mParts[0].GetMassProperties();
+        const auto now = part.GetMassProperties();
+        EXPECT_FLOAT_EQ(was.mMass, now.mMass);
+        for (int axis = 0; axis < 3; ++axis)
+            EXPECT_NEAR(now.mInertia(axis, axis), was.mInertia(axis, axis), 0.01f * was.mInertia(axis, axis));
+    }
+
+    TEST(RagdollCoreBuilderTest, slicedShieldJoinsFlatSlicesAndRefusesFlatMeshes)
+    {
+        // A block with a flat tab on top: the tab's slices hold no volume.
+        std::vector<JPH::Vec3> triangles;
+        addPlate(triangles, JPH::Vec3(-4, 0, -1), JPH::Vec3(4, 8, 1));
+        for (const auto& point : { JPH::Vec3(-1, 8, 0), JPH::Vec3(1, 8, 0), JPH::Vec3(0, 16, 0) })
+            triangles.push_back(point);
+        const auto pieces = RagdollCore::sliceTriangles(triangles, 1, 8);
+        ASSERT_FALSE(pieces.empty());
+        float top = 0.0f;
+        for (const auto& point : pieces.back())
+            top = std::max(top, point.GetY());
+        EXPECT_FLOAT_EQ(top, 16.0f);
+
+        const std::vector<JPH::Vec3> flat{ JPH::Vec3(0, 0, 0), JPH::Vec3(1, 0, 0), JPH::Vec3(0, 1, 0) };
+        EXPECT_TRUE(RagdollCore::sliceTriangles(flat, 1, 8).empty());
+        EXPECT_TRUE(RagdollCore::sliceTriangles({}, 1, 8).empty());
     }
 }

@@ -1,0 +1,16 @@
+player->additem "iron spear" 1
+player->additem "iron warhammer" 1
+player->additem "iron broadsword" 1
+player->additem "chargen dagger" 1
+player->additem "p_restore_health_s" 5
+player->equip "iron spear"
+player->setspear 100
+player->setbluntweapon 100
+player->setlongblade 100
+player->setshortblade 100
+player->setaxe 100
+player->setblock 60
+player->setathletics 50
+player->sethealth 300
+setpccrimelevel 20000
+placeatpc "imperial guard" 2 1200 0

@@ -22,9 +22,10 @@ $source = Split-Path -Parent $PSScriptRoot
 # In-house (user 11-02: project documentation stays offline): the plan, the
 # player's build log and verdicts, the agents' rules, the designs, research
 # and audits (version-manifest.json stays: the tools read it), the store page
-# draft, and the Mixamo-derived reference loops (release audit 10-06).
+# draft, the in-house review and animation tools (nothing in the build reads
+# them), and the Mixamo-derived reference loops (release audit 10-06).
 $private = @('PLAN.md', 'PLAYTEST.md', 'AGENTS.md', 'tools/workspace', 'docs/rewrite', 'docs/NEXUS-PAGE.txt',
-    'docs/ragdoll', ':!docs/ragdoll/version-manifest.json', 'files/data/ragdoll/reference-loops.txt')
+    '.agents', 'tools/video-review', 'tools/kimodo-gaits', 'docs/ragdoll', ':!docs/ragdoll/version-manifest.json', 'files/data/ragdoll/reference-loops.txt')
 
 if ($Author -notmatch '^(.+?) <(.+)>$') { throw "Author must be 'Name <address>': $Author" }
 $env:GIT_AUTHOR_NAME = $env:GIT_COMMITTER_NAME = $Matches[1]
@@ -48,11 +49,17 @@ finally { Remove-Item -LiteralPath $index -ErrorAction SilentlyContinue; Remove-
 
 $manifest = Get-Content -Raw (Join-Path $source 'docs\ragdoll\version-manifest.json') | ConvertFrom-Json
 $merge = $manifest.source.jolt_integration_merge
+# This repository's own history starts after the merge, so the merge may be
+# missing here; the public branch must then exist already (fetch it first), and
+# every address in the history is looked for.
+& git.exe -C $source rev-parse --verify --quiet "$merge^{commit}" | Out-Null
+$haveMerge = $LASTEXITCODE -eq 0
+$history = if ($haveMerge) { "$merge..HEAD" } else { 'HEAD' }
 
 # Nothing personal may leave: this machine's profile path or an e-mail from
 # the development history.
 $leaks = @("Users[\\/]+$([regex]::Escape($env:USERNAME))[\\/]")
-foreach ($mail in @(Git config user.email) + @(Git log --format=%ae "$merge..HEAD") | Sort-Object -Unique) {
+foreach ($mail in @(Git config user.email) + @(Git log --format=%ae $history) | Sort-Object -Unique) {
     if ($mail -and $mail -notmatch 'noreply|\.invalid$') { $leaks += [regex]::Escape($mail) }
 }
 $found = & git.exe -C $source grep -nIiE ($leaks -join '|') $tree -- . ':!AUTHORS.md'
@@ -60,6 +67,7 @@ if ($found) { $found | Select-Object -First 20 | Write-Output; throw 'Personal p
 
 $tip = & git.exe -C $source rev-parse --verify --quiet "refs/heads/$Branch"
 if (!$tip) {
+    if (!$haveMerge) { throw "Fetch the public main into $Branch first: $merge is not in this repository." }
     # The Jolt integration merge again, under the public author.
     $tip = (Git commit-tree "$merge^{tree}" -p $manifest.source.openmw_upstream -p $manifest.source.jolt_merge_request `
         -m (Git log -1 --format=%B $merge | Out-String).Trim()).Trim()

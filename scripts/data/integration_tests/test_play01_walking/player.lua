@@ -3,6 +3,7 @@ local core = require('openmw.core')
 local interfaces = require('openmw.interfaces')
 local nearby = require('openmw.nearby')
 local self = require('openmw.self')
+local storage = require('openmw.storage')
 local testing = require('testing_util')
 local types = require('openmw.types')
 local util = require('openmw.util')
@@ -114,6 +115,11 @@ testing.registerLocalTestStep('PLAY-01 prepare ordinary controls with torch', fu
     prepareOrdinaryControls('iron longsword', true, 'torch')
 end)
 
+testing.registerLocalTestStep('PLAY-01 prepare ordinary controls with shield', function()
+    testing.expect(types.Actor.inventory(self):find('iron_shield') ~= nil, 'PLAY-01 player has no shield')
+    prepareOrdinaryControls('iron longsword', false, 'iron_shield')
+end)
+
 testing.registerLocalTestStep('PLAY-01 prepare ordinary controls with drawn torch', function()
     testing.expect(types.Actor.inventory(self):find('torch') ~= nil, 'PLAY-01 player has no torch')
     prepareOrdinaryControls('iron longsword', false, 'torch')
@@ -156,6 +162,14 @@ testing.localEventHandlers.play01Sprint = function(value)
     athletics.base = value or ownAthletics
     print(string.format('PLAY01_SPRINT speed=%d athletics=%d agility=%d', speed.base, athletics.base,
         types.Actor.stats.attributes.agility(self).base))
+end
+-- MOVES-01: Strength for the case (a shove's and a kick's push go by it);
+-- false restores the character's own.
+local ownStrength
+testing.localEventHandlers.play01Strength = function(value)
+    local strength = types.Actor.stats.attributes.strength(self)
+    ownStrength = ownStrength or strength.base
+    strength.base = value or ownStrength
 end
 testing.localEventHandlers.play01Fatigue = function(value)
     local fatigue = types.Actor.stats.dynamic.fatigue(self)
@@ -226,6 +240,11 @@ return {
         testing.updateLocal(dt)
         if not command then return end
         if command.film then showBarcode(core.getSimulationTime()) end
+        -- The debug overlay (kinetic_overlay.lua) in the picture: inputs, feet, momentum.
+        if command.overlay then
+            local hud = storage.playerSection('SettingsKineticHud')
+            if not hud:get('debugOverlay') then hud:set('debugOverlay', true) end
+        end
         -- Ordinary digital WASD values. The adapter owns speed selection,
         -- acceleration, travel direction and the independent facing request.
         self.controls.movement = command.movement or 0

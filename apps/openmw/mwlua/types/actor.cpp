@@ -482,7 +482,8 @@ namespace MWLua
                     attacker = options.get<sol::optional<Object>>("attacker"), weaponId,
                     successful = options.get<bool>("successful"), sourceType = sourceType,
                     hitPosition = std::move(hitPosition),
-                    physicalHitId = options.get_or<std::uint64_t>("physicalHitId", 0)] {
+                    physicalHitId = options.get_or<std::uint64_t>("physicalHitId", 0),
+                    glancingMiss = options.get<sol::optional<bool>>("glancingMiss").value_or(false)] {
                     MWWorld::Ptr attackerPtr;
                     MWWorld::Ptr weaponPtr;
                     if (attacker)
@@ -497,7 +498,8 @@ namespace MWLua
                     const bool wasDead = stats.isDead();
                     const float healthBefore = stats.getHealth().getCurrent();
                     const float fatigueBefore = stats.getFatigue().getCurrent();
-                    victim.getClass().onHit(victim, damages, weaponId, attackerPtr, successful, sourceType);
+                    victim.getClass().onHit(
+                        victim, damages, weaponId, attackerPtr, successful, sourceType, glancingMiss);
                     if (physicalHitId != 0)
                         world->finishPhysicalHitReceipt(victim, physicalHitId,
                             std::max(0.0f, healthBefore - stats.getHealth().getCurrent()),

@@ -26,6 +26,24 @@ namespace RagdollCore
             return nullptr;
         };
         const auto& landmarks = runtime.mLandmarks;
+        std::optional<JPH::Vec3> shoulderLateral;
+        if (landmarks.mLeftHand && landmarks.mRightHand)
+        {
+            const auto shoulderBone = [&](const std::string& handName) -> const Transform* {
+                auto* hand = findBody(handName);
+                auto* lower = hand && hand->mParentBody ? findBody(*hand->mParentBody) : nullptr;
+                auto* upper = lower && lower->mParentBody ? findBody(*lower->mParentBody) : nullptr;
+                return upper ? findBone(upper->mBone) : nullptr;
+            };
+            const auto* leftShoulder = shoulderBone(*landmarks.mLeftHand);
+            const auto* rightShoulder = shoulderBone(*landmarks.mRightHand);
+            if (leftShoulder && rightShoulder)
+            {
+                const JPH::Vec3 lateral = rightShoulder->mTranslation - leftShoulder->mTranslation;
+                if (lateral.LengthSq() > 1e-6f)
+                    shoulderLateral = lateral;
+            }
+        }
         for (const auto& handName : { landmarks.mLeftHand, landmarks.mRightHand })
         {
             auto* hand = handName ? findBody(*handName) : nullptr;
@@ -38,8 +56,8 @@ namespace RagdollCore
             const auto* b = findBone(lower->mBone);
             const auto* c = findBone(hand->mBone);
             if (!a || !b || !c
-                || !setAnatomicalHingeFrame(
-                    *lower->mConstraint, *a, *b, *c, upper->mCenterOfMass, lower->mCenterOfMass))
+                || !setAnatomicalHingeFrame(*lower->mConstraint, *a, *b, *c, upper->mCenterOfMass,
+                    lower->mCenterOfMass, 1.0f, shoulderLateral))
                 return "elbow";
         }
         if (!knees)

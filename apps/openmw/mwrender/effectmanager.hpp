@@ -45,19 +45,23 @@ namespace MWRender
 
         void removeEffect(std::string_view effectId);
 
-        /// A burst of bright streaks (metal sparks): thrown off around normal,
-        /// falling under gravity, fading from white-yellow to orange.
-        void addSparks(const osg::Vec3f& worldPosition, const osg::Vec3f& normal, float strength);
+        /// A burst of bright streaks (metal sparks or subtle tinted magic sparks):
+        /// thrown off around normal, falling under gravity.
+        void addSparks(const osg::Vec3f& worldPosition, const osg::Vec3f& normal, float strength,
+            const osg::Vec3f* tint = nullptr);
 
         /// TRAIL-01 (user 10-29: "a visible subtle whoosh at the tip of the
         /// weapon so the player knows the range"): this frame's blades, the
         /// last part of each held weapon (base) to its tip, world space. A
         /// faint ribbon trails a blade while its tip moves fast; a blade not
-        /// given for a frame fades out.
+        /// given for a frame fades out. Enchanted blades add a subtle colored
+        /// shimmer, trail tint, and delicate drifting magic motes.
         struct WeaponBlade
         {
             const void* mKey = nullptr;
             osg::Vec3f mBase, mTip;
+            bool mEnchanted = false;
+            osg::Vec3f mEnchantColor{ 1.0f, 1.0f, 1.0f };
         };
         void setWeaponBlades(const std::vector<WeaponBlade>& blades);
 
@@ -78,15 +82,24 @@ namespace MWRender
 
         std::vector<Effect> mEffects;
 
-        struct SparkBurst
+        struct SparkParticle
         {
-            osg::ref_ptr<osg::Node> mNode;
-            osg::ref_ptr<osg::Geometry> mGeometry;
-            std::vector<osg::Vec3f> mPositions, mVelocities;
-            std::vector<float> mLifetimes;
+            osg::Vec3f mPosition;
+            osg::Vec3f mVelocity;
             float mAge = 0.0f;
+            float mLifetime = 0.25f;
+            bool mHasTint = false;
+            osg::Vec3f mTint{ 1.0f, 1.0f, 1.0f };
+            float mGravityScale = 1.0f;
+            float mStreakSeconds = 0.035f;
         };
-        std::vector<SparkBurst> mSparks;
+        static constexpr std::size_t sMaxSparks = 512;
+        std::vector<SparkParticle> mSparkParticles;
+        osg::ref_ptr<osg::Node> mSparkNode;
+        osg::ref_ptr<osg::Geometry> mSparkGeometry;
+        bool mSparkPoolDirty = false;
+        void ensureSparkPool();
+        void addMagicMote(const osg::Vec3f& worldPosition, const osg::Vec3f& tint, float speedScale);
         void updateSparks(float dt);
 
         struct TrailSample
@@ -101,6 +114,11 @@ namespace MWRender
             osg::ref_ptr<osg::Geometry> mGeometry;
             std::vector<TrailSample> mSamples; // newest first
             bool mSeen = false;
+            bool mEnchanted = false;
+            bool mLastEmpty = true;
+            osg::Vec3f mEnchantColor{ 1.0f, 1.0f, 1.0f };
+            float mMoteAccum = 0.0f;
+            float mPulsePhase = 0.0f;
         };
         std::map<const void*, WeaponTrail> mTrails;
         std::vector<WeaponBlade> mPendingBlades;

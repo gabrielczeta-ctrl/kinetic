@@ -457,21 +457,31 @@ namespace RagdollCore
                 ++it;
                 continue;
             }
-            strikes.push_back(it->second.mEvent);
+            const WeaponContactEvent emitted = it->second.mEvent;
+            strikes.push_back(emitted);
             const Key committed = it->first;
-            mCommitted.insert(committed);
+            // Weapon-on-weapon clashes and shield hits carry AnatomicalRegion::Unknown
+            // and use their own clash cooldown/guard gates; never let them burn the
+            // swing's single body-wound commit slot so guard breaks, deflects, and
+            // follow-throughs can still strike the defender's body on the same swing.
+            const bool commitsBodyStrike = emitted.region() != AnatomicalRegion::Unknown;
+            if (commitsBodyStrike)
+                mCommitted.insert(committed);
             it = mPending.erase(it);
             // Swing identities only grow for an attacker and a finished swing
             // no longer qualifies, so its record can go; otherwise this set
             // gains an entry for every blow ever landed.
-            for (auto old = mCommitted.begin(); old != mCommitted.end();)
+            if (commitsBodyStrike)
             {
-                if (old->mSwingIdentity >= committed.mSwingIdentity)
-                    break;
-                if (old->mAttackerActorIdentity == committed.mAttackerActorIdentity)
-                    old = mCommitted.erase(old);
-                else
-                    ++old;
+                for (auto old = mCommitted.begin(); old != mCommitted.end();)
+                {
+                    if (old->mSwingIdentity >= committed.mSwingIdentity)
+                        break;
+                    if (old->mAttackerActorIdentity == committed.mAttackerActorIdentity)
+                        old = mCommitted.erase(old);
+                    else
+                        ++old;
+                }
             }
         }
         return strikes;

@@ -41,6 +41,7 @@ namespace RagdollCore
         Capsule,
         Sphere,
         ConvexHull,
+        ConvexPieces,
     };
 
     struct ShapeProfile
@@ -58,6 +59,10 @@ namespace RagdollCore
         // and BuildOptions::mUniformScale. Interior/duplicate points are valid;
         // the set must span a finite three-dimensional volume.
         std::vector<JPH::Vec3> mPoints;
+        // ConvexPieces: one hull per entry, all in the shape's local frame. A
+        // shield is sliced along its height, so the hollows between its spikes
+        // and corners stay empty (one hull over it would fill them).
+        std::vector<std::vector<JPH::Vec3>> mPieces;
         // A convex hull's mass properties as a solid box over its local
         // bounds (the mass, the centre of mass kept): the hull keeps its exact
         // collision, the body turns like its box. A weapon hull's own inertia
@@ -74,6 +79,12 @@ namespace RagdollCore
         // gives 92-98% (K2_WEAPON_BOX_INERTIA's second value).
         float mRollInertiaFloor = 0.0f;
     };
+
+    // Triangles (three points each) cut into `slices` equal slabs along
+    // `axis`, the corner points of each slab. A slab too flat to be a hull
+    // joins its neighbour. Empty when the points hold no volume at all.
+    std::vector<std::vector<JPH::Vec3>> sliceTriangles(
+        const std::vector<JPH::Vec3>& triangles, unsigned axis, unsigned slices);
 
     struct MaterialProfile
     {

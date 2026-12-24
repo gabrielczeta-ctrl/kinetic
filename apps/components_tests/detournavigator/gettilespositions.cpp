@@ -2,6 +2,14 @@
 #include <components/detournavigator/gettilespositions.hpp>
 #include <components/detournavigator/settings.hpp>
 
+#include <Jolt/Jolt.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+
+#include <osg/Matrixd>
+#include <osg/Quat>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -162,4 +170,62 @@ namespace
     };
 
     INSTANTIATE_TEST_SUITE_P(GetUnionParams, DetourNavigatorGetUnionTest, ValuesIn(getUnionParams));
+
+    TEST_F(DetourNavigatorGetTilesPositionsTest, offset_bridge_shape_should_map_to_actual_world_tile)
+    {
+        // Reproduces Balmora South Bridge (ex_hlaalu_bridge_04.nif): RootCollisionNode
+        // mesh vertices live around Y=[-834,-578] while its child NiTriShape translates
+        // by (+64.17, +706.12, +125.23), yielding a Jolt RotatedTranslatedShape with
+        // non-zero GetCenterOfMass(). Previously PhysicsSystemHelpers::getAabb passed
+        // the origin transform instead of COM transform to GetWorldSpaceBounds, shifting
+        // the west bridge 706 u south into tile (-24,-24) and leaving tile (-24,-23)
+        // with no navmesh across the west bridge ramp.
+        JPH::MeshShapeSettings meshSettings;
+        meshSettings.SetEmbedded();
+        meshSettings.mTriangleVertices.push_back(JPH::Float3(-240.4f, -834.1f, 32.5f));
+        meshSettings.mTriangleVertices.push_back(JPH::Float3(63.8f, -834.1f, 130.8f));
+        meshSettings.mTriangleVertices.push_back(JPH::Float3(63.8f, -578.1f, 130.8f));
+        meshSettings.mTriangleVertices.push_back(JPH::Float3(-240.4f, -578.1f, 32.5f));
+        meshSettings.mIndexedTriangles.push_back(JPH::IndexedTriangle(0, 1, 2));
+        meshSettings.mIndexedTriangles.push_back(JPH::IndexedTriangle(0, 2, 3));
+        const JPH::RefConst<JPH::Shape> mesh = meshSettings.Create().Get();
+
+        JPH::StaticCompoundShapeSettings compoundSettings;
+        compoundSettings.SetEmbedded();
+        compoundSettings.AddShape(JPH::Vec3(64.17f, 706.12f, 125.23f), JPH::Quat::sIdentity(), mesh);
+        const JPH::RefConst<JPH::Shape> bridgeShape = compoundSettings.Create().Get();
+
+        RecastSettings worldSettings;
+        worldSettings.mRecastScaleFactor = 1.0f / 34.0f;
+        worldSettings.mCellSize = 0.2f;
+        worldSettings.mTileSize = 128;
+        worldSettings.mBorderSize = 16;
+
+        // West bridge piece at (-20416, -19840, 32), rotZ = 0 -> world Y=[-19968,-19712] -> tile (-24,-23)
+        const osg::Matrixd westTransform = osg::Matrixd::translate(osg::Vec3d(-20416.0, -19840.0, 32.0));
+        std::vector<TilePosition> westTiles;
+        getTilesPositions(makeTilesPositionsRange(*bridgeShape, westTransform, worldSettings),
+            CollectTilesPositions{ westTiles });
+        EXPECT_THAT(westTiles, Contains(TilePosition(-24, -23)));
+
+        // East bridge piece at (-19648, -19840, 32), rotZ = PI -> world Y=[-19968,-19712] -> tile (-23,-23), NOT (-23,-22)
+        osg::Matrixd eastTransform;
+        eastTransform.makeRotate(osg::Quat(osg::PI, osg::Vec3d(0.0, 0.0, 1.0)));
+        eastTransform.setTrans(osg::Vec3d(-19648.0, -19840.0, 32.0));
+        std::vector<TilePosition> eastTiles;
+        getTilesPositions(makeTilesPositionsRange(*bridgeShape, eastTransform, worldSettings),
+            CollectTilesPositions{ eastTiles });
+        EXPECT_THAT(eastTiles, Contains(TilePosition(-23, -23)));
+        EXPECT_THAT(eastTiles, Not(Contains(TilePosition(-23, -22))));
+    }
+
+    TEST_F(DetourNavigatorGetTilesPositionsTest, scaled_shape_should_expand_tile_range)
+    {
+        JPH::BoxShape box(JPH::Vec3(10.0f, 10.0f, 10.0f));
+        box.SetEmbedded();
+        const osg::Matrixd transform
+            = osg::Matrixd::scale(osg::Vec3d(3.0, 1.0, 1.0)) * osg::Matrixd::translate(osg::Vec3d(16.0, 16.0, 0.0));
+        getTilesPositions(makeTilesPositionsRange(box, transform, mSettings), mCollect);
+        EXPECT_THAT(mTilesPositions, ElementsAre(TilePosition(-1, 0), TilePosition(0, 0), TilePosition(1, 0)));
+    }
 }

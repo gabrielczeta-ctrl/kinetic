@@ -76,22 +76,32 @@ namespace MWInput
         // GUARD-03: an attack press while the guard is up lowers it until the
         // guard input is let go (OPENMW_RAGDOLL_GUARD_TO_ATTACK).
         bool mGuardYielded = false;
-        // FIST-06 (K2_FIST_STEER): the right button held as the left fist;
-        // the guard both buttons raised (either one let go lowers it; let go
-        // within 0.2 s it was a tap: the shove).
-        bool mFistLeftHeld = false;
-        bool mFistGuard = false;
         // K2_PALM_TAP: the window mRmbGuardTapLeft counts down from (the
-        // weapons' 0.35 s, or the fists' own), and how long since both
-        // buttons were last pressed with bare fists (again this soon: the shove).
+        // weapons' 0.35 s, or the fists' own), and whether a bare-hand RMB tap
+        // parry window is currently carrying on an incoming blow.
         float mGuardTapWindow = 0.35f;
         float mFistGuardSincePress = 10.0f;
-        // The fists' tapped guard is in its window (its carry, update()); the
-        // button of an ended fist guard that is still down (0 none).
         bool mFistTapParry = false;
-        Uint8 mFistGuardLinger = 0;
         bool mRagdollThrustClaimed = false;
+        bool mLeftFistDragClaimed = false;
+        bool mRightFistDragClaimed = false;
         RagdollTapDrag mRagdollTapDrag;
+        RagdollTapDrag mRightFistTapDrag;
+        // Buttons pressed for a kick (the kick key held): their release belongs to it too.
+        bool mLeftKickPress = false, mRightKickPress = false;
+        // Bare hands: both mouse buttons together are the guard key (user 12-22: "for hand to hand
+        // move parry/shove/block to click/tap/holding both mouse buttons") - a tap parries, twice
+        // shoves, held blocks. While it runs the buttons' punches are off, to the last release.
+        bool mLeftDown = false, mRightDown = false;
+        bool mBothGuard = false; // both are down as the guard
+        bool mBothRelease = false; // the guard/shove is over, a button still to come up
+        bool mBothShoveConsumed = false; // double-tap shove already fired on this press
+        float mBothHeldTime = 0.0f; // s both buttons have been held for this press
+        float mBothSincePress = 10.0f; // s since the last both-buttons guard press
+        bool beginBothGuard();
+        bool mGuardKeyWasDown = false;
+        float mGuardKeyHeldTime = 0.0f;
+        float mGuardKeySincePress = 10.0f;
         std::optional<MWWorld::Ptr> mRagdollTapDragWeapon;
         std::optional<bool> mPendingRagdollMouseUse;
         float mLastWarpX;

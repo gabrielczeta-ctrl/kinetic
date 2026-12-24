@@ -98,5 +98,49 @@ I.Settings.registerRenderer('kineticSlider', function(value, set, argument)
     }
 end)
 
+-- Action button renderer for the Duel Arena teleport ("Go to Duel Arena" / "Take me back").
+-- Value format: "go:<seq>" when outside the arena, "back:<seq>" when inside.
+I.Settings.registerRenderer('kineticArenaButton', function(value, set)
+    local text = tostring(value or 'go:0')
+    local mode, seqStr = text:match('^([a-z]+):(%d+)$')
+    local inArena = (mode == 'back')
+    local seq = tonumber(seqStr) or 0
+    local label = inArena and 'Take me back' or 'Go to Duel Arena'
+    local fillColor = inArena and util.color.rgb(0.32, 0.22, 0.16) or util.color.rgb(0.22, 0.28, 0.20)
+    local textColor = inArena and util.color.rgb(1.0, 0.82, 0.55) or util.color.rgb(0.95, 0.86, 0.52)
+    return {
+        template = I.MWUI.templates.box,
+        content = ui.content {
+            {
+                type = ui.TYPE.Widget,
+                props = { size = util.vector2(210, 26) },
+                content = ui.content {
+                    {
+                        type = ui.TYPE.Image,
+                        props = {
+                            resource = whiteTexture,
+                            relativeSize = util.vector2(1, 1),
+                            color = fillColor,
+                        },
+                    },
+                    {
+                        template = I.MWUI.templates.textNormal,
+                        props = {
+                            text = label,
+                            textColor = textColor,
+                            relativePosition = util.vector2(0.5, 0.5),
+                            anchor = util.vector2(0.5, 0.5),
+                        },
+                    },
+                },
+                events = {
+                    mouseClick = async:callback(function()
+                        set((inArena and 'back:' or 'go:') .. tostring(seq + 1))
+                    end),
+                },
+            },
+        },
+    }
+end)
 
 return {}

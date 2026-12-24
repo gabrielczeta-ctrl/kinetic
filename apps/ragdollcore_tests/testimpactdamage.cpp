@@ -205,3 +205,59 @@ TEST(RagdollCoreImpactDamageTest, weaponControlIsTheAttackTermBounded)
     EXPECT_FLOAT_EQ(RagdollCore::weaponControl(-30.0f), 0.2f);
     EXPECT_FLOAT_EQ(RagdollCore::weaponControl(std::numeric_limits<float>::infinity()), 1.0f);
 }
+
+TEST(RagdollCoreImpactDamageTest, spearThrustAndStaffReachFullDamageAtRealisticSpeeds)
+{
+    const auto spearLegacy = RagdollCore::swingQualityProfile(14.0f);
+    const auto spearThrust = RagdollCore::weaponSwingQualityProfile(14.0f, RagdollCore::SwingWeaponKind::Thrust);
+    EXPECT_GT(spearLegacy.mFullSpeed, 360.0f);
+    EXPECT_LE(spearThrust.mFullSpeed, 275.0f);
+    EXPECT_FLOAT_EQ(RagdollCore::swingQuality(280.0f, spearThrust), 1.0f);
+
+    const auto staffLegacy = RagdollCore::swingQualityProfile(8.0f);
+    const auto staffSwing = RagdollCore::weaponSwingQualityProfile(8.0f, RagdollCore::SwingWeaponKind::StaffTwoHand);
+    EXPECT_GT(staffLegacy.mFullSpeed, 400.0f);
+    EXPECT_LE(staffSwing.mFullSpeed, 290.0f);
+    EXPECT_FLOAT_EQ(RagdollCore::swingQuality(290.0f, staffSwing), 1.0f);
+}
+
+TEST(RagdollCoreImpactDamageTest, warhammerRequiresCommittedSwingAndOnlyBonusesOnExtremeSpeed)
+{
+    const auto hammer = RagdollCore::weaponSwingQualityProfile(32.0f, RagdollCore::SwingWeaponKind::HeavyBluntTwoHand);
+    const auto daedricHammer
+        = RagdollCore::weaponSwingQualityProfile(96.0f, RagdollCore::SwingWeaponKind::HeavyBluntTwoHand);
+    EXPECT_GE(hammer.mFullSpeed, 285.0f);
+    EXPECT_GE(daedricHammer.mFullSpeed, 285.0f);
+    // Normal fast swings (350..600 u/s) earn NO % speed bonus on warhammers.
+    EXPECT_FLOAT_EQ(RagdollCore::fullSwingBonus(350.0f, hammer), 1.0f);
+    EXPECT_FLOAT_EQ(RagdollCore::fullSwingBonus(500.0f, hammer), 1.0f);
+    EXPECT_FLOAT_EQ(RagdollCore::fullSwingBonus(600.0f, hammer), 1.0f);
+    // Only very, very high-speed impacts (running/jumping overhead smashes) earn a bonus.
+    EXPECT_GT(RagdollCore::fullSwingBonus(750.0f, hammer), 1.0f);
+    EXPECT_LE(RagdollCore::fullSwingBonus(1500.0f, hammer), 1.12f + 1e-5f);
+}
+
+TEST(RagdollCoreImpactDamageTest, staffControlFatigueDrainAndWarhammerKnockdownScaling)
+{
+    // Steel staff (authored ~7 dmg) drains crisp fatigue while scaling with quality and region.
+    const float chestDrain = RagdollCore::staffControlFatigueDrain(7.0f, 1.0f, 1.0f, 0.0f);
+    const float headDrain = RagdollCore::staffControlFatigueDrain(7.0f, 1.0f, 1.3f, 0.0f);
+    const float armoredDrain = RagdollCore::staffControlFatigueDrain(7.0f, 1.0f, 1.0f, 0.8f);
+    EXPECT_GT(chestDrain, 10.0f);
+    EXPECT_GT(headDrain, chestDrain);
+    EXPECT_LT(armoredDrain, chestDrain);
+    EXPECT_FLOAT_EQ(RagdollCore::staffControlFatigueDrain(0.0f, 1.0f, 1.0f, 0.0f), 0.0f);
+
+    // Non-heavy-blunt weapons stay at 1.0x knockdown scaling.
+    EXPECT_FLOAT_EQ(RagdollCore::weaponKnockdownDamageScale(false, 1.0f, false, 1000.0f), 1.0f);
+    // Warhammers dial down knockdown on fresh torso hits, keep threat on headshots,
+    // tired targets, and extreme momentum smashes.
+    const float freshTorso = RagdollCore::weaponKnockdownDamageScale(true, 1.0f, false, 1500.0f);
+    const float tiredTorso = RagdollCore::weaponKnockdownDamageScale(true, 0.2f, false, 1500.0f);
+    const float headshot = RagdollCore::weaponKnockdownDamageScale(true, 1.0f, true, 1500.0f);
+    const float extremeSmash = RagdollCore::weaponKnockdownDamageScale(true, 1.0f, false, 3000.0f);
+    EXPECT_LT(freshTorso, 0.65f);
+    EXPECT_FLOAT_EQ(tiredTorso, 1.0f);
+    EXPECT_GT(headshot, 0.90f);
+    EXPECT_GT(extremeSmash, 0.90f);
+}

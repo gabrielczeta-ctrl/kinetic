@@ -1,4 +1,4 @@
-KINETIC TECH-DEMO RELEASE 0.2 - physical combat for Morrowind
+KINETIC BETA 1.0 - physical combat & locomotion for Morrowind
 =============================================================
 
 Bodies and weapons are physical: you swing the weapon with the mouse, blows
@@ -15,13 +15,15 @@ Requirements
   Tribunal and Bloodmoon are used when present.
 
 Start
-- Run KINETIC.cmd. The first time it asks for your "Data Files" folder and
-  remembers it (morrowind-data.txt; delete that file to choose again).
-- This folder is self-contained: settings go to config\, saves and logs to
-  userdata\. It does not touch an existing OpenMW or Morrowind install.
+- Already play OpenMW? Run KINETIC.cmd (keeps saves and settings separate in
+  config\ and userdata\) or run openmw.exe directly (exact normal OpenMW: uses
+  Documents\My Games\OpenMW\ for mods, settings, and saves).
+- First time without OpenMW? Run KINETIC.cmd. It finds your Morrowind "Data Files"
+  folder automatically (or asks once and remembers it in morrowind-data.txt).
 - Saves: KINETIC is built on a newer OpenMW (0.52 development) than the
   current release (0.51). Saves from 0.51 load in KINETIC; saves made in
-  KINETIC do not load in 0.51.
+  KINETIC do not load in 0.51. Using KINETIC.cmd keeps 0.52 saves in userdata\
+  so they never mix with your 0.50/0.51 saves.
 
 Controls
 - Left click: attack (a full physical swing). Hold the left button and move
@@ -31,49 +33,94 @@ Controls
   next cut at once (chop, hack, slash).
 - Moving into a cut winds it up faster and puts your weight behind it: a
   running or jumping blow pushes harder and cuts deeper.
-- Spear and staff: hold the button and the point comes forward, the mouse
-  moving it; a click thrusts on the spot; drag for the haft's sweeps and
-  chops. A staff handles like a spear, with its own damage and blunt blows.
+- Spear and staff: with a spear, hold the button to bring the point forward
+  (a click thrusts cleanly; drag to sweep or chop). A quarterstaff clicks
+  into fast two-handed chops/sweeps that control range and drain fatigue.
 - Right button: hold = guard (the block steers to meet the blade), tap =
-  parry (a short flick picks its side), double click = shove.
+  parry (a short flick picks its side), double click = shove. With a shield
+  the shield arm blocks (bolts and arrows too) and the double click is a
+  shield bash.
+- Left Alt with A, D or S: a side-step. Tapped twice, or while running
+  forward: a roll (it costs twice the fatigue).
+- Hold X: the left button kicks with the left leg, the right button with the
+  right. A foe a step away is stepped up to; out of breath the kick is weak.
+- Bare fists: left button = left fist, right button = right fist. Both
+  together: hold = guard, tap = parry, tap twice = shove.
+- Footwork: a cut, a punch or a parry with a direction held takes a short step
+  that way. Skilled opponents do it too.
+- Jump: tap E for a normal jump at your full Acrobatics or Jump-spell height;
+  hold Ctrl + E for a controlled small hop.
+- Magic: a bolt leaves the casting hand toward the crosshair and pushes
+  what it hits. A touch spell arms your palm for two seconds: touch the
+  target with it. A hard blow while you wind up spoils the cast.
 - Combos: a cut that winds up where the last one ended comes faster and
   cheaper; a click right after a parry you won is a quick riposte. Daggers
   thrust almost as fast as you can click.
-- Bare fists: left button = right fist, right button = left fist. Click to
-  jab at the crosshair (low for the body); hold, wind up and stroke the
-  mouse fast the other way for a hook, uppercut, overhand or cross. Both
-  buttons guard; bare-handed, a palm knocks an incoming weapon aside.
+- Bare fists: the left button is your left hand, the right button your right
+  hand. Tap for a jab or a straight; hold, drag and let go for a power punch
+  from the way you dragged. Hold C or the middle button for a tight forearm
+  guard, and tap it right before impact to palm-parry blades or creature lunges.
 - The brass diamond at the centre is your aim; its bar refills when you can
   attack again.
 - Your weapon skill, Strength, Agility and fatigue decide how steady the blade
   is, how hard a blow lands and how well you keep your feet, as in vanilla.
   A staggering blow can knock a body down by Morrowind's own knockdown odds
-  (Options: Knockdowns - Vanilla, Rare or Off).
+  (Options: Knockdowns - Vanilla, Rare or Off). A heavy blow to someone almost
+  out of fatigue can knock them out at any setting.
+
+The arena
+- Run KINETIC-Arena.cmd to jump straight into the Velothi Colosseum Duel Arena
+  with the F8 command menu open (switch stages between the Colosseum, Proving
+  Ground, Vivec Temple Plaza under Baar Dau, Shrine of Azura, Ghostgate, Tel
+  Vos, Dagoth Ur Rim, Bal Fell Ruins, and Dagon Fel Ridge; pick fighters,
+  races, factions, creatures, loadouts, magic rules, and live tuning).
+- The arena launcher never touches your normal saves (the Arena addon is kept
+  opt-in so ordinary playthrough saves stay completely clean; set
+  OPENMW_KINETIC_AUTO_ARENA=1 if you also want the Options > Scripts > KINETIC
+  Duel Arena travel button inside a regular playthrough).
 
 Mods
-- mods.cfg (made on the first run) lists the data= and content= lines of your
-  normal OpenMW setup, switched off with a #. Remove the # in front of a mod's
-  data= and content= lines to load it. KINETIC was tested on the base game
-  only: enable mods a few at a time. Mods that change melee combat (attack,
-  block, combat AI) will fight KINETIC.
+- Mods work identically to normal OpenMW: KINETIC reads your standard
+  Documents\My Games\OpenMW\openmw.cfg natively, with full support for
+  unlimited mods, data=, data-local=, fallback-archive=, content=,
+  groundcover=, fallback=, encoding=, and chained config= folders.
+- openmw-launcher.exe in this folder is OpenMW's own launcher: add mod folders
+  under Data Files > Data Directories, tick their files, press Launch KINETIC.
+  It uses the same saves and settings as KINETIC.cmd (userdata\ and config\).
+  Its KINETIC page starts the Duel Arena and opens the log and the saves.
+- OpenMW Launcher, Mod Organizer 2 (MO2), MOMW/umo, and Portmod all work
+  out of the box. You can point MO2 or OpenMW Launcher straight at KINETIC's
+  openmw.exe: KINETIC's ragdoll physics, settings, and scripts activate
+  automatically with no launcher wrapper or environment variables needed.
+- Want a separate KINETIC-only mod list without editing your normal OpenMW
+  setup? Create config\openmw.cfg inside this folder (put "replace=config" or
+  "replace=content" at the top to ignore Documents\My Games\OpenMW\openmw.cfg).
+- Mods that replace melee attack/block/combat AI or physics may conflict with
+  KINETIC; Mercy: Combat AI Overhaul is supported automatically for melee.
 
 Options
 - In game: Options > Scripts > KINETIC. Changes apply at the next start.
 - Everything else: ragdoll\ragdoll.cfg (one "NAME = value" per line). The
   options page wins over that file; an environment variable wins over both.
 
-Known limits
-- Weapon handling is about 90% complete.
-- Bare fists need more work.
-- Rolls are not ready: their animations are unfinished.
-- Movement can still go wrong now and then, most of all walking up or down
-  stairs diagonally.
-- Skeletons, dremora, golden saints and liches get the KINETIC body and
-  fight like NPCs (new, experimental); other creatures are still animated.
-- Swimming falls back to vanilla; it becomes physical again on land.
-- New in 0.2 and still being tuned: bare fists (the newest part), stab and
-  pin, the staff handled as a spear, no lockout after clashes, blades that
-  press into bodies instead of bouncing. Each has a switch in
-  ragdoll\ragdoll.cfg (see the release notes).
+- Stable camera (Options > Scripts > KINETIC): a view that glides with you
+  instead of shaking with the body. Try it if you get motion sick.
+
+What is included in Beta 1.0
+- Full physical locomotion: leg-driven walking, high-speed sprinting, stair
+  climbing & descent, athletic uphill running, free-hand steep cliff scrambling,
+  physical swimming & shore wading, hurdle jumps, dodges, and Agility/Acrobatics-
+  scaled combat rolls.
+- Physical melee & ranged combat: 1H/2H blades, greatswords, heavy battleaxes &
+  warhammers, spears & staves, grounded free-look boxing/claws, blade binds,
+  active parries, shield bashes, shoves, kicks, arrow/bolt impacts, localized
+  cuts/stabs/blunt bruises & armor dents, and spell knockback across humanoids
+  and Morrowind/Tribunal/Bloodmoon creatures.
+- Custom creature & Tamriel Rebuilt / Project Tamriel support: ships with a
+  data-driven creature combat profile loader (`ragdoll\creatures\tamriel_data.cfg`
+  plus `_custom_template.cfg.example` and VFS mod overrides).
+- Lean logging by default: config\openmw.log records discrete combat and fall
+  events cleanly without high-frequency ticker bloat (enable "Verbose physics
+  telemetry" in Options > Scripts > KINETIC for deep physics diagnostics).
 
 Licences: LICENSE.txt (GPL-3.0), THIRD-PARTY-NOTICES.txt. Source: SOURCE.txt.

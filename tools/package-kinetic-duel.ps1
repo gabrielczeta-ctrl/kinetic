@@ -14,9 +14,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $source = Split-Path -Parent $PSScriptRoot
-$root = Split-Path -Parent $source
 $commit = (& git -C $source rev-parse --short=10 HEAD).Trim()
-if (!$Out) { $Out = Join-Path $root ("dist\KINETIC-duel-" + $commit) }
+if (!$Out) { $Out = Join-Path $source ("dist\KINETIC-duel-" + $commit) }
 $arguments = @{ Out = $Out }
 if ($Engine) { $arguments.Engine = $Engine }
 if ($Release) { $arguments.Release = $true }
@@ -24,7 +23,7 @@ if ($Release) { $arguments.Release = $true }
 
 $data = Join-Path $Out 'data'
 $duel = Join-Path $source 'scripts\data\kinetic_duel'
-foreach ($name in @('kinetic_duel_global.lua', 'kinetic_duel_player.lua', 'kinetic_duel_puppet.lua')) {
+foreach ($name in @('kinetic_duel_data.lua', 'kinetic_duel_global.lua', 'kinetic_duel_player.lua', 'kinetic_duel_puppet.lua')) {
     Copy-Item -LiteralPath (Join-Path $duel $name) -Destination $data
 }
 # The flat test floor: the plugin and its mesh.
@@ -42,6 +41,12 @@ Write-Output "Duel package: $Out"
 if ($Zip) {
     $zipPath = "$Out.zip"
     if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-    Compress-Archive -Path (Join-Path $Out '*') -DestinationPath $zipPath
+    # A package built over a played one keeps that player's saves, settings and
+    # logs (with folder names from this PC): none of it goes to other people.
+    # Same list as $kept in package-kinetic.ps1.
+    $personal = @('config', 'userdata', 'morrowind-data.txt', 'kinetic-switches.cfg', 'kinetic-tuning.cfg',
+        'mods.cfg', 'mods.cfg.bak', 'fight-start.txt')
+    $files = Get-ChildItem -LiteralPath $Out -Force | Where-Object { $personal -notcontains $_.Name }
+    Compress-Archive -LiteralPath $files.FullName -DestinationPath $zipPath
     Write-Output "Zip: $zipPath"
 }

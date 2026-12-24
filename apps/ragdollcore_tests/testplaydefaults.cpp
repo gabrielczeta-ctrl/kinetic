@@ -32,4 +32,18 @@ namespace
             EXPECT_NE(entry.mName, std::string_view("OPENMW_RAGDOLL_PLAY_DEFAULTS"));
         }
     }
+
+    TEST(PlayDefaultsTest, GlanceSharePaysFailedRollGlance)
+    {
+        bool found = false;
+        for (const PlayDefault& entry : playDefaults())
+        {
+            if (entry.mName == std::string_view("OPENMW_RAGDOLL_GLANCE_SHARE"))
+            {
+                found = true;
+                EXPECT_EQ(entry.mValue, std::string_view("0.30"));
+            }
+        }
+        EXPECT_TRUE(found);
+    }
 }

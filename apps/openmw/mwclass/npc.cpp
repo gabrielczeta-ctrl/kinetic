@@ -565,28 +565,21 @@ namespace MWClass
         victim = MWWorld::Ptr();
         hitPosition = osg::Vec3f();
 
-        // A powered body deals damage only through its physical contact path:
-        // the ragdoll contact prices the blow and the animation hit is never
-        // armed. Reporting "nothing hit" keeps the attack itself valid (the
-        // controller plays it, the swing is driven from it) while no animation
-        // contact can land. The player's powered bare-handed body is physical
-        // too; an attached physical weapon keeps the existing claimed-swing
-        // input path.
-        {
-            const MWBase::World* world = MWBase::Environment::get().getWorld();
-            const bool powered = world->isPoweredRagdoll(ptr);
-            const bool player = ptr == MWMechanics::getPlayer();
-            const bool playerUnarmed = player && !world->hasActorRagdollWeaponAttached(ptr);
-            if (powered && (!player || playerUnarmed))
-                return true;
-        }
-
         // Get the weapon used (if hand-to-hand, weapon = inv.end())
         MWWorld::InventoryStore& inv = getInventoryStore(ptr);
         MWWorld::ContainerStoreIterator weaponslot = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
         MWWorld::Ptr weapon;
         if (weaponslot != inv.end() && weaponslot->getType() == ESM::Weapon::sRecordId)
             weapon = *weaponslot;
+
+        // A powered body with an attached physical melee weapon deals damage
+        // through its Jolt weapon contact path, never through animation text
+        // keys. Unarmed hand-to-hand uses vanilla OpenMW hit evaluation.
+        {
+            const MWBase::World* world = MWBase::Environment::get().getWorld();
+            if (!weapon.isEmpty() && world->isPoweredRagdoll(ptr) && world->hasActorRagdollWeaponAttached(ptr))
+                return true;
+        }
 
         MWBase::World* world = MWBase::Environment::get().getWorld();
 
@@ -658,6 +651,7 @@ namespace MWClass
         }
 
         bool healthdmg;
+        bool h2hGuarded = false;
         if (!weapon.isEmpty())
         {
             const unsigned char* attack = nullptr;
@@ -686,6 +680,7 @@ namespace MWClass
         else
         {
             MWMechanics::getHandToHandDamage(ptr, victim, damage, healthdmg, attackStrength);
+            h2hGuarded = MWMechanics::applyHandToHandBrawlerMod(ptr, victim, damage, healthdmg, attackStrength);
         }
 
         // Geometric connection moves the to-hit roll here: the blow landed
@@ -762,11 +757,12 @@ namespace MWClass
 
         // Every landed melee contact pushes a ragdolled victim at the hit
         // point, hand-to-hand and armed alike; the weapon's mass scales it.
-        MWMechanics::applyMeleeRagdollImpulse(ptr, victim, weapon, hitPosition, attackStrength, blocked);
+        MWMechanics::applyMeleeRagdollImpulse(ptr, victim, weapon, hitPosition, attackStrength, blocked || h2hGuarded);
     }
 
     void Npc::onHit(const MWWorld::Ptr& ptr, const std::map<std::string, float>& damages, ESM::RefId object,
-        const MWWorld::Ptr& attacker, bool successful, const MWMechanics::DamageSourceType sourceType) const
+        const MWWorld::Ptr& attacker, bool successful, const MWMechanics::DamageSourceType sourceType,
+        bool glancingMiss) const
     {
         MWMechanics::CreatureStats& stats = getCreatureStats(ptr);
         bool wasDead = stats.isDead();
@@ -857,7 +853,12 @@ namespace MWClass
             else if (stat == "fatigue")
             {
                 MWMechanics::DynamicStat<float> fatigue(getCreatureStats(ptr).getFatigue());
-                fatigue.setCurrent(fatigue.getCurrent() - damage, true);
+                // Powered ragdolls clamp normal fatigue drain at 0 ("Winded / Rocked"
+                // standing state) instead of triggering vanilla's negative-fatigue
+                // auto-knockout on every light jab; Power-Blow KOs explicitly push
+                // fatigue negative alongside a clean physical ragdoll collapse.
+                const bool allowNegative = !MWBase::Environment::get().getWorld()->isPoweredRagdoll(ptr);
+                fatigue.setCurrent(fatigue.getCurrent() - damage, allowNegative);
                 stats.setFatigue(fatigue);
             }
             else if (stat == "magicka")
@@ -868,7 +869,7 @@ namespace MWClass
             }
         }
 
-        if (hasDamage && !attacker.isEmpty())
+        if (hasDamage && !attacker.isEmpty() && !glancingMiss)
         {
             // 'ptr' is losing health. Play a 'hit' voiced dialog entry if not already saying
             // something, alert the character controller, scripts, etc.
@@ -879,7 +880,7 @@ namespace MWClass
                 MWBase::Environment::get().getDialogueManager()->say(ptr, ESM::RefId::stringRefId("hit"));
         }
 
-        if (hasHealthDamage && healthDamage > 0.0f)
+        if (hasHealthDamage && healthDamage > 0.0f && !glancingMiss)
         {
             if (ptr == MWMechanics::getPlayer())
                 MWBase::Environment::get().getWindowManager()->activateHitOverlay();

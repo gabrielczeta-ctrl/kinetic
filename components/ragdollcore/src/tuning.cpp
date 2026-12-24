@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -71,6 +72,99 @@ namespace RagdollCore
         if (const SwitchSpec* spec = findSwitch(name); spec && !spec->mDefault.empty())
             return spec->mDefault.data();
         return nullptr;
+    }
+
+    namespace
+    {
+        std::string_view trimAscii(const char* text)
+        {
+            if (text == nullptr)
+                return {};
+            std::string_view view(text);
+            while (!view.empty() && std::isspace(static_cast<unsigned char>(view.front())))
+                view.remove_prefix(1);
+            while (!view.empty() && std::isspace(static_cast<unsigned char>(view.back())))
+                view.remove_suffix(1);
+            return view;
+        }
+
+        bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b)
+        {
+            if (a.size() != b.size())
+                return false;
+            for (std::size_t i = 0; i < a.size(); ++i)
+                if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+                    return false;
+            return true;
+        }
+    }
+
+    bool tuningBool(const char* name, bool defaultValue)
+    {
+        const char* text = tuningText(name);
+        const std::string_view trimmed = trimAscii(text);
+        if (trimmed.empty())
+            return defaultValue;
+        if (equalsIgnoreCaseAscii(trimmed, "false") || equalsIgnoreCaseAscii(trimmed, "off")
+            || equalsIgnoreCaseAscii(trimmed, "no"))
+            return false;
+        if (equalsIgnoreCaseAscii(trimmed, "true") || equalsIgnoreCaseAscii(trimmed, "on")
+            || equalsIgnoreCaseAscii(trimmed, "yes"))
+            return true;
+        char* end = nullptr;
+        const double parsed = std::strtod(text, &end);
+        if (end != text && std::isfinite(parsed))
+            return parsed != 0.0;
+        return defaultValue;
+    }
+
+    int tuningInt(const char* name, int defaultValue, int minValue, int maxValue)
+    {
+        const char* text = tuningText(name);
+        if (text == nullptr || *text == '\0')
+            return defaultValue;
+        char* end = nullptr;
+        const long parsed = std::strtol(text, &end, 10);
+        if (end == text)
+            return defaultValue;
+        const long clamped = std::clamp(parsed, static_cast<long>(minValue), static_cast<long>(maxValue));
+        return static_cast<int>(clamped);
+    }
+
+    float tuningFloat(const char* name, float defaultValue, float minValue, float maxValue)
+    {
+        const char* text = tuningText(name);
+        if (text == nullptr || *text == '\0')
+            return defaultValue;
+        char* end = nullptr;
+        const float parsed = std::strtof(text, &end);
+        if (end == text || !std::isfinite(parsed))
+            return defaultValue;
+        return std::clamp(parsed, minValue, maxValue);
+    }
+
+    float tuningPositiveFloat(const char* name, float defaultValue)
+    {
+        const char* text = tuningText(name);
+        if (text == nullptr || *text == '\0')
+            return defaultValue;
+        char* end = nullptr;
+        const float parsed = std::strtof(text, &end);
+        if (end == text || !std::isfinite(parsed) || !(parsed > 0.0f))
+            return defaultValue;
+        return parsed;
+    }
+
+    float tuningNonNegativeFloat(const char* name, float defaultValue)
+    {
+        const char* text = tuningText(name);
+        if (text == nullptr || *text == '\0')
+            return defaultValue;
+        char* end = nullptr;
+        const float parsed = std::strtof(text, &end);
+        if (end == text || !std::isfinite(parsed) || !(parsed >= 0.0f))
+            return defaultValue;
+        return parsed;
     }
 
     namespace

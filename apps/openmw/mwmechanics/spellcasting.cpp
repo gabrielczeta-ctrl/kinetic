@@ -9,6 +9,7 @@
 #include <components/misc/strings/format.hpp>
 
 #include "../mwbase/environment.hpp"
+#include "../mwmechanics/combat.hpp"
 #include "../mwbase/luamanager.hpp"
 #include "../mwbase/mechanicsmanager.hpp"
 #include "../mwbase/soundmanager.hpp"
@@ -20,6 +21,7 @@
 #include "../mwworld/esmstore.hpp"
 
 #include "../mwrender/animation.hpp"
+#include "../mwphysics/physicssystem.hpp"
 
 #include "actorutil.hpp"
 #include "creaturestats.hpp"
@@ -43,6 +45,7 @@ namespace MWMechanics
     {
         const auto world = MWBase::Environment::get().getWorld();
         std::map<MWWorld::Ptr, std::vector<ESM::IndexedENAMstruct>> toApply;
+        std::map<MWWorld::Ptr, float> corpseBursts;
         for (const ESM::IndexedENAMstruct& effectInfo : effects.mList)
         {
             const ESM::MagicEffect* effect = world->getStore().get<ESM::MagicEffect>().find(effectInfo.mData.mEffectID);
@@ -95,17 +98,38 @@ namespace MWMechanics
             static const int unitsPerFoot = static_cast<int>(std::ceil(Constants::UnitsPerFoot));
             MWBase::Environment::get().getMechanicsManager()->getObjectsInRange(
                 mHitPosition, static_cast<float>(effectInfo.mData.mArea * unitsPerFoot), objects);
+            const bool isHarmful = (effect->mData.mFlags & ESM::MagicEffect::Harmful) != 0;
             for (const MWWorld::Ptr& affected : objects)
             {
+                const float burstRadius = static_cast<float>(effectInfo.mData.mArea * unitsPerFoot);
+                // Dead ragdoll corpses disable actor capsule collision, so collect
+                // harmful area bursts before skipping non-colliding actors below.
+                if (affected.getClass().isActor() && affected != ignore && affected != mCaster
+                    && affected.getClass().getCreatureStats(affected).isDead())
+                {
+                    if (isHarmful)
+                    {
+                        float& radius = corpseBursts[affected];
+                        radius = std::max(radius, burstRadius);
+                    }
+                    continue;
+                }
                 // Ignore actors without collisions here, otherwise it will be possible to hit actors outside processing
                 // range.
                 if (affected.getClass().isActor() && !world->isActorCollisionEnabled(affected))
                     continue;
+                // The burst pushes a powered body out from its centre
+                // (SPELL_BLOW; the body struck directly has its own contact).
+                if (isHarmful && affected.getClass().isActor() && affected != ignore && affected != mCaster)
+                    noteRagdollSpellBurst(affected, mHitPosition, burstRadius);
 
                 auto& list = toApply[affected];
                 list.push_back(effectInfo);
             }
         }
+
+        for (const auto& [corpse, radius] : corpseBursts)
+            noteRagdollSpellBurst(corpse, mHitPosition, radius);
 
         // Now apply the appropriate effects to each actor in range
         for (auto& applyPair : toApply)
@@ -195,6 +219,9 @@ namespace MWMechanics
 
             indexes.push_back(enam.mIndex);
         }
+
+        if (castByPlayer && !exploded && targetIsActor && target != mCaster && !mScriptedSpell)
+            MWBase::Environment::get().getWorld()->notePlayerSpellCastAt(target);
 
         MWBase::Environment::get().getLuaManager()->applyMagicEffects(mId, mCaster, mItem, target, indexes,
             mScriptedSpell, false, mFlags & ESM::ActiveSpells::Flag_Stackable, false);
@@ -303,6 +330,26 @@ namespace MWMechanics
 
         if (isProjectile || !mTarget.isEmpty())
             inflict(mTarget, enchantment->mEffects, ESM::RT_Touch);
+        else
+        {
+            bool hasTouch = false;
+            for (const auto& ef : enchantment->mEffects.mList)
+                if (ef.mData.mRange == ESM::RT_Touch)
+                {
+                    hasTouch = true;
+                    break;
+                }
+            const bool powered = !mCaster.isEmpty() && mCaster.getClass().isActor()
+                && MWBase::Environment::get().getWorld()->isPoweredRagdoll(mCaster);
+            if (hasTouch && !mFromProjectile && !mScriptedSpell && powered
+                && type != ESM::Enchantment::WhenStrikes)
+                MWPhysics::PhysicsSystem::armLivePalmTouch(
+                    mCaster, mId, 2.0f, true, mSourceName, enchantment->mId, mItem);
+            // A missed touch bursts at the palm: a powered body's only (anyone
+            // else's miss does nothing, as in Morrowind).
+            else if (mHitPosition.length2() > 0.0f && powered)
+                explodeSpell(enchantment->mEffects, MWWorld::Ptr(), ESM::RT_Touch);
+        }
 
         if (launchProjectile)
             launchMagicBolt();
@@ -382,10 +429,55 @@ namespace MWMechanics
 
         if (!mTarget.isEmpty())
             inflict(mTarget, spell->mEffects, ESM::RT_Touch);
+        else
+        {
+            bool hasTouch = false;
+            for (const auto& ef : spell->mEffects.mList)
+                if (ef.mData.mRange == ESM::RT_Touch)
+                {
+                    hasTouch = true;
+                    break;
+                }
+            const bool powered = !mCaster.isEmpty() && mCaster.getClass().isActor()
+                && MWBase::Environment::get().getWorld()->isPoweredRagdoll(mCaster);
+            if (hasTouch && !mFromProjectile && !mScriptedSpell && powered)
+                MWPhysics::PhysicsSystem::armLivePalmTouch(mCaster, spell->mId, 2.0f);
+            // A powered body's only: anyone else's miss does nothing, as in
+            // Morrowind (a creature's area touch spell burst at its own feet).
+            else if (powered && mHitPosition.length2() > 0.0f)
+                explodeSpell(spell->mEffects, MWWorld::Ptr(), ESM::RT_Touch);
+        }
 
         launchMagicBolt();
 
         return true;
+    }
+
+    bool CastSpell::castTouchOnly(const ESM::Spell* spell)
+    {
+        if (!spell || mTarget.isEmpty())
+            return false;
+        mSourceName = spell->mName;
+        mId = spell->mId;
+        inflict(mTarget, spell->mEffects, ESM::RT_Touch);
+        return true;
+    }
+
+    bool CastSpell::castTouchOnly(const ESM::Enchantment* enchantment, const ESM::RefId& itemId,
+        ESM::RefNum itemRefNum, const std::string& sourceName)
+    {
+        if (!enchantment || itemId.empty() || mTarget.isEmpty())
+            return false;
+        mSourceName = sourceName;
+        mId = itemId;
+        mItem = itemRefNum;
+        inflict(mTarget, enchantment->mEffects, ESM::RT_Touch);
+        return true;
+    }
+
+    void CastSpell::explodeTouchOnly(const ESM::EffectList& effects) const
+    {
+        explodeSpell(effects, MWWorld::Ptr(), ESM::RT_Touch);
     }
 
     bool CastSpell::cast(const ESM::Ingredient* ingredient)

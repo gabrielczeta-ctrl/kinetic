@@ -11,6 +11,7 @@
 #include <ragdollcore/blow.hpp>
 
 #include <cstdint>
+#include <optional>
 
 namespace RagdollCore
 {
@@ -36,6 +37,11 @@ namespace RagdollCore
         float mEffectiveMass = 1.0f; // kg the blow brings (weapon and arm)
         float mHardness = 0.0f; // the struck slot: 0 flesh, ~0.3 leather, ~0.6 mail, ~0.9 plate
         bool mSoftPart = true; // a limb or the neck (cleavable), not the trunk or head
+        // Spear/thrust point contacts on flesh or light armor (< 0.45 hardness) do
+        // not auto-skid to Glance on oblique capsule normals.
+        bool mAllowObliquePointOnSoft = false;
+        // Optional per-weapon shallow-angle threshold override (0 = use settings.mShallowRatio).
+        float mShallowRatioOverride = 0.0f;
     };
 
     struct BodyContactSettings
@@ -75,6 +81,14 @@ namespace RagdollCore
     };
 
     BodyContactResult classifyBodyContact(const BodyContactInput& input, const BodyContactSettings& settings = {});
+
+    // A failed Morrowind hit roll on a body contact becomes a glancing blow:
+    // no bite/lodge hold, no cut/cleave, paying glanceShare (~0.30) without
+    // double-scaling or the partial-pay floor.
+    BodyContactResult makeMissedRollGlance(float glanceShare, float tangentSpeed = 0.0f) noexcept;
+    float resolveBodyContactDamageScale(float baseScale, float glanceShare, bool rollMissed,
+        std::optional<BodyContactOutcome> outcome, float outcomeDamageScale, float contactGlancePay,
+        float partialFloor, bool applyFloor) noexcept;
 
     enum class ClashOutcome : std::uint8_t
     {
@@ -188,6 +202,13 @@ namespace RagdollCore
         // A carry of this speed or more fells an unguarded victim (u/s; 0 =
         // never): carried at 320 u/s a held body slid 130-170 u and stood.
         float mFell = 0.0f;
+        // KICK-02 (user 11-17: "it is OP" - 2 of 3 landed kicks felled an
+        // unguarded foe): a victim standing steady on its feet takes at most
+        // this carry (u/s) and is never felled by it - a shove back and a
+        // stagger step. Only one already off balance
+        // (PushKickInput::mVictimOffBalance) is thrown up to mCarryCap and
+        // felled from mFell. 0 = every victim as one off balance (11-09).
+        float mSteadyCarryCap = 0.0f;
     };
     struct PushKickInput
     {
@@ -199,13 +220,17 @@ namespace RagdollCore
         float mBaseSpeed = 240.0f; // u/s (KICK's push u/s)
         bool mGuarded = false;
         float mVictimMass = 75.0f; // kg
+        // The victim was already off balance (RagdollCore::kickFindsOffBalance).
+        bool mVictimOffBalance = false;
     };
     struct PushKick
     {
         float mSpeed = 0.0f; // u/s
         float mMass = 0.0f; // kg
         float mCarry = 0.0f; // u/s the victim's whole body takes
-        float mRecoil = 0.0f; // u/s the kicker's whole body takes, backward
+        // u/s the kicker's whole body takes, backward (from the carry before
+        // mSteadyCarryCap: what a steady body does not take comes back)
+        float mRecoil = 0.0f;
         bool mFells = false; // the victim goes down
     };
     PushKick pushKick(const PushKickInput& input, const PushKickSettings& settings);

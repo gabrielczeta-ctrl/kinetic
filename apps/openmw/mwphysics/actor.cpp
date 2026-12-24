@@ -243,6 +243,7 @@ namespace MWPhysics
         mPosition = position;
         mSimulationPosition = position;
         mSkipSimulation = false;
+        updateCollisionObjectPositionUnsafe();
     }
 
     osg::Vec3f Actor::getPhysicsPosition() const

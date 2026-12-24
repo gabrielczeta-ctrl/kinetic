@@ -151,11 +151,12 @@ namespace Launcher
 }
 
 Launcher::DataFilesPage::DataFilesPage(const Files::ConfigurationManager& cfg, Config::GameSettings& gameSettings,
-    Config::LauncherSettings& launcherSettings, MainDialog* parent)
+    Config::LauncherSettings& launcherSettings, const QString& kineticDataDir, MainDialog* parent)
     : QWidget(parent)
     , mDirectoryPickerDialog(new QDialog(this))
     , mMainDialog(parent)
     , mCfgMgr(cfg)
+    , mKineticDataDir(kineticDataDir)
     , mGameSettings(gameSettings)
     , mLauncherSettings(launcherSettings)
     , mNavMeshToolInvoker(new Process::ProcessInvoker(this))
@@ -462,6 +463,9 @@ void Launcher::DataFilesPage::populateFileViews(const QString& contentModelName)
         item->setToolTip(tooltip.join('\n'));
     }
     progressBar.setValue(progressBar.maximum());
+    // The game adds these scripts itself (apps/openmw/main.cpp): shown as always on.
+    if (!mKineticDataDir.isEmpty())
+        mSelector->addFiles(mKineticDataDir, false);
     mSelector->sortFiles();
 
     QList<Config::SettingValue> selectedArchives = mGameSettings.getArchiveList();

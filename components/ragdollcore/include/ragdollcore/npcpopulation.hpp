@@ -54,6 +54,10 @@ namespace RagdollCore
         // slot and goes when dead or past the release radius, but never for
         // the count or a swap.
         bool mPinned = false;
+        // Active combatant (in combat, weapon/spell drawn, or hit/staggered):
+        // outranks peaceful bystanders for population slots and swaps so crowd
+        // scenes never starve real fighters of physical bodies.
+        bool mPriority = false;
     };
 
     struct NpcPopulationPlan

@@ -7,6 +7,7 @@
 -- over the launcher at the next start. Reset (the arrow at the right) goes
 -- back to the launcher's value.
 local async = require('openmw.async')
+local core = require('openmw.core')
 local I = require('openmw.interfaces')
 local kinetic = require('openmw.kinetic')
 local storage = require('openmw.storage')
@@ -24,11 +25,13 @@ local switches = {
     parryKnock = { 'OPENMW_RAGDOLL_PARRY_KNOCK', { On = '35,0.7,300', Off = '0' } },
     windUp = { 'OPENMW_RAGDOLL_TIP_CHAMBER', { On = '0.68', Off = '0' } },
     sparks = { 'OPENMW_RAGDOLL_SPARKS', { On = '1', Off = '0' } },
+    stableCamera = { 'OPENMW_RAGDOLL_K2_STABLE_CAMERA', { On = '1', Off = '0' } },
     cameraKick = { 'OPENMW_RAGDOLL_CAMERA_KICK', { Off = '0', Small = '1.5', Large = '4' } },
     knockdowns = { 'OPENMW_RAGDOLL_KNOCKDOWN', { Vanilla = '1', Rare = '0.5', Off = '0' } },
+    verboseTelemetry = { 'OPENMW_RAGDOLL_TELEMETRY', { On = '1', Off = '0' } },
 }
 local order = { 'rmbGuard', 'fallProtect', 'balance', 'headDaze', 'hitPush', 'parryKnock', 'windUp', 'sparks',
-    'cameraKick', 'knockdowns' }
+    'stableCamera', 'cameraKick', 'knockdowns', 'verboseTelemetry' }
 
 local function itemsOf(key)
     local items = { 'Default' }
@@ -59,6 +62,46 @@ I.Settings.registerPage({
     description = 'pageDescription',
 })
 
+-- Duel Arena quick-travel button (only shown when the optional Arena addon is loaded,
+-- e.g. via KINETIC-Arena.cmd, KINETIC-Arena-Proper.cmd, or OPENMW_KINETIC_AUTO_ARENA=1).
+local arenaLoaded = core.contentFiles.has('kinetic_arena.omwscripts')
+local arenaSection = nil
+local suppressArenaTrigger = false
+local lastArenaValue = 'go:0'
+if arenaLoaded then
+    I.Settings.registerGroup({
+        key = 'SettingsKineticArena',
+        page = 'Kinetic',
+        l10n = L10N,
+        name = 'arenaGroupName',
+        description = 'arenaGroupDescription',
+        permanentStorage = false,
+        settings = {
+            {
+                key = 'arenaTravel',
+                renderer = 'kineticArenaButton',
+                name = 'arenaTravelName',
+                description = 'arenaTravelDescription',
+                default = 'go:0',
+            },
+        },
+    })
+
+    arenaSection = storage.playerSection('SettingsKineticArena')
+    lastArenaValue = arenaSection:get('arenaTravel') or 'go:0'
+    arenaSection:subscribe(async:callback(function(_, key)
+        if suppressArenaTrigger or (key ~= nil and key ~= 'arenaTravel') then return end
+        local val = tostring(arenaSection:get('arenaTravel') or 'go:0')
+        if val == lastArenaValue then return end
+        lastArenaValue = val
+        local _, seqStr = val:match('^([a-z]+):(%d+)$')
+        if (tonumber(seqStr) or 0) > 0 then
+            core.sendGlobalEvent('KineticArenaToggle')
+            pcall(function() I.UI.setMode() end)
+        end
+    end))
+end
+
 local settings = {}
 for _, key in ipairs(order) do
     settings[#settings + 1] = {
@@ -87,12 +130,36 @@ for _, key in ipairs(order) do
     if section:get(key) ~= item then section:set(key, item) end
 end
 
+-- A stable view has no walking bob either.
+local function syncHeadBobbing()
+    pcall(function()
+        local item = section:get('stableCamera')
+        local on = item == 'On' or (item == 'Default' and kinetic.value(switches.stableCamera[1]) == '1')
+        if on then
+            I.Camera.disableHeadBobbing('kinetic')
+        else
+            I.Camera.enableHeadBobbing('kinetic')
+        end
+    end)
+end
+
 section:subscribe(async:callback(function(_, key)
     if not key or not switches[key] then return end
     local item = section:get(key)
     local value = item ~= 'Default' and switches[key][2][item] or nil
     kinetic.setSwitch(switches[key][1], value)
+    if key == 'verboseTelemetry' or key == 'stableCamera' then kinetic.setLive(switches[key][1], value) end
+    if key == 'stableCamera' then syncHeadBobbing() end
 end))
+-- The file wins over the live value (the installer writes the file).
+do
+    local env = switches.stableCamera[1]
+    local value = saved[env] and saved[env].saved or ''
+    if (saved[env] and saved[env].current or '') ~= value then
+        kinetic.setLive(env, value ~= '' and value or nil)
+    end
+    syncHeadBobbing()
+end
 
 -- ---------------------------------------------------------------------------
 -- Live tuning groups: one per tunable group, one slider per component.
@@ -229,7 +296,36 @@ I.Settings.registerGroup({
         -- HUD-02 (user 11-03 B21): the weight arrow under the reticle.
         { key = 'reticleWeightArrow', renderer = 'checkbox', name = 'reticleWeightArrowName',
             description = 'reticleWeightArrowDescription', default = true },
+        -- Roll camera POV rotation: pitches/banks the view through forward rolls.
+        { key = 'rollCameraPov', renderer = 'checkbox', name = 'rollCameraPovName',
+            description = 'rollCameraPovDescription', default = true },
+        -- Debug overlay (F7): inputs, swing wheel, feet/momentum, clock.
+        { key = 'debugOverlay', renderer = 'checkbox', name = 'debugOverlayName',
+            description = 'debugOverlayDescription', default = false },
     },
 })
 
-return {}
+local hudSection = storage.playerSection('SettingsKineticHud')
+local function syncRollCameraPov()
+    local on = hudSection:get('rollCameraPov') ~= false
+    kinetic.setLive('OPENMW_RAGDOLL_ROLL_CAMERA_POV', on and '1' or '0')
+end
+syncRollCameraPov()
+hudSection:subscribe(async:callback(function(_, key)
+    if key == nil or key == 'rollCameraPov' then syncRollCameraPov() end
+end))
+
+return {
+    eventHandlers = {
+        KineticArenaState = function(e)
+            if not arenaSection then return end
+            local desired = (e and e.inArena) and 'back:0' or 'go:0'
+            if arenaSection:get('arenaTravel') ~= desired then
+                suppressArenaTrigger = true
+                lastArenaValue = desired
+                arenaSection:set('arenaTravel', desired)
+                suppressArenaTrigger = false
+            end
+        end,
+    },
+}

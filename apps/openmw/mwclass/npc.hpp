@@ -82,8 +82,8 @@ namespace MWClass
             const MWWorld::Ptr& victim, const osg::Vec3f& hitPosition, bool success) const override;
 
         void onHit(const MWWorld::Ptr& ptr, const std::map<std::string, float>& damages, ESM::RefId object,
-            const MWWorld::Ptr& attacker, bool successful,
-            const MWMechanics::DamageSourceType sourceType) const override;
+            const MWWorld::Ptr& attacker, bool successful, const MWMechanics::DamageSourceType sourceType,
+            bool glancingMiss = false) const override;
 
         void getModelsToPreload(
             const MWWorld::ConstPtr& ptr, std::vector<VFS::Path::NormalizedView>& models) const override;

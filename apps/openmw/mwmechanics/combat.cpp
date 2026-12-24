@@ -11,6 +11,8 @@
 #include <components/settings/values.hpp>
 
 #include <ragdollcore/impactdamage.hpp>
+#include <ragdollcore/strayshot.hpp>
+#include <ragdollcore/swingstats.hpp>
 #include <ragdollcore/tuning.hpp>
 
 #include <components/sceneutil/positionattitudetransform.hpp>
@@ -85,6 +87,84 @@ namespace MWMechanics
             world->getPhysicsSystem().requestRagdollAiRiposte(actor);
     }
 
+    PhysicalCreatureBlockResult evaluatePhysicalCreatureBlock(
+        const MWWorld::Ptr& attacker, const MWWorld::Ptr& defender, float attackStrength, float rawDamage)
+    {
+        PhysicalCreatureBlockResult result;
+        if (attacker.isEmpty() || defender.isEmpty())
+            return result;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        if (world == nullptr)
+            return result;
+        const auto outcome = world->getPhysicsSystem().evaluatePhysicalCreatureBlock(
+            attacker, defender, attackStrength, rawDamage);
+        result.mHandled = outcome.mHandled;
+        result.mBlocked = outcome.mBlocked;
+        result.mParried = outcome.mParried;
+        result.mDamageMultiplier = outcome.mDamageMultiplier;
+        return result;
+    }
+
+    void queueRagdollSpellBlow(const MWWorld::Ptr& target, const MWWorld::Ptr& caster, const ESM::RefId& effectId,
+        float magnitude)
+    {
+        if (target.isEmpty() || !target.getClass().isActor())
+            return;
+        // The families (MAGIC-DESIGN.md section 3, rule 5).
+        RagdollCore::SpellFamily family = RagdollCore::SpellFamily::None;
+        if (effectId == ESM::MagicEffect::FireDamage)
+            family = RagdollCore::SpellFamily::Fire;
+        else if (effectId == ESM::MagicEffect::FrostDamage)
+            family = RagdollCore::SpellFamily::Frost;
+        else if (effectId == ESM::MagicEffect::ShockDamage)
+            family = RagdollCore::SpellFamily::Shock;
+        else if (effectId == ESM::MagicEffect::DamageHealth || effectId == ESM::MagicEffect::DrainHealth
+            || effectId == ESM::MagicEffect::AbsorbHealth || effectId == ESM::MagicEffect::Poison)
+            family = RagdollCore::SpellFamily::Harm;
+        if (family == RagdollCore::SpellFamily::None)
+            return;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        if (world != nullptr)
+            world->getPhysicsSystem().queueSpellBlow(target, caster, family, magnitude);
+    }
+
+    void noteRagdollSpellBurst(const MWWorld::Ptr& target, const osg::Vec3f& centre, float radius)
+    {
+        if (target.isEmpty() || !target.getClass().isActor())
+            return;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        if (world != nullptr)
+            world->getPhysicsSystem().noteSpellBurst(target, centre, radius);
+    }
+
+    std::optional<std::uint32_t> getRagdollCastSpoils(const MWWorld::Ptr& actor)
+    {
+        if (actor.isEmpty() || !actor.getClass().isActor())
+            return std::nullopt;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        if (world == nullptr)
+            return std::nullopt;
+        return world->getPhysicsSystem().getCastSpoils(actor);
+    }
+
+    void requestRagdollAiStrike(const MWWorld::Ptr& actor, bool opener, std::uint32_t key, float minWind,
+        float awayLine, float targetGap, RagdollCore::ThreatStrikePlan strikePlan)
+    {
+        if (actor.isEmpty() || !actor.getClass().isActor())
+            return;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        if (world != nullptr)
+            world->getPhysicsSystem().requestRagdollAiStrike(actor, opener, key, minWind, awayLine, targetGap, strikePlan);
+    }
+
+    bool isRagdollAiStrikeBlocked(const MWWorld::Ptr& actor)
+    {
+        if (actor.isEmpty() || !actor.getClass().isActor())
+            return false;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        return world != nullptr && world->getPhysicsSystem().isRagdollAiStrikeBlocked(actor);
+    }
+
     void requestRagdollAiFightThrough(const MWWorld::Ptr& actor)
     {
         if (actor.isEmpty() || !actor.getClass().isActor())
@@ -92,6 +172,58 @@ namespace MWMechanics
         auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
         if (world != nullptr)
             world->getPhysicsSystem().requestRagdollAiFightThrough(actor);
+    }
+
+    bool canRagdollGetUpRoll(const MWWorld::Ptr& actor, const osg::Vec3f& direction, bool allowAfterBlow)
+    {
+        if (actor.isEmpty() || !actor.getClass().isActor())
+            return false;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        return world != nullptr && world->getPhysicsSystem().canActorGetUpRoll(actor, direction, allowAfterBlow);
+    }
+
+    bool beginRagdollGetUpRoll(const MWWorld::Ptr& actor, const osg::Vec3f& direction, bool allowAfterBlow)
+    {
+        if (actor.isEmpty() || !actor.getClass().isActor())
+            return false;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        return world != nullptr && world->getPhysicsSystem().beginActorGetUpRoll(actor, direction, allowAfterBlow);
+    }
+
+    bool beginRagdollGetUpStrikeBack(const MWWorld::Ptr& actor)
+    {
+        if (actor.isEmpty() || !actor.getClass().isActor())
+            return false;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        return world != nullptr && world->getPhysicsSystem().beginActorGetUpStrikeBack(actor);
+    }
+
+    void clearRagdollGetUpStrikePending(const MWWorld::Ptr& actor)
+    {
+        if (actor.isEmpty() || !actor.getClass().isActor())
+            return;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        if (world != nullptr)
+            world->getPhysicsSystem().clearActorGetUpStrikePending(actor);
+    }
+
+    void markRagdollGetUpDeclined(const MWWorld::Ptr& actor)
+    {
+        if (actor.isEmpty() || !actor.getClass().isActor())
+            return;
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        if (world != nullptr)
+            world->getPhysicsSystem().markActorGetUpDeclined(actor);
+    }
+
+    std::pair<float, float> drawRagdollGetUpReactRolls(const MWWorld::Ptr& actor)
+    {
+        if (actor.isEmpty() || !actor.getClass().isActor())
+            return { 0.5f, 0.5f };
+        auto* world = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        if (world == nullptr)
+            return { 0.5f, 0.5f };
+        return world->getPhysicsSystem().drawActorGetUpReactRolls(actor);
     }
 
     void requestRagdollAiGuard(const MWWorld::Ptr& actor, float seconds)
@@ -278,6 +410,71 @@ namespace MWMechanics
         }
     }
 
+    bool strayShotsEnabled()
+    {
+        static const auto value_tuned
+            = RagdollCore::tuned<bool>([] { return RagdollCore::tuningBool("OPENMW_RAGDOLL_K2_STRAY_SHOTS", true); });
+        return value_tuned.get();
+    }
+
+    osg::Quat aimedOrStray(const MWWorld::Ptr& attacker, const MWWorld::Ptr& weapon, const osg::Vec3f& from,
+        const osg::Quat& aim)
+    {
+        if (!strayShotsEnabled() || attacker.isEmpty() || !attacker.getClass().isActor() || weapon.isEmpty())
+            return aim;
+        MWBase::World* world = MWBase::Environment::get().getWorld();
+        const osg::Vec3f forward = aim * osg::Vec3f(0.0f, 1.0f, 0.0f);
+        osg::Vec3f level(forward.x(), forward.y(), 0.0f);
+        const float share = level.normalize();
+        if (share < 0.1f) // straight up or down
+            return aim;
+        // Who is aimed at: the one nearest to the line of those near it; an NPC only aims at its enemies.
+        std::vector<MWWorld::Ptr> others;
+        if (attacker == getPlayer())
+            MWBase::Environment::get().getMechanicsManager()->getActorsInRange(from, 7168.0f, others);
+        else
+            attacker.getClass().getCreatureStats(attacker).getAiSequence().getCombatTargets(others);
+        MWWorld::Ptr target;
+        float least = 1.0f, distance = 0.0f, halfWidth = 0.0f;
+        for (const MWWorld::Ptr& other : others)
+        {
+            if (other.isEmpty() || other == attacker || !other.getClass().isActor()
+                || other.getClass().getCreatureStats(other).isDead())
+                continue;
+            const osg::Vec3f half = world->getHalfExtents(other);
+            const osg::Vec3f to = other.getRefData().getPosition().asVec3() + osg::Vec3f(0.0f, 0.0f, half.z()) - from;
+            const float along = to.x() * level.x() + to.y() * level.y();
+            const float across = to.x() * level.y() - to.y() * level.x();
+            const float width = std::max(half.x(), half.y());
+            const float miss = RagdollCore::strayAimMiss(
+                along, across, to.z() - along * forward.z() / share, width, half.z());
+            if (miss < least)
+            {
+                least = miss;
+                target = other;
+                distance = along;
+                halfWidth = width;
+            }
+        }
+        if (target.isEmpty())
+            return aim;
+        auto& prng = world->getPrng();
+        const int skill = static_cast<int>(
+            attacker.getClass().getSkill(attacker, weapon.getClass().getEquipmentSkill(weapon)));
+        const float chance = getHitChance(attacker, target, skill);
+        const int roll = Misc::Rng::roll0to99(prng);
+        const bool stray = roll >= chance && !(getPlayerAlwaysHits() && attacker == getPlayer());
+        Log(Debug::Info) << "RAGDOLL_SHOT attacker=" << attacker.getCellRef().getRefId()
+                         << " target=" << target.getCellRef().getRefId() << " chance=" << chance << " roll=" << roll
+                         << " distance=" << distance << " stray=" << stray;
+        if (!stray)
+            return aim;
+        const RagdollCore::StrayShot off = RagdollCore::strayShot(distance, halfWidth,
+            (roll - std::max(0.0f, chance)) / 100.0f, Misc::Rng::rollProbability(prng), Misc::Rng::rollProbability(prng));
+        // In the aim's own frame: up round its right, then sideways round the vertical.
+        return osg::Quat(off.mPitch, osg::Vec3f(1.0f, 0.0f, 0.0f)) * aim * osg::Quat(off.mYaw, osg::Vec3f(0.0f, 0.0f, -1.0f));
+    }
+
     void projectileHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, MWWorld::Ptr weapon,
         const MWWorld::Ptr& projectile, const osg::Vec3f& hitPosition, float attackStrength, float attackWindUp)
     {
@@ -298,7 +495,9 @@ namespace MWMechanics
 
             int skillValue = static_cast<int>(attacker.getClass().getSkill(attacker, weaponSkill));
 
-            if (Misc::Rng::roll0to99(world->getPrng()) >= getHitChance(attacker, victim, skillValue))
+            // K2_STRAY_SHOTS: the roll was made as the shot left (World::launchProjectile); what touches, hurts.
+            if (!strayShotsEnabled()
+                && Misc::Rng::roll0to99(world->getPrng()) >= getHitChance(attacker, victim, skillValue))
             {
                 MWBase::Environment::get().getLuaManager()->onHit(attacker, victim, weapon, projectile, 0,
                     attackStrength, attackWindUp, damage, false, hitPosition, false,
@@ -318,6 +517,12 @@ namespace MWMechanics
                 damage += attack[0] + ((attack[1] - attack[0]) * attackStrength);
             }
             adjustWeaponDamage(damage, weapon, attacker);
+            if (auto* mwWorld = dynamic_cast<MWWorld::World*>(world);
+                mwWorld && mwWorld->getPhysicsSystem().tryRagdollShieldBlockProjectile(victim, attacker, hitPosition, damage))
+            {
+                reduceWeaponCondition(damage, validVictim, weapon, attacker);
+                return;
+            }
         }
 
         reduceWeaponCondition(damage, validVictim, weapon, attacker);
@@ -366,6 +571,8 @@ namespace MWMechanics
 
             MWBase::Environment::get().getLuaManager()->onHit(attacker, victim, weapon, projectile, 0, attackStrength,
                 attackWindUp, damage, true, hitPosition, true, MWMechanics::DamageSourceType::Ranged);
+            if (auto* mwWorld = dynamic_cast<MWWorld::World*>(world))
+                mwWorld->getPhysicsSystem().applyRagdollProjectileBlow(victim, attacker, hitPosition, damage);
         }
     }
 
@@ -727,16 +934,27 @@ namespace MWMechanics
             return fCombatDistance;
         };
         const float reach = authoredReach();
-        // A powered ragdoll's blow is a physical one: it only counts when the
-        // hand or weapon actually arrives, so the authored range is clamped to
-        // the body's physical span.
+        // A powered ragdoll's armed blow is a physical one; unarmed H2H uses a
+        // slightly tighter honest reach (96 u vs vanilla's 128 u air-punching)
+        // paired with a charged step-in lunge.
         if (world->isPoweredRagdoll(actor))
-            return std::min(reach, cRagdollMeleePhysicalReach);
+            return std::min(reach, weapon.isEmpty() ? 96.0f : cRagdollMeleePhysicalReach);
         return reach;
     }
 
     bool isInMeleeReach(const MWWorld::Ptr& actor, const MWWorld::Ptr& target, const float reach)
     {
+        if (auto* world
+            = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld())))
+        {
+            if (const auto downed = world->getPhysicsSystem().getPassiveRagdollDownedPosition(target))
+            {
+                const osg::Vec3f actorPos = actor.getRefData().getPosition().asVec3();
+                const float horiz = osg::Vec2f(downed->x() - actorPos.x(), downed->y() - actorPos.y()).length();
+                const float dz = std::abs(actorPos.z() - downed->z());
+                return dz < reach + 24.0f && horiz < reach + 24.0f;
+            }
+        }
         const float heightDiff = actor.getRefData().getPosition().pos[2] - target.getRefData().getPosition().pos[2];
         return std::abs(heightDiff) < reach && getDistanceToBounds(actor, target) < reach;
     }
@@ -810,11 +1028,11 @@ namespace MWMechanics
         {
             const MWMechanics::CreatureStats& stats = attacker.getClass().getCreatureStats(attacker);
             const MWMechanics::MagicEffects& effects = stats.getMagicEffects();
-            float term = skillValue + stats.getAttribute(ESM::Attribute::Agility).getModified() / 5.0f
-                + stats.getAttribute(ESM::Attribute::Luck).getModified() / 10.0f;
-            term *= stats.getFatigueTerm();
-            return term + effects.getOrDefault(ESM::MagicEffect::FortifyAttack).getMagnitude()
-                - effects.getOrDefault(ESM::MagicEffect::Blind).getMagnitude();
+            return RagdollCore::attackTerm(static_cast<float>(skillValue),
+                stats.getAttribute(ESM::Attribute::Agility).getModified(),
+                stats.getAttribute(ESM::Attribute::Luck).getModified(), stats.getFatigueTerm(),
+                effects.getOrDefault(ESM::MagicEffect::FortifyAttack).getMagnitude(),
+                effects.getOrDefault(ESM::MagicEffect::Blind).getMagnitude());
         }
 
         // What the victim's Sanctuary, Chameleon and Invisibility would have
@@ -944,7 +1162,11 @@ namespace MWMechanics
             const float strength = attacker.isEmpty() || !attacker.getClass().isActor()
                 ? 50.0f
                 : attacker.getClass().getCreatureStats(attacker).getAttribute(ESM::Attribute::Strength).getModified();
-            return share[1] * std::clamp(strength / 50.0f, 0.6f, 1.5f);
+            const auto& wType = weapon.get<ESM::Weapon>()->mBase->mData.mType;
+            const float typeScale = (wType == ESM::WeaponType::BluntTwoClose) ? 0.85f
+                : (wType == ESM::WeaponType::BluntTwoWide)                    ? 0.95f
+                                                                              : 1.0f;
+            return share[1] * typeScale * RagdollCore::strengthFactor(strength);
         }
         return share[0];
     }
@@ -1005,7 +1227,7 @@ namespace MWMechanics
         const MWWorld::Ptr& victim, MWWorld::Ptr weapon, const osg::Vec3f& hitPosition, float approachSpeed,
         float damageScale, RagdollCore::PhysicalDefenseOutcome defenseOutcome, float regionScale,
         std::uint64_t physicalHitId, int physicalAttackType, PhysicalBlowShare share,
-        std::optional<float> nativeAttackStrength)
+        std::optional<float> nativeAttackStrength, bool suppressBlood)
     {
         if (attacker.isEmpty() || victim.isEmpty() || attacker == victim || weapon.isEmpty()
             || !attacker.getClass().isActor() || !victim.getClass().isActor()
@@ -1029,26 +1251,55 @@ namespace MWMechanics
         // contact prices: a stab uses thrust, a downward blow chop, a sweep
         // slash. Fall back to the strongest band when nothing committed.
         const unsigned char* band = *selected;
+        int resolvedAttackType = (selected == bands.begin()) ? ESM::Weapon::AT_Chop
+            : (selected == bands.begin() + 1)               ? ESM::Weapon::AT_Slash
+                                                            : ESM::Weapon::AT_Thrust;
         const std::string_view attackType = attacker.getClass().getCreatureStats(attacker).getAttackType();
         if (attackType == "chop")
+        {
             band = data.mChop.data();
+            resolvedAttackType = ESM::Weapon::AT_Chop;
+        }
         else if (attackType == "slash")
+        {
             band = data.mSlash.data();
+            resolvedAttackType = ESM::Weapon::AT_Slash;
+        }
         else if (attackType == "thrust")
+        {
             band = data.mThrust.data();
+            resolvedAttackType = ESM::Weapon::AT_Thrust;
+        }
         if (physicalAttackType == ESM::Weapon::AT_Thrust)
+        {
             band = data.mThrust.data();
+            resolvedAttackType = ESM::Weapon::AT_Thrust;
+        }
         else if (physicalAttackType == ESM::Weapon::AT_Slash)
+        {
             band = data.mSlash.data();
+            resolvedAttackType = ESM::Weapon::AT_Slash;
+        }
         else if (physicalAttackType == ESM::Weapon::AT_Chop)
+        {
             band = data.mChop.data();
+            resolvedAttackType = ESM::Weapon::AT_Chop;
+        }
 
         // DMG-04: the swing's speed at the struck point reads Morrowind's
         // band - a full swing is a vanilla full-strength attack, a faster one
-        // earns a small bonus. A cut is paid in installments of the band's
-        // maximum per full draw, its speed already in the installment.
+        // earns a small bonus (except heavy warhammers, which only gain a
+        // bonus on extreme high-speed impacts). A cut is paid in installments
+        // of the band's maximum per full draw, its speed already in the installment.
+        const RagdollCore::SwingWeaponKind swingKind = (data.mType == ESM::WeaponType::BluntTwoClose)
+            ? RagdollCore::SwingWeaponKind::HeavyBluntTwoHand
+            : (data.mType == ESM::WeaponType::BluntTwoWide)
+                ? RagdollCore::SwingWeaponKind::StaffTwoHand
+                : (resolvedAttackType == ESM::Weapon::AT_Thrust)
+                    ? RagdollCore::SwingWeaponKind::Thrust
+                    : RagdollCore::SwingWeaponKind::Standard;
         const RagdollCore::SwingQualityProfile swing
-            = RagdollCore::swingQualityProfile(data.mWeight, fullSwingReferenceSpeed());
+            = RagdollCore::weaponSwingQualityProfile(data.mWeight, swingKind, fullSwingReferenceSpeed());
         const float quality = share.mCut ? 1.0f : curvedQuality(RagdollCore::swingQuality(approachSpeed, swing));
         if (!share.mCut && approachSpeed < swing.mMinimumSpeed)
             return std::nullopt;
@@ -1193,11 +1444,8 @@ namespace MWMechanics
             // K2_BLOCK_NO_KNOCKOUT (registry): a parry can exhaust its blocker
             // but never knocks it out (user 11-07: "I've fallen from getting
             // parried from a dagger"); vanilla's shield block let it go below 0.
-            static const auto blockFloor_tuned = RagdollCore::tuned<bool>([] {
-                const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_K2_BLOCK_NO_KNOCKOUT");
-                return text && std::atoi(text) != 0;
-            });
-            fatigue.setCurrent(fatigue.getCurrent() - loss, !blockFloor_tuned.get());
+            // K2_BLOCK_NO_KNOCKOUT, settled: the cost stops at 0.
+            fatigue.setCurrent(fatigue.getCurrent() - loss, false);
             victimStats.setFatigue(fatigue);
         }
         if ((result.mBlocked && !(blockedShare > 0.0f)) || (victim == getPlayer() && world->getGodModeState()))
@@ -1219,18 +1467,18 @@ namespace MWMechanics
         MWBase::Environment::get().getLuaManager()->onHit(attacker, victim, weapon, MWWorld::Ptr(),
             physicalAttackType >= 0 ? physicalAttackType : ESM::Weapon::AT_Slash, quality,
             nativeAttackStrength ? std::clamp(*nativeAttackStrength, 0.0f, 1.0f) : 0.0f, result.mFinalDamage, true,
-            hitPosition, true, MWMechanics::DamageSourceType::Melee, physicalHitId);
+            hitPosition, true, MWMechanics::DamageSourceType::Melee, physicalHitId, suppressBlood);
         return result;
     }
 
     std::optional<PhysicalWeaponDamageResult> applyPhysicalHandStrike(const MWWorld::Ptr& attacker,
         const MWWorld::Ptr& victim, const osg::Vec3f& hitPosition, float approachSpeed, float damageScale,
         RagdollCore::PhysicalDefenseOutcome defenseOutcome, float regionScale, std::uint64_t physicalHitId,
-        PhysicalBlowShare share, float strengthFloor)
+        PhysicalBlowShare share, float strengthFloor, float strengthCap, bool suppressBlood)
     {
         if (attacker.isEmpty() || victim.isEmpty() || attacker == victim || !attacker.getClass().isActor()
             || !victim.getClass().isActor() || !hitPosition.valid() || !std::isfinite(approachSpeed)
-            || !std::isfinite(damageScale) || damageScale < 0.0f || damageScale > 1.0f
+            || !std::isfinite(damageScale) || damageScale < 0.0f || damageScale > 4.0f
             || !std::isfinite(share.mShare) || share.mShare <= 0.0f
             || defenseOutcome == RagdollCore::PhysicalDefenseOutcome::None)
             return std::nullopt;
@@ -1239,34 +1487,36 @@ namespace MWMechanics
             return std::nullopt;
 
         // DMG-04: the fist's speed at contact is Morrowind's attack strength.
+        // Floor committed punches arriving near peak extension so decelerating
+        // knuckles at full reach never get discarded below mMinimumSpeed, and cap
+        // quick tap jabs below full-charge strength so rapid jabs don't hit like
+        // fully wound haymakers.
         const RagdollCore::SwingQualityProfile swing
             = RagdollCore::swingQualityProfile(0.0f, fullSwingReferenceSpeed());
-        if (approachSpeed < swing.mMinimumSpeed)
+        const float clampedCap = std::isfinite(strengthCap) ? std::clamp(strengthCap, 0.05f, 1.0f) : 1.0f;
+        const float clampedFloor = std::isfinite(strengthFloor) ? std::clamp(strengthFloor, 0.0f, clampedCap) : 0.0f;
+        const float effectiveSpeed = approachSpeed >= 45.0f
+            ? std::max(approachSpeed, swing.mMinimumSpeed + 55.0f + 140.0f * clampedFloor)
+            : approachSpeed;
+        if (effectiveSpeed < swing.mMinimumSpeed)
             return std::nullopt;
         // K2_FIST_CHARGE: a charged punch's charge is the strength too (the
         // held button is Morrowind's own attack strength).
-        const float quality = std::max(curvedQuality(RagdollCore::swingQuality(approachSpeed, swing)),
-            std::isfinite(strengthFloor) ? std::clamp(strengthFloor, 0.0f, 1.0f) : 0.0f);
-        const float bonus = RagdollCore::fullSwingBonus(approachSpeed, swing);
+        const float rawQuality
+            = std::max(curvedQuality(RagdollCore::swingQuality(effectiveSpeed, swing)), clampedFloor);
+        const float quality = std::min(rawQuality, clampedCap);
+        const float bonus = clampedCap >= 0.99f ? RagdollCore::fullSwingBonus(effectiveSpeed, swing) : 1.0f;
         float damage = 0.0f;
         bool healthdmg = false;
         getHandToHandDamage(attacker, victim, damage, healthdmg, quality);
         damage *= bonus * std::min(share.mShare, 1.0f);
         if (!(damage > 0.0f))
             return std::nullopt;
-        // No knockdown/paralysis hand-to-hand health multiplier on a physical
-        // blow either: the reaction bands decide how a downed victim is
-        // finished, not a flat damage multiplier.
+        // Ground-and-pound on a knocked-down or paralyzed victim converts into
+        // steady finishing blows (~2.0x base instead of vanilla's 1/fHandToHandHealthPer = 10x
+        // instant nuke, so finishing a KO'd opponent takes deliberate work).
         if (healthdmg)
-        {
-            const float healthPer = MWBase::Environment::get()
-                                        .getESMStore()
-                                        ->get<ESM::GameSetting>()
-                                        .find("fHandToHandHealthPer")
-                                        ->mValue.getFloat();
-            if (std::isfinite(healthPer) && healthPer > 0.0f)
-                damage /= healthPer;
-        }
+            damage *= 2.0f;
         damage *= sPhysicalHandDamageScale;
         damage *= std::max(0.0f, regionScale);
         const float preBluntDamage = damage;
@@ -1331,7 +1581,7 @@ namespace MWMechanics
         }
         MWBase::Environment::get().getLuaManager()->onHit(attacker, victim, MWWorld::Ptr(), MWWorld::Ptr(),
             ESM::Weapon::AT_Slash, quality, 0.0f, result.mFinalDamage, healthdmg, hitPosition, true,
-            MWMechanics::DamageSourceType::Melee, physicalHitId);
+            MWMechanics::DamageSourceType::Melee, physicalHitId, suppressBlood);
         return result;
     }
 
@@ -1339,8 +1589,99 @@ namespace MWMechanics
     {
         if (attacker.isEmpty() || target.isEmpty() || attacker == target)
             return false;
-        const auto allies = MWBase::Environment::get().getMechanicsManager()->getActorsSidingWith(attacker);
-        return std::find(allies.begin(), allies.end(), target) != allies.end();
+
+        const MWWorld::Ptr player = getPlayer();
+        const auto mechanics = MWBase::Environment::get().getMechanicsManager();
+
+        // Keep player strikes untouched except existing ally protection.
+        if (attacker == player)
+        {
+            const auto allies = mechanics->getActorsSidingWith(attacker);
+            return std::find(allies.begin(), allies.end(), target) != allies.end();
+        }
+
+        if (!attacker.getClass().isActor() || !target.getClass().isActor())
+            return false;
+
+        const auto& attackerSeq = attacker.getClass().getCreatureStats(attacker).getAiSequence();
+        std::vector<MWWorld::Ptr> attackerTargets;
+        attackerSeq.getCombatTargets(attackerTargets);
+
+        // 1. Target is explicitly this attacker's combat target.
+        if (std::find(attackerTargets.begin(), attackerTargets.end(), target) != attackerTargets.end())
+            return false;
+
+        // 2. Target is actively fighting this attacker.
+        std::vector<MWWorld::Ptr> targetTargets;
+        if (target != player)
+        {
+            target.getClass().getCreatureStats(target).getAiSequence().getCombatTargets(targetTargets);
+            if (std::find(targetTargets.begin(), targetTargets.end(), attacker) != targetTargets.end())
+                return false;
+        }
+
+        // AI-disabled test puppets (e.g. SHOVE-01, KICK-01) have no AI combat
+        // packages; preserve explicit ally filtering only.
+        if (const auto* controls = MWBase::Environment::get().getLuaManager()->getActorControls(attacker);
+            controls && controls->mDisableAI && attackerTargets.empty() && targetTargets.empty())
+        {
+            const auto allies = mechanics->getActorsSidingWith(attacker);
+            return std::find(allies.begin(), allies.end(), target) != allies.end();
+        }
+
+        // Explicit allies of the attacker (not fighting each other) are protected.
+        std::set<MWWorld::Ptr> attackerSide;
+        mechanics->getActorsSidingWith(attacker, attackerSide);
+        if (attackerSide.contains(target))
+            return true;
+
+        // 3a. Target is fighting on the opposing side (siding with one of the
+        // attacker's combat targets, e.g. a fighting companion/summon, or the
+        // player whose follower is under attack).
+        if (target == player || !targetTargets.empty())
+        {
+            for (const MWWorld::Ptr& foe : attackerTargets)
+            {
+                if (foe.isEmpty() || !foe.getClass().isActor())
+                    continue;
+                std::set<MWWorld::Ptr> foeSide;
+                mechanics->getActorsSidingWith(foe, foeSide);
+                if (foeSide.contains(target))
+                    return false;
+            }
+        }
+
+        // 3b. Target is actively fighting one of the attacker's allies or
+        // co-combatants.
+        for (const MWWorld::Ptr& targetFoe : targetTargets)
+        {
+            if (targetFoe.isEmpty() || !targetFoe.getClass().isActor())
+                continue;
+            if (attackerSide.contains(targetFoe))
+                return false;
+            if (targetFoe != player && !attackerTargets.empty())
+            {
+                std::vector<MWWorld::Ptr> foeTargets;
+                if (targetFoe.getClass().getCreatureStats(targetFoe).getAiSequence().getCombatTargets(foeTargets))
+                {
+                    const bool mutual = std::find(foeTargets.begin(), foeTargets.end(), attacker) != foeTargets.end()
+                        || std::find(attackerTargets.begin(), attackerTargets.end(), targetFoe) != attackerTargets.end();
+                    if (!mutual)
+                    {
+                        for (const MWWorld::Ptr& commonFoe : attackerTargets)
+                        {
+                            if (!commonFoe.isEmpty()
+                                && std::find(foeTargets.begin(), foeTargets.end(), commonFoe) != foeTargets.end())
+                                return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bystander or co-combatant: neither the attacker's target, nor fighting
+        // the attacker, nor fighting on the other side.
+        return true;
     }
 
     void setPlayerAlwaysHits(bool alwaysHits)
@@ -1364,6 +1705,119 @@ namespace MWMechanics
         return sMeleeRagdollImpulseScale;
     }
 
+    bool hasPassiveRagdollTarget(const MWWorld::Ptr& target)
+    {
+        if (target.isEmpty())
+            return false;
+        auto* world
+            = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        return world != nullptr && world->getPhysicsSystem().hasPassiveRagdoll(target);
+    }
+
+    bool applyHandToHandBrawlerMod(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, float& damage,
+        bool healthdmg, float attackStrength)
+    {
+        auto* world
+            = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+        if (world == nullptr || attacker.isEmpty() || victim.isEmpty())
+            return false;
+        MWPhysics::PhysicsSystem& physics = world->getPhysicsSystem();
+
+        // 1. Victim's unified bare-hand guard / timed palm deflect.
+        MWPhysics::PhysicsSystem::BareHandDefenseQuery q;
+        q.mIncomingUnarmed = true;
+        q.mIncomingHeavy = attackStrength >= 0.65f;
+        q.mIncomingSpeed = 240.0f + 160.0f * std::clamp(attackStrength, 0.0f, 1.0f);
+        const auto guard = physics.evaluateBareHandDefense(victim, attacker, q);
+        if (guard.mHandled)
+        {
+            damage *= guard.mDamageScale;
+            if (guard.mBlockedCleanly)
+                return true;
+        }
+
+        // 2. Jaw/headshot detection via aim ray for unpowered attackers.
+        bool headShot = false;
+        if (physics.hasPassiveRagdoll(victim))
+        {
+            const ESM::Position& posdata = attacker.getRefData().getPosition();
+            osg::Vec3f aim = osg::Quat(posdata.rot[2], osg::Vec3(0, 0, -1))
+                * (osg::Quat(posdata.rot[0], osg::Vec3(-1, 0, 0)) * osg::Vec3f(0, 1, 0));
+            if (aim.valid() && aim.length2() > 1e-6f)
+            {
+                aim.normalize();
+                const osg::Vec3f attackerPos(posdata.asVec3());
+                const float eyeLevel = world->getHalfExtents(attacker, true).z() * 2.f * 0.85f;
+                const osg::Vec3f eye{ attackerPos.x(), attackerPos.y(), attackerPos.z() + eyeLevel };
+                if (const auto hit = physics.pickPassiveRagdollAimRegion(victim, eye, aim, 38.0f))
+                {
+                    headShot = hit->second == RagdollCore::AnatomicalRegion::Head
+                        || hit->second == RagdollCore::AnatomicalRegion::Neck;
+                }
+            }
+        }
+
+        // 3. Counter-punch (after timed RMB deflect OR catching an enemy mid-attack)
+        //    and charged heavy punch pacing bonuses.
+        const bool deflectCounter = physics.consumeH2hCounterBonus(attacker);
+        const bool midSwingCounter = victim.getClass().isActor()
+            && victim.getClass().getCreatureStats(victim).getAttackingOrSpell();
+        const bool isCounter = deflectCounter || midSwingCounter;
+        const bool isHeavy = attackStrength >= 0.65f;
+
+        if (headShot)
+            damage *= healthdmg ? 1.35f : 1.45f;
+        if (isCounter)
+            damage *= 1.50f;
+        if (!healthdmg && isHeavy)
+            damage *= 1.25f;
+
+        // 4. Meaningful KO window: when a punch drops a standing opponent into
+        //    knockout (fatigue <= 0), push fatigue slightly further negative so
+        //    they stay down for a real 6-8 s ground-and-pound window.
+        if (!healthdmg && victim.getClass().isActor())
+        {
+            auto& victimFatigue = victim.getClass().getCreatureStats(victim).getFatigue();
+            const float current = victimFatigue.getCurrent();
+            if (current > 0.0f && current - damage <= 0.0f)
+            {
+                const float extra = (headShot || isCounter || isHeavy) ? 20.0f : 12.0f;
+                damage = std::max(damage, current + extra);
+            }
+        }
+
+        // 5. Material-aware & heavy/headshot punch audio layering.
+        auto snd = MWBase::Environment::get().getSoundManager();
+        if (headShot || isCounter || isHeavy)
+        {
+            static const ESM::RefId heavyFist = ESM::RefId::stringRefId("Hand To Hand Hit 2");
+            const float vol = std::clamp(0.75f + 0.25f * attackStrength, 0.75f, 1.0f);
+            const float pitch = headShot ? 0.90f : isCounter ? 1.08f : 0.95f;
+            snd->playSound3D(victim, heavyFist, vol, pitch);
+        }
+        if (victim.getClass().hasInventoryStore(victim))
+        {
+            const auto& inv = victim.getClass().getInventoryStore(victim);
+            const auto slot = inv.getSlot(headShot ? MWWorld::InventoryStore::Slot_Helmet
+                                                   : MWWorld::InventoryStore::Slot_Cuirass);
+            if (slot != inv.end() && slot->getType() == ESM::Armor::sRecordId)
+            {
+                const ESM::RefId armorSkill = slot->getClass().getEquipmentSkill(*slot);
+                if (armorSkill == ESM::Skill::HeavyArmor)
+                {
+                    static const ESM::RefId heavyClank = ESM::RefId::stringRefId("Heavy Armor Hit");
+                    snd->playSound3D(victim, heavyClank, 0.42f, 0.85f);
+                }
+                else if (armorSkill == ESM::Skill::MediumArmor)
+                {
+                    static const ESM::RefId medClank = ESM::RefId::stringRefId("Medium Armor Hit");
+                    snd->playSound3D(victim, medClank, 0.40f, 0.90f);
+                }
+            }
+        }
+        return false;
+    }
+
     bool applyMeleeRagdollImpulse(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim,
         const MWWorld::Ptr& weapon, const osg::Vec3f& hitPosition, float attackStrength, bool blocked)
     {
@@ -1373,44 +1827,53 @@ namespace MWMechanics
         MWPhysics::PhysicsSystem& physics = world->getPhysicsSystem();
         if (!physics.hasPassiveRagdoll(victim))
             return false;
-        // Impulse units are calibrated against the measured reaction bands
-        // on a walking target (hit-reactions-2026-09-07.txt): up to about
-        // 1250 is absorbed, 1250-1750 staggers, beyond that falls are common.
-        // Hand-to-hand spans 600-1500, so a jab is absorbed and a full-
-        // strength punch reaches the stagger band.
-        // A weapon adds its mass to the blow, so a dagger lands near
-        // hand-to-hand and a warhammer reaches the fall band at full
-        // strength: light weapon about 700-1750, heavy about 1200-3000.
-        // Weapon damage reads the same quantity through
-        // meleeImpactMomentumFraction, so the push and the damage cannot
-        // drift apart.
         const float strength = std::clamp(attackStrength, 0.0f, 1.0f);
         float magnitude = meleeImpulseMagnitude(weaponMassFactor(weapon), strength);
+        const bool isHandToHand = weapon.isEmpty();
+        if (isHandToHand)
+        {
+            // Give charged bare-handed punches real stopping power: light jabs
+            // rock the head/shoulders (~850), heavy hooks/uppercuts stagger
+            // even heavy armored foes (~2200-2600).
+            const float strAttr = attacker.getClass().isActor()
+                ? attacker.getClass().getCreatureStats(attacker).getAttribute(ESM::Attribute::Strength).getModified()
+                : 50.0f;
+            const float h2hSkill = attacker.getClass().isActor()
+                ? attacker.getClass().getSkill(attacker, ESM::Skill::HandToHand)
+                : 40.0f;
+            const float powerScale = std::clamp(0.75f + strAttr / 220.0f + h2hSkill / 320.0f, 0.85f, 1.55f);
+            magnitude = (850.0f + 1650.0f * strength) * powerScale;
+        }
         if (blocked)
-            magnitude *= 0.5f;
+            magnitude *= 0.45f;
         magnitude *= sMeleeRagdollImpulseScale;
         const osg::Vec3f victimPos(victim.getRefData().getPosition().asVec3());
         const osg::Vec3f attackerPos(attacker.getRefData().getPosition().asVec3());
         const ESM::Position& posdata = attacker.getRefData().getPosition();
-        // Where the attacker is looking: yaw for everyone, pitch as well for
-        // the player, who is the only one that can look up or down.
         osg::Vec3f aim = osg::Quat(posdata.rot[2], osg::Vec3(0, 0, -1))
             * (osg::Quat(posdata.rot[0], osg::Vec3(-1, 0, 0)) * osg::Vec3f(0, 1, 0));
         const bool aimed = aim.valid() && aim.length2() > 1e-6f;
         if (aimed)
             aim.normalize();
-        // The vanilla hit point is a random spot on a plane in front of the
-        // target, chosen for the blood effect. Physically it means a punch
-        // lands somewhere the attacker did not aim at. Prefer the point on
-        // the aim ray beside the ragdoll body it passes closest to, so a
-        // high punch turns the head and a low one folds the body. The eye
-        // level matches the one getHitContact uses for its angle checks.
         std::optional<osg::Vec3f> aimPoint;
+        RagdollCore::AnatomicalRegion aimedRegion = RagdollCore::AnatomicalRegion::Unknown;
         if (aimed)
         {
             const float eyeLevel = world->getHalfExtents(attacker, true).z() * 2.f * 0.85f;
             const osg::Vec3f eye{ attackerPos.x(), attackerPos.y(), attackerPos.z() + eyeLevel };
-            aimPoint = physics.pickPassiveRagdollAimPoint(victim, eye, aim, 40.0f);
+            if (const auto hit = physics.pickPassiveRagdollAimRegion(victim, eye, aim, 40.0f))
+            {
+                aimPoint = hit->first;
+                aimedRegion = hit->second;
+            }
+        }
+        if (isHandToHand)
+        {
+            if (aimedRegion == RagdollCore::AnatomicalRegion::Head
+                || aimedRegion == RagdollCore::AnatomicalRegion::Neck)
+                magnitude *= 1.50f;
+            if (victim.getClass().isActor() && victim.getClass().getCreatureStats(victim).getAttackingOrSpell())
+                magnitude *= 1.30f;
         }
         osg::Vec3f direction = aimPoint ? aim : victimPos - attackerPos;
         direction.z() = 0.0f;
@@ -1420,8 +1883,7 @@ namespace MWMechanics
             direction.z() = 0.0f;
         }
         direction.normalize();
-        // A little lift reads as a punch rather than a shove.
-        direction.z() = 0.2f;
+        direction.z() = (aimedRegion == RagdollCore::AnatomicalRegion::Head) ? 0.30f : 0.20f;
         direction.normalize();
         osg::Vec3f point = aimPoint.value_or(hitPosition);
         if (!point.valid() || point.length2() < 1e-6f)
@@ -1483,30 +1945,44 @@ namespace MWMechanics
             if (dist >= minDist || !isInMeleeReach(actor, target, reach))
                 continue;
 
-            const osg::Vec3f targetPos(target.getRefData().getPosition().asVec3());
+            auto* worldImp = dynamic_cast<MWWorld::World*>(world);
+            const std::optional<osg::Vec3f> downedPos
+                = worldImp ? worldImp->getPhysicsSystem().getPassiveRagdollDownedPosition(target) : std::nullopt;
+            const osg::Vec3f targetPos = downedPos.value_or(osg::Vec3f(target.getRefData().getPosition().asVec3()));
 
             // Horizontal angle checks.
             osg::Vec2f actorToTargetXY{ targetPos.x() - actorPos.x(), targetPos.y() - actorPos.y() };
-            actorToTargetXY.normalize();
+            if (actorToTargetXY.length2() > 1e-4f)
+            {
+                actorToTargetXY.normalize();
 
-            // Use dot product to check if the target is behind first...
-            if (actorToTargetXY.x() * actorDirXY.x() + actorToTargetXY.y() * actorDirXY.y() <= 0.f)
-                continue;
+                // Use dot product to check if the target is behind first...
+                if (actorToTargetXY.x() * actorDirXY.x() + actorToTargetXY.y() * actorDirXY.y() <= 0.f)
+                    continue;
 
-            // And then perp dot product to calculate the hit angle sine.
-            // This gives us a horizontal hit range of [-asin(fCombatAngleXY / 90); asin(fCombatAngleXY / 90)]
-            if (std::abs(actorToTargetXY.x() * actorDirXY.y() - actorToTargetXY.y() * actorDirXY.x()) > fCombatAngleXY)
-                continue;
+                // And then perp dot product to calculate the hit angle sine.
+                // This gives us a horizontal hit range of [-asin(fCombatAngleXY / 90); asin(fCombatAngleXY / 90)]
+                if (std::abs(actorToTargetXY.x() * actorDirXY.y() - actorToTargetXY.y() * actorDirXY.x())
+                    > fCombatAngleXY)
+                    continue;
+            }
 
             // Vertical angle checks. Nice cliff racer hack, Todd.
             if (!canMoveByZ)
             {
-                // The idea is that the body should always be possible to hit.
-                // fCombatAngleZ is the tolerance for hitting the target's feet or head.
+                // When the target is knocked out / fallen on the floor, aim
+                // against the actual fallen ragdoll body instead of an empty
+                // standing capsule so ground-and-pound punches connect reliably.
                 osg::Vec3f actorToTargetFeet = targetPos - actorEyePos;
                 osg::Vec3f actorToTargetHead = actorToTargetFeet;
+                if (downedPos)
+                {
+                    actorToTargetFeet.z() -= 10.f;
+                    actorToTargetHead.z() += 30.f;
+                }
+                else
+                    actorToTargetHead.z() += world->getHalfExtents(target, true).z() * 2.f;
                 actorToTargetFeet.normalize();
-                actorToTargetHead.z() += world->getHalfExtents(target, true).z() * 2.f;
                 actorToTargetHead.normalize();
 
                 if (actorVerticalAngle - actorToTargetHead.z() > fCombatAngleZ

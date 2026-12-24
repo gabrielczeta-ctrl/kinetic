@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
+#include <string>
 
 namespace
 {
@@ -1053,4 +1055,345 @@ TEST(RagdollCoreDuelTacticsTest, aStaggeredFighterSwingsBackOncePerStagger)
     DuelTacticsState old;
     for (int i = 0; i < 30; ++i)
         EXPECT_FALSE(stepDuelTactics(old, self, calmOpponent(56.0f), sStep).mFightThrough);
+}
+
+namespace
+{
+    using namespace RagdollCore;
+
+    // R3 order 3: the opener of an exchange is learnable, the follow-ups draw.
+    const AttackWeights sBroadsword{ 6, 4, 2 }; // slash, chop, thrust means
+    const AttackWeights sDagger{ 4, 0, 5 };
+
+    std::string_view followUp(std::uint32_t& seed)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        return weightedAttack(sBroadsword, static_cast<float>(seed >> 8) * (1.0f / 16777216.0f));
+    }
+
+    TEST(StrikeOpener, SameFighterOpensTheSameWayAcrossEngagementsAndSeeds)
+    {
+        const StrikeOpenerSettings settings;
+        const std::uint32_t key = fighterKey("imperial guard", "imperial broadsword");
+        const std::string_view first = openerAttack(sBroadsword, key);
+        std::set<std::string> followUps;
+        for (std::uint32_t engagement = 1; engagement <= 40; ++engagement)
+        {
+            std::uint32_t seed = engagement * 2654435761u; // the duel seed changes per engagement
+            StrikeExchangeState state; // a new AiCombat package
+            for (int exchange = 0; exchange < 3; ++exchange)
+            {
+                ASSERT_EQ(beginStrike(state, false, settings), StrikeRole::Opener);
+                EXPECT_EQ(openerAttack(sBroadsword, key), first);
+                for (int press = 0; press < 2; ++press)
+                {
+                    advanceStrikeExchange(state, 1.1f);
+                    ASSERT_EQ(beginStrike(state, false, settings), StrikeRole::FollowUp);
+                    followUps.insert(std::string(followUp(seed)));
+                }
+                EXPECT_EQ(state.mInExchange, 3);
+                advanceStrikeExchange(state, 2.6f); // step out, measure, step in
+            }
+        }
+        EXPECT_EQ(followUps.size(), 3u) << "follow-ups keep drawing every type the weapon has";
+    }
+
+    TEST(StrikeOpener, FightersDifferButNeverOpenWithWhatTheWeaponCannotDo)
+    {
+        std::set<std::string> openers;
+        for (int i = 0; i < 64; ++i)
+        {
+            const std::string id = "fighter" + std::to_string(i);
+            openers.insert(std::string(openerAttack(sBroadsword, fighterKey(id, "iron longsword"))));
+            EXPECT_NE(openerAttack(sDagger, fighterKey(id, "iron dagger")), "chop");
+        }
+        EXPECT_EQ(openers.size(), 3u);
+        EXPECT_EQ(fighterKey("Imperial Guard", "Imperial Broadsword"), fighterKey("imperial guard", "imperial broadsword"));
+        EXPECT_NE(fighterKey("imperial guard", "iron dagger"), fighterKey("imperial guard", "iron longsword"));
+    }
+
+    TEST(StrikeOpener, AReplyIsAFollowUpAndZeroIsTodaysDraw)
+    {
+        StrikeOpenerSettings settings;
+        EXPECT_FLOAT_EQ(settings.mExchangeGap, 2.0f);
+        EXPECT_FLOAT_EQ(settings.mOpenerWindUp, 0.5f);
+        EXPECT_FLOAT_EQ(settings.mOpenerMinWind, 0.3f);
+        StrikeExchangeState state;
+        EXPECT_EQ(beginStrike(state, true, settings), StrikeRole::FollowUp); // a riposte is not an opener
+        advanceStrikeExchange(state, 5.0f);
+        EXPECT_EQ(beginStrike(state, true, settings), StrikeRole::FollowUp);
+        advanceStrikeExchange(state, 1.99f);
+        EXPECT_EQ(beginStrike(state, false, settings), StrikeRole::FollowUp);
+        advanceStrikeExchange(state, 2.0f);
+        EXPECT_EQ(beginStrike(state, false, settings), StrikeRole::Opener);
+        settings.mExchangeGap = 0.0f;
+        StrikeExchangeState off;
+        EXPECT_EQ(beginStrike(off, false, settings), StrikeRole::Free);
+        advanceStrikeExchange(off, 10.0f);
+        EXPECT_EQ(beginStrike(off, false, settings), StrikeRole::Free);
+        EXPECT_EQ(strikeRoleName(StrikeRole::Opener), "opener");
+        EXPECT_EQ(strikeRoleName(StrikeRole::FollowUp), "follow");
+    }
+
+    TEST(StrikeOpener, WeightedAttackIsTheOldDraw)
+    {
+        // total 12: slash up to 6/12, thrust up to 8/12, then chop
+        EXPECT_EQ(weightedAttack(sBroadsword, 0.0f), "slash");
+        EXPECT_EQ(weightedAttack(sBroadsword, 0.5f), "slash");
+        EXPECT_EQ(weightedAttack(sBroadsword, 0.6f), "thrust");
+        EXPECT_EQ(weightedAttack(sBroadsword, 0.7f), "chop");
+        EXPECT_EQ(weightedAttack(sBroadsword, 1.0f), "chop");
+        EXPECT_EQ(weightedAttack(AttackWeights{}, 0.5f), "thrust");
+        EXPECT_EQ(weightedAttack(sDagger, 1.0f), "thrust");
+    }
+}
+
+namespace
+{
+    using namespace RagdollCore;
+
+    // Lead 03:36: a strike with someone in its arc waits, then takes a line away.
+    TEST(StrikeAllyArc, FindsTheNearestInTheArcOnly)
+    {
+        const AllyArcSettings settings;
+        AllyInArc ally;
+        considerAllyInArc(ally, 200.0f, 0.0f, 80.0f, 100.0f, settings); // beyond 1.3 x range
+        considerAllyInArc(ally, 0.0f, -90.0f, 80.0f, 100.0f, settings); // behind
+        considerAllyInArc(ally, 5.0f, 120.0f, 80.0f, 100.0f, settings); // past the target
+        EXPECT_FALSE(ally.mFound);
+        considerAllyInArc(ally, 70.0f, 40.0f, 80.0f, 100.0f, settings); // right and ahead
+        considerAllyInArc(ally, -40.0f, 30.0f, 80.0f, 100.0f, settings); // nearer, left
+        ASSERT_TRUE(ally.mFound);
+        EXPECT_LT(ally.mAzimuth, 0.0f);
+        EXPECT_NEAR(ally.mDistance, 50.0f, 1e-3f);
+    }
+
+    TEST(StrikeAllyArc, WaitsThenStrikesAwayFromThem)
+    {
+        const AllyArcSettings settings;
+        AllyInArc ally;
+        EXPECT_EQ(allyArcAction(ally, 0.0f, settings), AllyArcAction::Clear);
+        considerAllyInArc(ally, 60.0f, 50.0f, 80.0f, 100.0f, settings);
+        EXPECT_EQ(allyArcAction(ally, 0.0f, settings), AllyArcAction::Wait);
+        EXPECT_EQ(allyArcAction(ally, 0.59f, settings), AllyArcAction::Wait);
+        EXPECT_EQ(allyArcAction(ally, 0.6f, settings), AllyArcAction::LineAway);
+        // Someone on the right: the chop that comes down on the left (pi/4).
+        EXPECT_NEAR(lineAwayFrom(ally.mAzimuth), 0.25f * 3.14159265f, 1e-5f);
+        EXPECT_NEAR(lineAwayFrom(-0.5f), 0.75f * 3.14159265f, 1e-5f);
+        EXPECT_EQ(allyArcActionName(AllyArcAction::LineAway), "line-away");
+        ASSERT_TRUE(allyArcSettings().has_value()); // on by default
+        EXPECT_NEAR(allyArcSettings()->mArc, 100.0f * 3.14159265f / 180.0f, 1e-4f);
+    }
+}
+
+namespace
+{
+    using namespace RagdollCore;
+
+    // Trial attacks2 CROWD-01: three fighters ~120 deg apart round the target;
+    // an ally past the target counts only while its own strike is under way.
+    TEST(StrikeAllyArc, AnAllyStrikingTheSameTargetCountsPastIt)
+    {
+        const AllyArcSettings settings;
+        // Target 80 ahead; ally 80 from the target, 120 deg round: 120 ahead, 69 right.
+        AllyInArc idle;
+        considerAllyInArc(idle, 69.0f, 120.0f, 80.0f, 100.0f, settings, false);
+        EXPECT_FALSE(idle.mFound);
+        AllyInArc striking;
+        considerAllyInArc(striking, 69.0f, 120.0f, 80.0f, 100.0f, settings, true);
+        ASSERT_TRUE(striking.mFound);
+        EXPECT_GT(striking.mAzimuth, 0.0f);
+        // Far from the target, striking someone else: not this swing's business.
+        AllyInArc far;
+        considerAllyInArc(far, 60.0f, 400.0f, 80.0f, 100.0f, settings, true);
+        EXPECT_FALSE(far.mFound);
+    }
+
+    // RXN2_HOLD_CAPSULE: no AI movement while the stagger plan steps.
+    TEST(DuelTacticsTest, AStaggerPlanHoldsTheMoveWhenOn)
+    {
+        DuelTacticsOutput out;
+        out.mForward = 0.8f;
+        out.mStrafe = -0.5f;
+        out.mRun = true;
+        out.mDodgeBurst = true;
+        out.mAttack = true;
+        DuelTacticsOutput off = out;
+        holdForStaggerPlan(off, true, false);
+        EXPECT_FLOAT_EQ(off.mForward, 0.8f);
+        EXPECT_TRUE(off.mRun);
+        DuelTacticsOutput idle = out;
+        holdForStaggerPlan(idle, false, true);
+        EXPECT_FLOAT_EQ(idle.mStrafe, -0.5f);
+        holdForStaggerPlan(out, true, true);
+        EXPECT_EQ(out.mForward, 0.0f);
+        EXPECT_EQ(out.mStrafe, 0.0f);
+        EXPECT_FALSE(out.mRun);
+        EXPECT_FALSE(out.mDodgeBurst);
+        EXPECT_TRUE(out.mAttack); // a strike from where it stands is still allowed
+    }
+
+    // Bookmarks 3:46, 4:10, 5:37, 7:58, 10:09 (2026-12-05): an NPC pinned near
+    // zero stamina breaks out of Recover after mMaxRecoverTime (or sooner when
+    // pressed in melee) and attacks instead of freezing indefinitely.
+    TEST(DuelTacticsTest, ExhaustedFighterWithRecoverCapDoesNotDeadlock)
+    {
+        DuelTacticsSettings settings = staminaOn();
+        settings.mMaxRecoverTime = 1.75f;
+        settings.mRecoverCooldownTime = 5.5f;
+        settings.mNoPatienceBelowFatigue = 0.0f;
+
+        DuelSelfView exhausted = fighter(1.0f, 1.0f);
+        exhausted.mFatigue = 0.05f;
+
+        // At standoff range (> strike + 25 = 65), catches breath up to 1.75 s, then fights.
+        DuelTacticsState standoffState;
+        standoffState.mSeed = 17;
+        const auto first = stepDuelTactics(standoffState, exhausted, calmOpponent(80.0f), sStep, settings);
+        EXPECT_EQ(first.mPhase, DuelPhase::Recover);
+
+        float leftRecoverAt = -1.0f;
+        for (float t = sStep; t < 2.5f; t += sStep)
+        {
+            const auto out = stepDuelTactics(standoffState, exhausted, calmOpponent(80.0f), sStep, settings);
+            if (out.mPhase != DuelPhase::Recover)
+            {
+                leftRecoverAt = t;
+                break;
+            }
+        }
+        ASSERT_GT(leftRecoverAt, 1.6f);
+        EXPECT_LE(leftRecoverAt, 1.85f);
+        EXPECT_GT(standoffState.mRecoverCooldown, 5.0f);
+
+        // During the cooldown, even at 5% stamina, patience still expires and triggers an attack.
+        const float attackedAfter = secondsUntilAttackWith(standoffState, exhausted, calmOpponent(54.0f), 4.0f, settings);
+        EXPECT_GE(attackedAfter, 0.0f);
+
+        // Pressed inside melee reach (<= strike + 25), breaks out of Recover in ~0.55 s.
+        DuelTacticsState pressedState;
+        EXPECT_EQ(stepDuelTactics(pressedState, exhausted, calmOpponent(50.0f), sStep, settings).mPhase, DuelPhase::Recover);
+        float pressedLeftAt = -1.0f;
+        for (float t = sStep; t < 1.0f; t += sStep)
+        {
+            if (stepDuelTactics(pressedState, exhausted, calmOpponent(50.0f), sStep, settings).mPhase != DuelPhase::Recover)
+            {
+                pressedLeftAt = t;
+                break;
+            }
+        }
+        ASSERT_GT(pressedLeftAt, 0.45f);
+        EXPECT_LE(pressedLeftAt, 0.65f);
+    }
+
+    // Winded / Rocked state (live gameplay): with mTiredBelow=0, a 0% fatigue
+    // fighter never stalls in DuelPhase::Recover, continues swinging actively,
+    // and switches off K2_AI_PRESS combo chaining into single desperate blows.
+    TEST(DuelTacticsTest, WindedFighterWithDisabledTiredRecoverKeepsAttackingAndDropsCombos)
+    {
+        DuelTacticsSettings settings = staminaOn();
+        settings.mTiredBelow = 0.0f;
+        settings.mRestedAbove = 0.0f;
+        settings.mStaminaPace = 0.35f;
+        settings.mNoPatienceBelowFatigue = 0.0f;
+        settings.mPress.mAttacks = 3;
+        settings.mPress.mChance0 = 1.0f;
+        settings.mPress.mChance100 = 1.0f;
+
+        DuelSelfView winded = fighter(1.0f, 1.0f);
+        winded.mFatigue = 0.0f;
+
+        DuelTacticsState state;
+        state.mSeed = 11;
+        const auto first = stepDuelTactics(state, winded, calmOpponent(65.0f), sStep, settings);
+        EXPECT_NE(first.mPhase, DuelPhase::Recover);
+
+        const float attackedAt = secondsUntilAttackWith(state, winded, calmOpponent(54.0f), 3.0f, settings);
+        EXPECT_GE(attackedAt, 0.0f);
+        EXPECT_LT(attackedAt, 2.5f);
+
+        // After finishing a strike at 0% fatigue, winded fighter steps out instead of chaining a press combo.
+        DuelTacticsState comboState;
+        comboState.mPhase = DuelPhase::StepIn;
+        comboState.mStruck = true;
+        comboState.mAimQuiet = 1.0f;
+        winded.mAttacking = false;
+        const auto afterStrike = stepDuelTactics(comboState, winded, calmOpponent(50.0f), sStep, settings);
+        EXPECT_EQ(afterStrike.mPhase, DuelPhase::StepOut);
+        EXPECT_NE(afterStrike.mReason, "press");
+    }
+
+    TEST(DuelTacticsTest, QuickRunCapsAtThreeBlowsWithPointEightSecondGap)
+    {
+        DuelTacticsSettings settings;
+        settings.mPress.mAttacks = 5;
+        settings.mPress.mChance0 = 1.0f;
+        settings.mPress.mChance100 = 1.0f;
+
+        DuelSelfView apex = fighter(1.0f, 1.0f);
+        apex.mThreatRank = 1.0f;
+        apex.mThreatApex = 1.0f;
+        apex.mAttackSkill = 1.0f;
+
+        DuelOpponentView close = calmOpponent(30.0f);
+        DuelTacticsState state;
+        state.mPhase = DuelPhase::StepIn;
+        state.mSeed = 99;
+
+        int presses = 0;
+        for (int blow = 0; blow < 6; ++blow)
+        {
+            state.mStruck = true;
+            apex.mAttacking = false;
+            const auto out = stepDuelTactics(state, apex, close, sStep, settings);
+            if (out.mPhase == DuelPhase::StepIn && out.mAttackNow)
+                ++presses;
+            else
+                break;
+        }
+        // At most 2 follow-up presses after blow 1 -> 3 total blows in one quick run.
+        EXPECT_LE(presses, 2);
+        EXPECT_EQ(state.mPhase, DuelPhase::StepOut);
+        EXPECT_GE(state.mBurstCooldown, 0.79f);
+
+        // No new attack starts during the 0.8 s burst pause.
+        for (float t = 0.0f; t < 0.75f; t += sStep)
+        {
+            const auto out = stepDuelTactics(state, apex, close, sStep, settings);
+            EXPECT_FALSE(out.mAttack);
+            EXPECT_FALSE(out.mAttackNow);
+        }
+    }
+
+    TEST(DuelTacticsTest, GetUpRestHoldsWithoutAttackAndAllowsOnlyGetUpStrike)
+    {
+        DuelTacticsSettings settings;
+        settings.mGetUpRest = 1.2f;
+
+        DuelSelfView self = fighter(1.0f, 1.0f);
+        self.mSinceDown = 0.2f;
+        self.mGetUpStrike = false;
+
+        DuelOpponentView close = calmOpponent(30.0f);
+        close.mSinceSwing = 0.1f; // open opponent, but not attacking us
+
+        // Without mGetUpStrike, mGetUpRest holds the fighter steady (no attack, no forward press).
+        DuelTacticsState restState;
+        restState.mPhase = DuelPhase::StepIn;
+        const auto rested = stepDuelTactics(restState, self, close, sStep, settings);
+        EXPECT_FALSE(rested.mAttack);
+        EXPECT_LE(rested.mForward, 0.0f);
+        EXPECT_FALSE(rested.mRun);
+        EXPECT_EQ(rested.mReason, "steadying");
+
+        // With mGetUpStrike set (the sole exception), one ordinary attack launches cleanly.
+        self.mGetUpStrike = true;
+        DuelTacticsState reactState;
+        reactState.mPhase = DuelPhase::Measure;
+        const auto struck = stepDuelTactics(reactState, self, close, sStep, settings);
+        EXPECT_TRUE(struck.mAttack);
+        EXPECT_TRUE(struck.mAttackNow);
+        EXPECT_FALSE(struck.mRiposte); // normal visible wind-up, not shortened riposte
+        EXPECT_EQ(struck.mReason, "getup strike");
+    }
 }

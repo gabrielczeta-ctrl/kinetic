@@ -11,9 +11,9 @@ namespace
     using RagdollCore::HitReactionBand;
     using RagdollCore::HitReactionState;
 
-    RagdollCore::ReferenceGaitProfile gait()
+    RagdollCore::LocomotionSteeringProfile gait()
     {
-        RagdollCore::ReferenceGaitProfile profile;
+        RagdollCore::LocomotionSteeringProfile profile;
         profile.mHitStunMinimumImpulse = 400.0f;
         profile.mHitStunStaggerImpulse = 1250.0f;
         profile.mHitStunFallImpulse = 1750.0f;

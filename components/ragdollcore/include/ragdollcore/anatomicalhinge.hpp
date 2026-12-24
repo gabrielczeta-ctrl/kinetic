@@ -27,14 +27,47 @@ namespace RagdollCore
         const auto proximal = upperOffset.Normalized();
         const auto distal = lowerOffset.Normalized();
         auto hinge = proximal.Cross(distal) * bendSign;
-        if (hinge.LengthSq() < 1e-6f)
+        bool useFallback = hinge.LengthSq() < 1e-6f;
+        JPH::Vec3 projectedStraight = JPH::Vec3::sZero();
+        bool hasProjectedStraight = false;
+        if (straightAxis)
         {
-            const auto reference = straightAxis ? *straightAxis
-                : std::abs(proximal.Dot(JPH::Vec3::sAxisZ())) < 0.9f
-                    ? JPH::Vec3::sAxisZ() : JPH::Vec3::sAxisX();
-            hinge = reference - proximal * proximal.Dot(reference);
-            if (hinge.LengthSq() < 1e-8f)
+            projectedStraight = *straightAxis - proximal * proximal.Dot(*straightAxis);
+            if (projectedStraight.LengthSq() >= 1e-8f)
+            {
+                projectedStraight = projectedStraight.Normalized();
+                hasProjectedStraight = true;
+                // Nearly-straight limbs (< ~10 deg bend, or < ~20 deg downward
+                // hanging arm with an outward carrying angle) produce a noisy or
+                // rotated cross product; prefer the actor's anatomical lateral
+                // axis instead. Never override a genuinely bent elbow (such as an
+                // internally rotated two-handed support arm or deep bow draw).
+                const float alignment = proximal.Dot(distal);
+                if (hinge.LengthSq() < 0.03f && alignment > 0.0f)
+                    useFallback = true;
+                else if (bendSign > 0.0f && alignment > 0.94f && proximal.GetZ() < -0.65f
+                    && hinge.Normalized().Dot(projectedStraight) < 0.35f)
+                    useFallback = true;
+            }
+            else if (useFallback)
                 return false;
+        }
+        if (useFallback)
+        {
+            if (straightAxis)
+            {
+                if (!hasProjectedStraight)
+                    return false;
+                hinge = projectedStraight;
+            }
+            else
+            {
+                const auto reference = std::abs(proximal.Dot(JPH::Vec3::sAxisZ())) < 0.9f
+                    ? JPH::Vec3::sAxisZ() : JPH::Vec3::sAxisX();
+                hinge = reference - proximal * proximal.Dot(reference);
+                if (hinge.LengthSq() < 1e-8f)
+                    return false;
+            }
         }
         hinge = hinge.Normalized();
         const auto parentInverse = upper.mRotation.Conjugated();

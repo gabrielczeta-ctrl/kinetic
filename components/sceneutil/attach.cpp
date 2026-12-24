@@ -173,9 +173,13 @@ namespace SceneUtil
                 // Note: for absolute correctness we would need to check the current front face for every mesh then
                 // invert it However MW isn't doing this either, so don't. Assuming all meshes are using backface
                 // culling is more efficient.
+                // Share the FrontFace state attribute, but give each attached
+                // left-side transform its own StateSet container so per-part
+                // uniforms (1st-person nearDissolve, spellHandTint, wounds)
+                // never leak across left-arm/pauldron parts or across actors.
                 static const osg::ref_ptr<osg::StateSet> frontFaceStateSet = makeFrontFaceStateSet();
 
-                trans->setStateSet(frontFaceStateSet);
+                trans->setStateSet(new osg::StateSet(*frontFaceStateSet, osg::CopyOp::SHALLOW_COPY));
             }
 
             if (attitude)

@@ -13,6 +13,7 @@
 #include <components/misc/rng.hpp>
 #include <osg/Vec2f>
 #include <components/vfs/pathutil.hpp>
+#include <ragdollcore/targetlock.hpp>
 
 #include "../mwmechanics/ragdollattackstate.hpp"
 
@@ -385,13 +386,27 @@ namespace MWBase
         // must not also turn - a swing that moved the view as well would
         // fight the arc the player is drawing.
         virtual bool driveActorRagdollSwing(float aimRight, float aimUp, bool held, bool thrust = false) = 0;
+        // Independent bare-hand fist input: LMB = left hand (rightHand=false),
+        // RMB = right hand (rightHand=true). Supports both quick tap jabs and
+        // 360-deg Aim Wheel mouse drags per hand.
+        virtual bool driveActorRagdollFist(
+            bool rightHand, float aimRight, float aimUp, bool held, bool tap = false)
+        {
+            (void)rightHand;
+            (void)aimRight;
+            (void)aimUp;
+            (void)held;
+            (void)tap;
+            return false;
+        }
         // The player's physical guard (block/parry stance) while held.
         virtual bool setActorRagdollGuard(bool held) = 0;
         // SHOVE-01: the player shoves the body in front of it (a double
         // right click); false when nobody is in reach.
         virtual bool shoveActorRagdoll() { return false; }
         // KICK-01: the player's kick (the middle button).
-        virtual bool kickActorRagdoll() { return false; }
+        // `leg`: 0 the free one, -1 the left, 1 the right.
+        virtual bool kickActorRagdoll(int /*leg*/ = 0) { return false; }
         // GRIP-05: the player's long blade to its next grip (normal,
         // half-sword, murder-stroke); false when it has none to change.
         virtual bool cycleActorRagdollGrip() { return false; }
@@ -403,17 +418,18 @@ namespace MWBase
         {
             return false;
         }
+        // K2_TARGET_LOCK: soft auto-target lock (A_PhysicalTarget, default V).
+        virtual bool togglePlayerTargetLock() { return false; }
+        virtual bool handlePlayerTargetLockLook(float /*deltaYaw*/, float /*deltaPitch*/) { return false; }
+        virtual void notePlayerSpellCastAt(const MWWorld::ConstPtr& /*target*/) {}
+        virtual bool isPlayerTargetLocked() const { return false; }
+        virtual std::optional<osg::Vec3f> getPlayerTargetLockPosition() const { return std::nullopt; }
+        virtual RagdollCore::TargetLockSnapshot getPlayerTargetLockSnapshot() const { return {}; }
+        virtual std::string getPlayerTargetLockActorId() const { return {}; }
         // Right-click guard (RMB_GUARD): mouse motion while the guard is held
         // picks its zone (look units, as driveActorRagdollSwing); reset = back
         // to the middle.
         virtual bool driveActorRagdollGuardZone(float aimRight, float aimUp, bool reset) = 0;
-        // FIST-06 (K2_FIST_STEER): the right button as the player's left fist
-        // (look units, as driveActorRagdollSwing); cancel = the press ended
-        // without a release. False: the player has no powered body.
-        virtual bool driveActorRagdollLeftFist(float /*aimRight*/, float /*aimUp*/, bool /*held*/, bool /*cancel*/)
-        {
-            return false;
-        }
         // Physical weapon input must claim Use before the animation-driven
         // melee action sees it. False keeps ordinary input behavior.
         virtual bool isPlayerRagdollWeaponAttached() const { return false; }
@@ -488,11 +504,18 @@ namespace MWBase
 
         /// Retain consecutive evaluated poses for passive-ragdoll launch motion.
         virtual void sampleActorRagdollMotion(const MWWorld::Ptr&, float) {}
+        /// Publish the live pre-jump crouch/knee coil (0..1) while charging a jump.
+        virtual void setActorJumpChargeCoil(const MWWorld::Ptr&, float) {}
+        /// The player left the ground in a small hop (Ctrl + Jump): the held Ctrl asks for no landing roll.
+        virtual void noteActorSmallHop(const MWWorld::Ptr&) {}
         // Involuntary movement after a shove (actor-local side, forward in -1..1).
         virtual osg::Vec2f getActorRagdollStumble(const MWWorld::Ptr&) { return osg::Vec2f(); }
 
         /// Whether the living actor currently owns a powered physical body.
         virtual bool isActorPoweredRagdoll(const MWWorld::ConstPtr&) const { return false; }
+        /// The actor was put somewhere else at once (not walked there): its
+        /// powered body is dropped and built again where the actor stands.
+        virtual bool rebuildActorPoweredRagdoll(const MWWorld::Ptr&) { return false; }
 
         /// Return a simulated corpse focal point for third-person camera tracking.
         virtual bool getActorRagdollCameraPosition(const MWWorld::ConstPtr&, osg::Vec3f&) const { return false; }
@@ -612,9 +635,11 @@ namespace MWBase
 
         virtual void removeEffect(std::string_view effectId) = 0;
 
-        /// Metal-on-metal sparks: a short burst of bright streaks thrown off
-        /// the struck surface (normal), sized by strength 0..1.
-        virtual void spawnSparks(const osg::Vec3f& worldPos, const osg::Vec3f& normal, float strength) = 0;
+        /// Metal-on-metal sparks (or optional tinted magic sparks): a short burst
+        /// of bright streaks thrown off the struck surface (normal), sized by strength 0..1.
+        virtual void spawnSparks(
+            const osg::Vec3f& worldPos, const osg::Vec3f& normal, float strength, const osg::Vec3f* tint = nullptr)
+            = 0;
 
         /// @see MWWorld::WeatherManager::isInStorm
         virtual bool isInStorm() const = 0;

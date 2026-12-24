@@ -1,9 +1,14 @@
 #include "kineticbindings.hpp"
+#include <ragdollcore/playdefaults.hpp>
+#include <ragdollcore/switchregistry.hpp>
 #include <ragdollcore/tuning.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <map>
 #include <string>
@@ -13,11 +18,14 @@
 #include <components/lua/luastate.hpp>
 
 #include "apps/openmw/mwbase/environment.hpp"
+#include "apps/openmw/mwbase/inputmanager.hpp"
 #include "apps/openmw/mwbase/world.hpp"
+#include "apps/openmw/mwinput/actions.hpp"
 #include "apps/openmw/mwphysics/physicssystem.hpp"
 #include "apps/openmw/mwworld/worldimp.hpp"
 
 #include "context.hpp"
+#include "luamanagerimp.hpp"
 #include "object.hpp"
 
 namespace MWLua
@@ -27,7 +35,7 @@ namespace MWLua
         std::filesystem::path sDefaultPath;
 
         // The switches the options page may write. Anything else is refused.
-        constexpr std::array<std::string_view, 10> sAllowed{
+        constexpr std::array<std::string_view, 13> sAllowed{
             "OPENMW_RAGDOLL_KNOCKDOWN",
             "OPENMW_RAGDOLL_RMB_GUARD",
             "OPENMW_RAGDOLL_FALL_PROTECT",
@@ -38,6 +46,9 @@ namespace MWLua
             "OPENMW_RAGDOLL_TIP_CHAMBER",
             "OPENMW_RAGDOLL_SPARKS",
             "OPENMW_RAGDOLL_CAMERA_KICK",
+            "OPENMW_RAGDOLL_ROLL_CAMERA_POV",
+            "OPENMW_RAGDOLL_K2_STABLE_CAMERA",
+            "OPENMW_RAGDOLL_TELEMETRY",
         };
 
         bool allowed(std::string_view key)
@@ -109,9 +120,6 @@ namespace MWLua
                 { "OPENMW_RAGDOLL_HSC_AIM_REACH", "Your weapon", "Aim reach",
                     "Units the hand reaches toward the crosshair point.",
                     { { "units", 0.0f, 0.0f, 80.0f, 1.0f } } },
-                { "OPENMW_RAGDOLL_FIST_POWER", "Your weapon", "Punch from the body",
-                    "Trunk turn into a punch (degrees) and weight forward (units).",
-                    { { "twist", 0.0f, 0.0f, 45.0f, 1.0f }, { "forward", 0.0f, 0.0f, 20.0f, 1.0f } } },
                 { "OPENMW_RAGDOLL_CLASH_ARM", "Clashes", "Strength in clashes",
                     "How much Strength decides a clash (1 = fully, 0.5 = its square root).",
                     { { "weight", 1.0f, 0.0f, 2.0f, 0.05f } } },
@@ -187,6 +195,17 @@ namespace MWLua
             return nullptr;
         }
 
+        // A switch the build knows: registered, a play default or a slider.
+        bool knownSwitch(std::string_view env)
+        {
+            if (RagdollCore::findSwitch(env) != nullptr || findTunable(env) != nullptr)
+                return true;
+            for (const RagdollCore::PlayDefault& entry : RagdollCore::playDefaults())
+                if (entry.mName == env)
+                    return true;
+            return false;
+        }
+
         std::map<std::string, std::string> readTuningFile(const std::filesystem::path& path)
         {
             std::map<std::string, std::string> result;
@@ -204,7 +223,7 @@ namespace MWLua
                 };
                 const std::string key = trim(line.substr(0, equals));
                 const std::string value = trim(line.substr(equals + 1));
-                if (findTunable(key) != nullptr && safeValue(value))
+                if ((findTunable(key) != nullptr || allowed(key)) && safeValue(value))
                     result[key] = value;
             }
             return result;
@@ -306,7 +325,7 @@ namespace MWLua
             const MWWorld::Ptr player = world->getPlayerPtr();
             if (player.isEmpty())
                 return sol::nil;
-            const auto state = world->getPhysicsSystem().getPassiveRagdollDebugState(player);
+            const auto state = world->getPhysicsSystem().getPassiveRagdollReticleHud(player);
             if (!state)
                 return sol::nil;
             sol::table result(lua, sol::create);
@@ -369,8 +388,109 @@ namespace MWLua
             }
             result["balance"] = balance;
             result["ready"] = state->mAttackReady;
+            result["targetLocked"] = world->isPlayerTargetLocked();
             return result;
         };
+        // On-demand snapshot for the debug overlay (kinetic_overlay.lua).
+        // Costs nothing unless called; nil without a powered player.
+        api["debugHud"] = [lua]() -> sol::object {
+            auto* world
+                = dynamic_cast<MWWorld::World*>(static_cast<MWBase::World*>(MWBase::Environment::get().getWorld()));
+            if (world == nullptr)
+                return sol::nil;
+            const MWWorld::Ptr player = world->getPlayerPtr();
+            if (player.isEmpty())
+                return sol::nil;
+            const auto hud = world->getPhysicsSystem().getPassiveRagdollDebugHud(player);
+            if (!hud)
+                return sol::nil;
+            sol::table result(lua, sol::create);
+            if (hud->mSigil.mKnown)
+            {
+                const auto& s = hud->mSigil;
+                sol::table sigil(lua, sol::create);
+                sigil["leftX"] = s.mLeftRight;
+                sigil["leftY"] = s.mLeftForward;
+                sigil["rightX"] = s.mRightRight;
+                sigil["rightY"] = s.mRightForward;
+                sigil["comX"] = s.mComRight;
+                sigil["comY"] = s.mComForward;
+                sigil["tipX"] = s.mTipRight;
+                sigil["tipY"] = s.mTipForward;
+                sigil["leftLoad"] = s.mLeftLoad;
+                sigil["rightLoad"] = s.mRightLoad;
+                sigil["edge"] = s.mEdge;
+                sigil["daze"] = hud->mDaze;
+                result["sigil"] = sigil;
+            }
+            result["daze"] = hud->mDaze;
+            sol::table velocity(lua, sol::create);
+            velocity["right"] = hud->mVelocityRight;
+            velocity["forward"] = hud->mVelocityForward;
+            result["velocity"] = velocity;
+            sol::table asked(lua, sol::create);
+            asked["right"] = hud->mAskedRight;
+            asked["forward"] = hud->mAskedForward;
+            result["asked"] = asked;
+            result["steps"] = hud->mSteps;
+            result["reaction"] = hud->mReaction;
+            result["push"] = hud->mPush;
+            sol::table swing(lua, sol::create);
+            swing["stage"] = hud->mSwingStage;
+            swing["x"] = hud->mSwingX;
+            swing["y"] = hud->mSwingY;
+            swing["angle"] = hud->mSwingAngle;
+            swing["speed"] = hud->mSwingSpeed;
+            swing["began"] = hud->mSwingBegan;
+            result["swing"] = swing;
+            sol::table held(lua, sol::create);
+            held["attack"] = hud->mHeldAttack;
+            held["guard"] = hud->mHeldGuard;
+            result["held"] = held;
+            result["step"] = hud->mStep;
+            // Match openmw.log's local HH:MM:SS.mmm clock (Lua has no os.date).
+            const auto now = std::chrono::system_clock::now();
+            const auto time = std::chrono::system_clock::to_time_t(now);
+            std::tm timeInfo{};
+#ifdef _WIN32
+            (void)localtime_s(&timeInfo, &time);
+#else
+            (void)localtime_r(&time, &timeInfo);
+#endif
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            char clockBuf[24];
+            const std::size_t n = std::strftime(clockBuf, sizeof(clockBuf), "%H:%M:%S", &timeInfo);
+            std::snprintf(clockBuf + n, sizeof(clockBuf) - n, ".%03u", static_cast<unsigned>((ms % 1000 + 1000) % 1000));
+            result["clock"] = std::string(clockBuf);
+            result["targetLocked"] = world->isPlayerTargetLocked();
+            return result;
+        };
+        api["targetLock"] = [lua]() -> sol::object {
+            MWBase::World* world = MWBase::Environment::get().getWorld();
+            if (world == nullptr)
+                return sol::nil;
+            const auto snap = world->getPlayerTargetLockSnapshot();
+            sol::table result(lua, sol::create);
+            result["locked"] = snap.mLocked;
+            result["enabled"] = snap.mEnabled;
+            result["targetId"] = world->getPlayerTargetLockActorId();
+            result["distance"] = snap.mDistance;
+            result["outOfSight"] = snap.mOutOfSightSeconds;
+            result["lookAwayYaw"] = snap.mLookAwayYaw;
+            result["lookAwayPitch"] = snap.mLookAwayPitch;
+            result["lastReason"] = std::string(RagdollCore::targetLockReleaseReasonName(snap.mLastReleaseReason));
+            if (const auto pos = world->getPlayerTargetLockPosition())
+                result["position"] = *pos;
+            return result;
+        };
+#ifdef OPENMW_RAGDOLL_TEST_LUA
+        // Test/film helper: press A_PhysicalTarget through the input action path.
+        api["pressTargetLock"] = [context]() {
+            context.mLuaManager->addAction([] {
+                MWBase::Environment::get().getInputManager()->executeAction(MWInput::A_PhysicalTarget);
+            }, "KineticPressTargetLock");
+        };
+#endif
         // Every allowed switch: the value in effect now (environment, '' if
         // unset) and the value saved for the next start ('' if none).
         api["switches"] = [lua]() {
@@ -443,7 +563,7 @@ namespace MWLua
         // Sets (or with nil/'' drops) a slider switch's live value: it applies
         // on the next physics step and is saved for the next start.
         api["setLive"] = [](std::string_view env, sol::optional<std::string> value) {
-            if (findTunable(env) == nullptr || (value && !safeValue(*value)))
+            if ((findTunable(env) == nullptr && !allowed(env)) || (value && !safeValue(*value)))
                 return false;
             const bool drop = !value || value->empty();
             RagdollCore::setTuningOverride(env, drop ? std::nullopt : std::optional<std::string>(*value));
@@ -465,6 +585,27 @@ namespace MWLua
                 file << key << " = " << text << '\n';
             return static_cast<bool>(file);
         };
+        // The test arena's settings (kinetic_arena_player.lua, user 11-26: "a
+        // menu that allows me to change opponent ... and settings"): any
+        // registered switch, live from the next physics step and for this
+        // session only - nothing is saved, so the arena never changes the
+        // ordinary game. nil/'' drops the override (back to the launcher's).
+        api["setOverride"] = [](std::string_view env, sol::optional<std::string> value) {
+            if (!knownSwitch(env) || (value && !safeValue(*value)))
+                return false;
+            const bool drop = !value || value->empty();
+            RagdollCore::setTuningOverride(env, drop ? std::nullopt : std::optional<std::string>(*value));
+            Log(Debug::Info) << "KINETIC arena override " << env << " = "
+                             << (drop ? std::string("(launcher)") : *value);
+            return true;
+        };
+        // The value a registered switch has now ('' = unset), nil if unknown.
+        api["value"] = [](std::string_view env) -> sol::optional<std::string> {
+            if (!knownSwitch(env))
+                return sol::nullopt;
+            const char* text = RagdollCore::tuningText(std::string(env));
+            return std::string(text ? text : "");
+        };
         addKineticActorQueries(api);
         return LuaUtil::makeReadOnly(api);
     }
@@ -480,12 +621,9 @@ namespace MWLua
         api["isPowered"] = [](const LObject& actor) {
             return MWBase::Environment::get().getWorld()->isPoweredRagdoll(actor.ptr());
         };
-        // OPENMW_RAGDOLL_PLAYER_BLOOD (switchregistry.cpp): a blow on the
-        // player bleeds like one on anyone else.
-        api["playerBleeds"] = []() {
-            const char* text = RagdollCore::tuningText("OPENMW_RAGDOLL_PLAYER_BLOOD");
-            return text != nullptr && std::atoi(text) != 0;
-        };
+        // PLAYER_BLOOD, settled (was a switch, "1"): a blow on the player
+        // bleeds like one on anyone else.
+        api["playerBleeds"] = []() { return true; };
     }
 
     sol::table initKineticLocalPackage(const Context& context)

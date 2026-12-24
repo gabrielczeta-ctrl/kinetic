@@ -11,12 +11,12 @@
 
 namespace MWPhysics
 {
-    static bool canStepDown(const ActorTracer& stepper)
+    static bool canStepDown(const ActorTracer& stepper, float maxSlopeDeg)
     {
         if (stepper.mHitObject.IsInvalid())
             return false;
-        static const float sMaxSlopeCos = std::cos(osg::DegreesToRadians(Constants::sMaxSlope));
-        if (stepper.mPlaneNormal.z() <= sMaxSlopeCos)
+        const float maxSlopeCos = std::cos(osg::DegreesToRadians(maxSlopeDeg));
+        if (stepper.mPlaneNormal.z() <= maxSlopeCos)
             return false;
 
         return stepper.mHitObjectLayer != Layers::ACTOR;
@@ -29,7 +29,7 @@ namespace MWPhysics
     }
 
     bool Stepper::step(osg::Vec3f& position, osg::Vec3f& velocity, float& remainingTime, const bool& onGround,
-        bool firstIteration, const int collisionMask)
+        bool firstIteration, const int collisionMask, float maxSlopeDeg)
     {
         if (velocity.x() == 0.0 && velocity.y() == 0.0)
             return false;
@@ -130,7 +130,7 @@ namespace MWPhysics
             // mages) The old code worked around this by trying to do mTracer again with a fixed distance of sMinStep
             // (10.0) but it caused all sorts of other problems. Switched back to cylinders to avoid that and similer
             // problems.
-            if (canStepDown(mDownStepper))
+            if (canStepDown(mDownStepper, maxSlopeDeg))
             {
                 break;
             }
@@ -168,7 +168,7 @@ namespace MWPhysics
         if (!mTracer.mHitObject.IsInvalid())
         {
             auto planeNormal = mTracer.mPlaneNormal;
-            if (onGround && !isWalkableSlope(planeNormal) && planeNormal.z() != 0)
+            if (onGround && !isWalkableSlope(planeNormal, maxSlopeDeg) && planeNormal.z() != 0)
             {
                 planeNormal.z() = 0;
                 planeNormal.normalize();
